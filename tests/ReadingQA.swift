@@ -25,6 +25,42 @@ extension QA {
         }
     }
 
+    // SwiftUI can construct the preview with no window or size, and attach
+    // it several run loops later. Exercise that order deterministically.
+    @MainActor private static func checkLateLayout(_ data: Data) async throws {
+        let project = Project(root: CosetApp.shared.home.appendingPathComponent("Delayed layout"))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 505),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        let initial = PaperStack(project: project)
+        window.contentView = initial
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        initial.update(data)
+        try await wait("first visible page") { !initial.front.visiblePages.isEmpty }
+        initial.front.magnify(1.5)
+        initial.front.place(.init(page: 2, y: 270, fraction: 0.5))
+        let reading = initial.front.reading
+        project.layout = .source
+        window.contentView = NSView()
+        project.layout = .split
+        let resumed = PaperStack(project: project)
+        resumed.update(data)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        try require(resumed.window == nil && resumed.bounds.isEmpty, "Expected a detached preview")
+        window.contentView = resumed
+        window.contentView?.layoutSubtreeIfNeeded()
+        try await wait("zoom and position after a detached PDF is laid out", timeout: 2) {
+            let front = resumed.front
+            let spot = front.spot(at: 0.5)
+            return !front.reading.fit && abs(front.scaleFactor - reading.scale) < 0.001
+                && spot?.page == 2 && abs((spot?.y ?? 0) - 270) < 2
+        }
+        output("PASS  Delayed PDF attachment retains manual zoom and page position")
+    }
+
     @MainActor static func checkReading(_ p: Project, _ window: NSWindow) async throws {
         window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 1200, height: 740)), display: true)
         p.sidebar = false
@@ -37,6 +73,8 @@ extension QA {
             let map = pdf.map, let proof = map.index.forward(path, line: 37),
             let corollary = map.index.forward("main.tex", line: 47)
         else { throw CosetError("No split view or proof") }
+        guard let sample = p.lastPDF else { throw CosetError("Missing complete paper") }
+        try await checkLateLayout(sample)
         p.select(chapter)
         window.makeFirstResponder(editor)
         try await Task.sleep(nanoseconds: 350_000_000)
@@ -59,9 +97,14 @@ extension QA {
             initial.fit == pdf.reading.fit && initial.scale == pdf.scaleFactor
                 && abs(initial.origin.x - pdf.reading.origin.x) < 1, "A jump changed zoom or x")
         try captureReading(p, "Jump85")
+        let missing = try await checkDisplayJumps(p, editor: editor, pdf: pdf, path: path)
+        for failure in missing { output("Missed jump: " + failure) }
 
-        // A 15% target on the last few lines of this short source would
-        // clamp. Test all six positions on the long fixture below.
+        // On a two-page build the proof is close to the document end.
+        // Leave enough room below it to align the caret at 50%. The long
+        // fixture checks the remaining positions, including 15%.
+        let previousScale = pdf.scaleFactor
+        pdf.magnify(1.35)
         for height: CGFloat in [0.50, 0.85] {
             editor.place(.init(offset: line, fraction: height))
             editor.setSelectedRange(.init(location: line, length: 0))
@@ -80,6 +123,7 @@ extension QA {
                 abs((editor.passage(at: editor.selectedRange().location)?.fraction ?? -1) - actual) < 0.035
                     && pdf.reading == before, "Reverse jump moved the PDF or lost height")
         }
+        if initial.fit { pdf.fit() } else { pdf.magnify(previousScale / pdf.scaleFactor) }
         output("PASS  Visible destination, keyboard caret, command-click and cross-file double-click")
 
         try await wait("reference index") { p.references.index != nil }
@@ -170,10 +214,53 @@ extension QA {
             !p.holdingPDF && p.linkScrolling && abs((next.fraction(updated) ?? -1) - at.fraction) < 0.03,
             "Back to Writing lost the updated argument or the link choice")
         output("PASS  Definition, source Back, typing, fit, zoom, live held reflow and Back to Writing")
-        try await checkLongReading(p, window, chapter: chapter)
+        let reversals = try await checkLongReading(p, window, chapter: chapter)
+        try require((missing + reversals).isEmpty, (missing + reversals).joined(separator: "\n"))
     }
 
-    @MainActor private static func checkLongReading(_ p: Project, _ window: NSWindow, chapter: String) async throws
+    // Explicit jumps should keep working where the glyph index has no row.
+    // Use the previous live SyncTeX lookup as an independent reference, on
+    // a stable completed build. Never require that scrolling launch a tool.
+    @MainActor private static func checkDisplayJumps(
+        _ p: Project, editor: SourceView, pdf: PaperView, path: String
+    ) async throws -> [String] {
+        guard let file = p.result?.pdfFile, let clip = pdf.readingClip else {
+            throw CosetError("Missing complete example PDF")
+        }
+        var failures = [String]()
+        for token in ["(13)H=", "\\includegraphics"] {
+            let offset = (editor.string as NSString).range(of: token).location
+            try require(offset != NSNotFound, "Missing sample token \(token)")
+            let line = editor.row(containing: offset) + 1
+            let info: [String: String] = await withCheckedContinuation { resume in
+                p.typesetter.synctex(
+                    ["view", "-i", "\(line):5:./\(path)", "-o", file.lastPathComponent],
+                    in: file.deletingLastPathComponent()
+                ) { resume.resume(returning: $0) }
+            }
+            guard let page = Int(info["Page"] ?? ""), let y = Double(info["y"] ?? ""),
+                let box = editor.position(offset)
+            else { throw CosetError("No reference location for \(token)") }
+            editor.place(.init(offset: offset, fraction: 0.50))
+            pdf.place(.init(page: 1, y: 120, fraction: 0.25))
+            let point = CGPoint(x: box.midX, y: box.midY)
+            let fraction = editor.visibleFraction(at: point)
+            p.notice = ""
+            click(editor, point)
+            do {
+                try await wait("alignment of \(token)", timeout: 2) {
+                    guard let target = pdf.coordinate(page: page, y: y) else { return false }
+                    return abs(target - Viewport(clip).coordinate(fraction)) * pdf.scaleFactor < 18
+                }
+            } catch {
+                failures.append("\(path):\(line) expected page \(page), y \(y). \(p.notice)")
+            }
+        }
+        return failures
+    }
+
+    @MainActor private static func checkLongReading(_ p: Project, _ window: NSWindow, chapter: String)
+        async throws -> [String]
     {
         guard let editor = p.editor, let path = p.file(chapter)?.path else { throw CosetError("No editor") }
         let long = (1...300)
@@ -257,6 +344,7 @@ extension QA {
         for (key, code, sign) in [("\u{f72d}", UInt16(121), 1.0), ("\u{f72c}", UInt16(116), -1.0)] {
             let from = source.bounds.minY
             let pageFrom = clip.bounds.minY
+            let pageSign = clip.isFlipped ? sign : -sign
             let count = p.reading.followCount
             let event = NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: .function,
@@ -264,7 +352,7 @@ extension QA {
                 characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)!
             NSApp.postEvent(event, atStart: false)
             try await wait("keyboard paging in both panes") {
-                (source.bounds.minY - from) * sign > 120 && (clip.bounds.minY - pageFrom) * sign > 10
+                (source.bounds.minY - from) * sign > 120 && (clip.bounds.minY - pageFrom) * pageSign > 10
                     && p.reading.followCount > count && p.reading.leader == .source
             }
             try await Task.sleep(nanoseconds: 420_000_000)
@@ -341,14 +429,38 @@ extension QA {
             window.firstResponder === focus && editor.selectedRange() == selection
                 && p.reading.followCount == before + 2 && p.reading.leader == .pdf,
             "Echo, focus or selection change")
+        // A series of small downward movements within the same paragraph
+        // must never scroll the other pane backwards. Compare visual motion
+        // in each clip's own coordinates. Allow a point of rounding.
+        let initialY = clip.bounds.minY
+        let firstSourceY = source.bounds.minY
+        var priorY: CGFloat = 0
+        var reversals = [String]()
+        for delta: CGFloat in [3, 6, 9, 12, 15, 18, 21, 24] {
+            let count = p.reading.followCount
+            scroll(.pdf, to: initialY + delta * (clip.isFlipped ? 1 : -1))
+            try await wait("follow small forward scroll") { p.reading.followCount > count }
+            let movement = (source.bounds.minY - firstSourceY) * (source.isFlipped ? 1 : -1)
+            if movement < priorY - 1 {
+                reversals.append("PDF down \(delta), source reversed from \(priorY) to \(movement)")
+            }
+            priorY = movement
+        }
+        try require(priorY > 1, "Source did not follow forward PDF motion.")
+        for failure in reversals { output(failure) }
         let unchanged = editor.visibleRect
-        scroll(.pdf, to: 0)
+        let top =
+            clip.constrainBoundsRect(
+                clip.bounds.offsetBy(dx: 0, dy: clip.isFlipped ? -1_000_000 : 1_000_000)
+            )
+            .minY
+        scroll(.pdf, to: top)
         try await Task.sleep(nanoseconds: 160_000_000)
         try require(editor.fileID == chapter && editor.visibleRect == unchanged, "Following crossed into main.tex")
         p.reading.toggleHold()
         scroll(.source, to: box.midY - source.bounds.height * 0.5)
         try await Task.sleep(nanoseconds: 100_000_000)
-        try require(pdf.reading.origin.y < 2 && p.holdingPDF, "Held PDF followed source")
+        try require(abs(pdf.reading.origin.y - top) < 2 && p.holdingPDF, "Held PDF followed source")
         click(editor, CGPoint(x: box.midX, y: box.midY))
         try await Task.sleep(nanoseconds: 150_000_000)
         try require(p.holdingPDF && pdf.fraction(hit) != nil, "Explicit jump ignored while held")
@@ -455,5 +567,6 @@ extension QA {
         output(
             "PASS  Split, source-only and PDF-only, stale file and edition lookups, paused PDF, failure and recovery"
         )
+        return reversals
     }
 }

@@ -64,6 +64,46 @@ struct SyncTeXIndexTests {
         #expect(map.reverse(page: 2, x: nil, y: 120, within: 30) == nil)
     }
 
+    @Test func explicitLayoutHitsNeverSteerScrollingOrResurrectAmbiguity() throws {
+        let path = "sections/main.tex"
+        let map = try #require(
+            try index(
+                #"""
+                Sentence.
+                \[
+                   (13) H \qquad H(13)
+                \]
+                \includegraphics{cosets}
+                % Ignore this line.
+                \includegraphics{repeated}
+                \includegraphics{ambiguous}
+                Final line.
+                """#,
+                records: """
+                    x2,1:1000,6578176
+                    g2,3:2000,7893811
+                    h2,5:3000,9209446:0,0,0
+                    (2,5:4000,9209446:8000,4000,0
+                    )
+                    g2,6:2000,9867264
+                    h2,7:1000,10525082:0,0,0
+                    h2,7:1000,12525082:0,0,0
+                    h2,8:1000,12525082:0,0,0
+                    x2,8:1000,12525082
+                    x2,8:1000,20000000
+                    x2,9:1000,24000000
+                    """))
+        let equation = try #require(map.jump(path, line: 3))
+        let figure = try #require(map.jump(path, line: 5))
+        #expect(abs(equation.y - 120) < 0.01 && abs(figure.y - 140) < 0.01)
+        #expect(map.forward(path, line: 3) == nil)
+        #expect(map.reverse(page: 1, x: nil, y: 140, within: 1) == nil)
+        #expect(map.neighbors(path, line: 4).1?.line == 9)
+        for i in [0, 6, 7, 8, 100] {
+            #expect(map.jump(path, line: i) == nil)
+        }
+    }
+
     @Test func movedWorkerRootAndUnrelatedInputs() throws {
         let folder = try Scratch(empty: "moved-worker")
         let input = BuildInput(

@@ -109,6 +109,10 @@ final class PaperView: PDFView {
         }
         super.setFrameSize(newSize)
     }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { project?.reading.paperReady(self) }
+    }
     override func layout() {
         super.layout()
         if abs(bounds.width - lastWidth) > 0.5, fitWidth && bounds.width > 90 {
@@ -119,6 +123,7 @@ final class PaperView: PDFView {
             resizeSpot = nil
             place(position)
         }
+        project?.reading.paperReady(self)
     }
     private func zoomKeepingPlace(_ change: () -> Void) {
         let position = applying || preserving ? nil : (resizeSpot ?? focusSpot)

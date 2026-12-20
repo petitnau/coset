@@ -836,10 +836,12 @@ extension QA {
         }
         first.place(.init(page: 1, y: 2, fraction: 0.85))
         let clip = first.readingClip!
-        try require(abs(clip.bounds.minY - clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: -900)).minY) < 1,
+        // PDFKit clip coordinates can increase upwards or downwards.
+        let towardTop: CGFloat = clip.isFlipped ? -900 : 900
+        try require(abs(clip.bounds.minY - clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: towardTop)).minY) < 1,
             "Top edge did not clamp")
         first.place(.init(page: 4, y: 754, fraction: 0.15))
-        try require(abs(clip.bounds.minY - clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: 900)).minY) < 1,
+        try require(abs(clip.bounds.minY - clip.constrainBoundsRect(clip.bounds.offsetBy(dx: 0, dy: -towardTop)).minY) < 1,
             "Bottom edge did not clamp")
         first.fit()
         output("PASS  Independent 15, 50 and 85 percent geometry, scaling, horizontal position and both edges")

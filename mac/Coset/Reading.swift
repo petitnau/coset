@@ -63,6 +63,7 @@ final class ReadingCoordinator {
     private(set) var leader: Side?
     private var sourceObserver: ReadingObserver?
     private var paperObserver: ReadingObserver?
+    private weak var queuedPaper: PaperView?
     private var frame: Timer?
     private var moving = false
     private var settle: Timer?
@@ -210,6 +211,7 @@ final class ReadingCoordinator {
                 || p.building || p.preview?.stack?.staging != nil
                 || (p.lastPDF != nil
                     && (p.preview?.document == nil || p.preview?.window == nil
+                        || (p.preview?.readingClip?.bounds.height ?? 0) <= 1
                         || p.readingMap !== p.preview?.map))
             {
                 // Only the latest command waits for a matching complete build.
@@ -232,7 +234,7 @@ final class ReadingCoordinator {
             return
         }
         let progress = Double(offset - range.location) / Double(max(range.length, 1))
-        var hit = index.forward(path, line: line, progress: progress)
+        var hit = index.jump(path, line: line, progress: progress)
         var height = fraction
         if hit == nil {
             let (a, b) = index.neighbors(path, line: line)
@@ -277,6 +279,7 @@ final class ReadingCoordinator {
             return
         }
         cancel()
+        hiddenPDF = nil
         pdf.pin = pin(hit, in: pdf)
         let clicked = pdf.document?.page(at: page - 1)
         let word = clicked.flatMap { page in
@@ -313,34 +316,32 @@ final class ReadingCoordinator {
         resume?()
     }
     func paperReady(_ pdf: PaperView) {
-        guard let p = project, p.preview === pdf, let clip = pdf.readingClip else { return }
-        paperObserver = ReadingObserver(clip, side: .pdf, coordinator: self)
-        // SwiftUI first creates the view at zero size. Only consume the
-        // saved viewport once PDFKit has laid out a real clip. A gesture or
-        // explicit jump always supersedes this restoration.
-        if hiddenPDF != nil {
-            let ticket = generation
-            DispatchQueue.main.async { [weak self, weak pdf] in
-                guard let self, let pdf, self.project?.preview === pdf,
-                    self.project?.layout != .source
-                else { return }
-                guard self.generation == ticket else {
-                    self.hiddenPDF = nil
-                    return
-                }
-                pdf.window?.contentView?.layoutSubtreeIfNeeded()
-                self.restoreHiddenPDF(pdf)
-            }
+        guard let p = project, p.preview === pdf, p.layout != .source,
+            let clip = pdf.readingClip
+        else { return }
+        if paperObserver?.clip !== clip {
+            paperObserver = ReadingObserver(clip, side: .pdf, coordinator: self)
         }
-        if pending != nil || needsFollow {
-            DispatchQueue.main.async { [weak self, weak pdf] in
-                guard let self, pdf === self.project?.preview else { return }
-                if let action = self.pending {
-                    self.pending = nil
-                    action()
-                } else if self.needsFollow {
-                    self.schedule()
-                }
+        // SwiftUI can load a document several run loops before its view joins
+        // a window. Attachment and layout retry the same unconsumed request.
+        // Coalesce callbacks and only read the latest intent when delivering.
+        guard hiddenPDF != nil || pending != nil || needsFollow,
+            queuedPaper !== pdf, pdf.window != nil, pdf.document != nil,
+            pdf.bounds.width > 1, pdf.bounds.height > 1, clip.bounds.height > 1
+        else { return }
+        queuedPaper = pdf
+        DispatchQueue.main.async { [weak self, weak pdf] in
+            guard let self, let pdf, self.queuedPaper === pdf else { return }
+            defer { self.queuedPaper = nil }
+            guard self.project?.preview === pdf, self.project?.layout != .source,
+                pdf.window != nil, pdf.document != nil
+            else { return }
+            self.restoreHiddenPDF(pdf)
+            if let action = self.pending {
+                self.pending = nil
+                action()
+            } else if self.needsFollow {
+                self.schedule()
             }
         }
     }
@@ -408,7 +409,7 @@ final class ReadingCoordinator {
         } else if map.build.matches(p), let range = p.resolve(old.file, old.mark), range.length > 0,
             let line = map.index.line(path, at: range.location)
         {
-            hit = map.index.forward(path, line: line, progress: old.hit.progress)
+            hit = map.index.jump(path, line: line, progress: old.hit.progress)
         }
         if hit == nil { hit = map.index.relocated(old.hit, from: old.map.index, to: path) }
         guard let hit else { return }
@@ -424,7 +425,7 @@ final class ReadingCoordinator {
             front.pin?.file == editor.fileID, let pin = front.pin,
             let range = p.resolve(editor.fileID, pin.mark), range.length > 0,
             let line = map.index.line(path, at: range.location),
-            let hit = map.index.forward(path, line: line, progress: pin.hit.progress),
+            let hit = map.index.jump(path, line: line, progress: pin.hit.progress),
             let at = editor.offset(for: hit, in: map.index), let place = editor.passage(at: at)
         {
             next.reveal(hit, at: place.fraction)
@@ -526,7 +527,9 @@ final class ReadingCoordinator {
                 else { return nil }
                 return (source.convert(box, from: editor).midY, y)
             }
-            guard let target = Self.interpolate(points, in: source.bounds, other: paper.bounds) else { return }
+            guard let target = Self.interpolate(points, in: Viewport(source), other: Viewport(paper)) else {
+                return
+            }
             pdf.pin = nil
             pdf.alignCoordinate(target.0, at: target.1)
         case .pdf:
@@ -544,11 +547,28 @@ final class ReadingCoordinator {
                 else { return nil }
                 return (y, source.convert(box, from: editor).midY)
             }
-            guard let target = Self.interpolate(points, in: paper.bounds, other: source.bounds) else { return }
+            guard let target = Self.interpolate(points, in: Viewport(paper), other: Viewport(source)) else {
+                return
+            }
             let origin = Viewport(source).origin(target.0, at: target.1)
             if abs(origin.y - source.bounds.minY) > 0.5 { editor.restore(origin) }
         case nil: break
         }
+    }
+
+    // TextKit usually counts down the page. PDFKit can count up. Reflect
+    // each axis about its own centre before comparing the order of the
+    // passages, then reflect the destination back. Keep offscreen points
+    // intact so they can still bracket a gap.
+    static func interpolate(_ points: [(CGFloat, CGFloat)], in source: Viewport, other target: Viewport)
+        -> (CGFloat, CGFloat)?
+    {
+        func reflect(_ y: CGFloat, _ view: Viewport) -> CGFloat {
+            view.flipped ? y : view.rect.midY * 2 - y
+        }
+        let rows = points.map { (reflect($0.0, source), reflect($0.1, target)) }
+        guard let (y, fraction) = interpolate(rows, in: source.rect, other: target.rect) else { return nil }
+        return (reflect(y, target), fraction)
     }
 
     // Interpolate *between real adjacent correspondences* through a figure
@@ -576,7 +596,7 @@ final class ReadingCoordinator {
 /// clip. It marks intent only; the clip's bounds supply the actual motion.
 private final class ReadingObserver: NSObject {
     private weak var coordinator: ReadingCoordinator?
-    private weak var clip: NSClipView?
+    private(set) weak var clip: NSClipView?
     private let side: ReadingCoordinator.Side
     private var monitor: Any?
     private var tracking = false

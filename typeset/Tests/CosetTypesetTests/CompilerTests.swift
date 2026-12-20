@@ -225,6 +225,41 @@ struct CompilerTests {
         #expect(FileManager.default.fileExists(atPath: session.folder.appendingPathComponent("main.synctex").path))
     }
 
+    @Test func jumpsIntoDisplayedMathSurviveScratchReuse() throws {
+        let session = Typesetter()
+        let proof = #"""
+            \section{Cosets}\label{lemma}
+            The following equations hold.
+            \begin{equation}\label{eq:index}
+              |G| = [G:H] \cdot |H|.
+            \end{equation}
+            \begin{align}
+              a+b &= c+d \label{eq:first}\\
+              u+v &= w+z \label{eq:second}\\
+              e+f &= g+h \label{eq:third}
+            \end{align}
+            \[
+                \sum_{i=1}^{n} i = \frac{n(n+1)}2.
+            \]
+            \begin{equation*}
+                x=0
+            \end{equation*}
+            """#
+        let path = "parts/proof.tex"
+        let initial = try #require(session.build(snapshot(proof: proof, clean: true)).navigation)
+        let next = try #require(session.build(snapshot(proof: "\\newpage\n" + proof)).navigation)
+        for (map, shift) in [(initial, 0), (next, 1)] {
+            var previous = 0.0
+            for i in [4, 7, 8, 9, 12, 15] {
+                let hit = try #require(map.jump(path, line: i + shift), "Missing displayed row \(i)")
+                #expect(hit.page == 1 + shift)
+                #expect(hit.path == path && hit.line == i + shift)
+                #expect(hit.y > previous + 5)
+                previous = hit.y
+            }
+        }
+    }
+
     @Test func burstChecksTheFinalSnapshotAndCleansUp() async throws {
         let session = Typesetter()
         let input = snapshot()

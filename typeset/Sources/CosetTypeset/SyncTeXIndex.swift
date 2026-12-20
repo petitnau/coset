@@ -23,8 +23,10 @@ public final class SyncTeXIndex: Sendable {
         let unique: [Substring: Int]
         let printed: [Int]
         let rows: [Int: [Hit]]
+        let boxes: [Int: Hit]
+        let ambiguous: Set<Int>
 
-        init(_ data: Data, runs: [Int: [Run]], path: String) {
+        init(_ data: Data, runs: [Int: [Run]], boxes: [Int: Run], path: String) {
             let text = String(decoding: data, as: UTF8.self)
             lines = text.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline })
             var starts = [Int]()
@@ -32,19 +34,31 @@ public final class SyncTeXIndex: Sendable {
             var offset = 0
             var unique = [Substring: Int]()
             var rows = [Int: [Hit]]()
+            var targets = [Int: Hit]()
+            var ambiguous = Set<Int>()
             for (i, line) in lines.enumerated() {
                 let number = i + 1
                 starts.append(offset)
                 lengths.append(line.utf16.count)
                 offset += lengths[i]
                 if line.endIndex < text.endIndex { offset += text[line.endIndex].utf16.count }
-                guard var list = runs[number], !list.isEmpty else { continue }
+                guard runs[number] != nil || boxes[number] != nil else { continue }
                 let body = line.drop(while: { $0.isWhitespace })
                 // Running headers and footers often carry the line at
                 // shipout, including a blank or a page-breaking command.
                 guard !body.isEmpty, body.first != "%", !body.hasPrefix("\\end{document}"),
                     !body.hasPrefix("\\clearpage"), !body.hasPrefix("\\newpage")
                 else { continue }
+                guard var list = runs[number], !list.isEmpty else {
+                    if let box = boxes[number], box.page > 0 {
+                        targets[number] = Hit(
+                            path: path, line: number, page: box.page, x: box.x, endX: box.endX,
+                            y: box.y, progress: 0.5)
+                    } else {
+                        ambiguous.insert(number)
+                    }
+                    continue
+                }
                 list.sort { ($0.page, $0.y) < ($1.page, $1.y) }
                 // An input used repeatedly is not a unique forward target.
                 // Avoid guessing between separate copies, even on one page.
@@ -54,6 +68,7 @@ public final class SyncTeXIndex: Sendable {
                             || ($1.page != $0.page && $1.y >= $0.y)
                     })
                 {
+                    ambiguous.insert(number)
                     continue
                 }
                 unique[line] = unique[line] == nil ? number : 0
@@ -68,7 +83,72 @@ public final class SyncTeXIndex: Sendable {
             self.lengths = lengths
             self.unique = unique
             self.rows = rows
+            self.boxes = targets
+            self.ambiguous = ambiguous
             printed = rows.keys.sorted()
+        }
+
+        // pdfTeX often attributes every glyph of a display to its closing
+        // delimiter. Only use that location inside the matching display.
+        // For a simple alignment, pair the explicit \\ rows with the printed
+        // baselines only when their counts agree.
+        func display(_ line: Int) -> Hit? {
+            guard line > 1, line < lines.count, !ambiguous.contains(line) else { return nil }
+            func body(_ i: Int) -> Substring {
+                lines[i - 1].drop(while: { $0.isWhitespace })
+            }
+            guard !body(line).isEmpty, body(line).first != "%" else { return nil }
+            let environments = ["equation", "displaymath", "align", "alignat", "flalign", "gather", "multline"]
+            for start in stride(from: line - 1, through: max(1, line - 128), by: -1) {
+                let opener = body(start)
+                if opener.hasPrefix("\\]") || opener.hasPrefix("\\end{") { return nil }
+                let close: String
+                let single: Bool
+                if opener.hasPrefix("\\[") {
+                    close = "\\]"
+                    single = true
+                } else if opener.hasPrefix("\\begin{") {
+                    guard let end = opener.firstIndex(of: "}") else { return nil }
+                    let name = opener.dropFirst(7)[..<end]
+                    let kind = name.last == "*" ? name.dropLast() : name
+                    guard environments.contains(String(kind)) else { return nil }
+                    close = "\\end{\(name)}"
+                    single = kind == "equation" || kind == "displaymath"
+                } else {
+                    continue
+                }
+                var group = 0
+                var selected = 0
+                for i in (start + 1)...min(lines.count, start + 128) {
+                    let text = body(i)
+                    if text.isEmpty || text.first == "%" { continue }
+                    if text.hasPrefix(close) {
+                        guard i > line, !ambiguous.contains(i),
+                            let list = rows[i] ?? boxes[i].map({ [$0] }), !list.isEmpty
+                        else { return nil }
+                        let hit: Hit
+                        if single {
+                            guard list.first?.page == list.last?.page else { return nil }
+                            hit = list[list.count / 2]
+                        } else {
+                            guard list.count == group + 1 else { return nil }
+                            hit = list[selected]
+                        }
+                        return Hit(
+                            path: hit.path, line: line, page: hit.page, x: hit.x, endX: hit.endX,
+                            y: hit.y, progress: 0.5)
+                    }
+                    if text.hasPrefix("\\begin{") || text.hasPrefix("\\end{")
+                        || text.hasPrefix("\\[") || text.hasPrefix("\\]")
+                    {
+                        return nil
+                    }
+                    if i == line { selected = group }
+                    if text.contains("\\\\") { group += 1 }
+                }
+                return nil
+            }
+            return nil
         }
     }
     private let files: [String: Source]
@@ -99,6 +179,12 @@ public final class SyncTeXIndex: Sendable {
         guard let list = files[path]?.rows[line], !list.isEmpty else { return nil }
         let position = Double(list.count) * min(1, max(0, progress))
         return list[min(list.count - 1, Int(position))]
+    }
+    /// Deliberate jumps can use a box or a matched display, too. These
+    /// weaker anchors never steer linked scrolling or inverse searches.
+    public func jump(_ path: String, line: Int, progress: Double = 0) -> Hit? {
+        guard let source = files[path] else { return nil }
+        return forward(path, line: line, progress: progress) ?? source.boxes[line] ?? source.display(line)
     }
     /// The nearest printed source lines bracketing a gap. The caller decides
     /// which are actually on screen and whether interpolation is appropriate.
@@ -161,21 +247,22 @@ public final class SyncTeXIndex: Sendable {
 
     init?(_ snapshot: Snapshot) {
         let input = snapshot.input
-        guard let decoded = snapshot.bytes.withUnsafeBytes({ raw in
-            Self.decode(raw.bindMemory(to: UInt8.self), roots: snapshot.roots, input: input)
-        })
+        guard
+            let decoded = snapshot.bytes.withUnsafeBytes({ raw in
+                Self.decode(raw.bindMemory(to: UInt8.self), roots: snapshot.roots, input: input)
+            })
         else { return nil }
         var files = [String: Source]()
         var pages = [Int: [Hit]]()
-        for (path, runs) in decoded.runs {
+        for path in Set(decoded.runs.keys).union(decoded.boxes.keys) {
             guard let data = input.source[path] else { continue }
-            let file = Source(data, runs: runs, path: path)
+            let file = Source(data, runs: decoded.runs[path] ?? [:], boxes: decoded.boxes[path] ?? [:], path: path)
             files[path] = file
             for line in file.printed {
                 for hit in file.rows[line] ?? [] { pages[hit.page, default: []].append(hit) }
             }
         }
-        guard !pages.isEmpty else { return nil }
+        guard !pages.isEmpty || files.values.contains(where: { !$0.boxes.isEmpty }) else { return nil }
         for page in pages.keys {
             pages[page]?.sort { ($0.y, $0.x, $0.line) < ($1.y, $1.x, $1.line) }
         }
@@ -221,6 +308,7 @@ public final class SyncTeXIndex: Sendable {
     private struct Decoded {
         var count = 0
         var runs = [String: [Int: [Run]]]()
+        var boxes = [String: [Int: Run]]()
     }
     // macOS may spell the same temporary root /var or /private/var.
     // Foundation's file URL standardization can change its answer when a
@@ -250,8 +338,8 @@ public final class SyncTeXIndex: Sendable {
         return parts.joined(separator: "/")
     }
 
-    /// Read pdfTeX v1 glyph runs, not the nested boxes that attribute an
-    /// entire paragraph to its final source line. Ignore external inputs.
+    /// Read pdfTeX v1 glyph runs. Keep single-baseline layout records
+    /// separate, since a nested box can cover a whole paragraph.
     private static func decode(
         _ bytes: UnsafeBufferPointer<UInt8>, roots: [String], input: BuildInput
     ) -> Decoded? {
@@ -316,8 +404,14 @@ public final class SyncTeXIndex: Sendable {
                 if consume(44) { _ = number() }
                 guard consume(58), number() != nil, consume(44) else { continue }
                 pageBottom = number()
-            case 120 where page > 0:  // x<tag>,<line>[,<column>]:<h>,<v>
-                guard let tag = number(), tags[tag] != nil, consume(44), let line = number(), line > 0 else {
+            case 120, 103, 104, 114, 40:  // x, g, h, r, ( — glyph, glue, void box, rule, horizontal box
+                guard page > 0, let tag = number(), let path = tags[tag],
+                    consume(44), let line = number(), line > 0
+                else {
+                    continue
+                }
+                let glyph = bytes[start] == 120
+                if !glyph && ((current?.tag == tag && current?.line == line) || result.runs[path]?[line] != nil) {
                     continue
                 }
                 if consume(44) { _ = number() }
@@ -329,6 +423,22 @@ public final class SyncTeXIndex: Sendable {
                 let x = (Double(h) + ox) * scale
                 let y = (Double(v) + oy) * scale
                 guard abs(x) < 30000, abs(y) < 30000 else { continue }
+                if !glyph {
+                    guard v != pageBottom else { continue }
+                    if let old = result.boxes[path]?[line] {
+                        guard old.page > 0 else { continue }
+                        // Page zero marks a non-unique target. No later
+                        // record may resurrect that line as a single hit.
+                        let same = old.page == page && abs(old.y - y) < 5
+                        result.boxes[path]?[line] = Run(
+                            page: same ? page : 0, x: min(old.x, x), endX: max(old.endX, x), y: old.y)
+                    } else {
+                        guard runs < 500_000 else { return nil }
+                        runs += 1
+                        result.boxes[path, default: [:]][line] = Run(page: page, x: x, endX: x, y: y)
+                    }
+                    continue
+                }
                 if let last = current, last.tag == tag, last.line == line, abs(last.run.y - y) < 5 {
                     current?.run.x = min(x, last.run.x)
                     current?.run.endX = max(x, last.run.endX)
