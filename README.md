@@ -185,7 +185,7 @@ scripts/build.sh
 open .build/Local/Coset.app
 ```
 
-For a separate universal development build, run `COSET_NIGHTLY_VERSION=0.9.0 COSET_NIGHTLY_BUILD=24 scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
+For a separate universal development build, run `COSET_NIGHTLY_VERSION=0.9.0 COSET_NIGHTLY_BUILD=25 scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
 
 By default, rebuilding Nightly changes its ad hoc signature and macOS can ask for Keychain access again. For a personal development build, choose the 40-character fingerprint of your **Apple Development** certificate from `security find-identity -v -p codesigning`. Pass it as `COSET_NIGHTLY_SIGN_IDENTITY` to the Nightly build or store just that fingerprint in `.build/Nightly/signing-identity.local` for repeated builds. This is the public certificate fingerprint. Keep the private key in Keychain. The first signed Nightly may need its own approval. Future builds check that macOS recognizes the previous signed Nightly and the new one as the same app. Signing choices for Nightly do not affect release or test builds.
 

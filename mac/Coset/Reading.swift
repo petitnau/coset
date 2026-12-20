@@ -1,6 +1,7 @@
 import AppKit
 import CosetTypeset
 import PDFKit
+import QuartzCore
 
 /// Capture identity at submission, not when a compiler callback happens
 /// to run. A map always travels with the exact PDF it was generated for.
@@ -64,7 +65,9 @@ final class ReadingCoordinator {
     private var sourceObserver: ReadingObserver?
     private var paperObserver: ReadingObserver?
     private weak var queuedPaper: PaperView?
-    private var frame: Timer?
+    private var frame: CADisplayLink?
+    private var framePending = false
+    private var alignment: LinkedScroll.Alignment?
     private var moving = false
     private var settle: Timer?
     private var needsFollow = false
@@ -82,6 +85,8 @@ final class ReadingCoordinator {
         waitingForEditor = nil
         frame?.invalidate()
         frame = nil
+        framePending = false
+        alignment = nil
         needsFollow = false
         settle?.invalidate()
         settle = nil
@@ -456,6 +461,10 @@ final class ReadingCoordinator {
         pending = nil
         waitingForEditor = nil
         leader = side
+        if linked && settle == nil {
+            alignment = LinkedScroll(p)?.alignment(from: side)
+            scheduleBookmark()
+        }
         if side == .pdf {
             p.preview?.pin = nil
             hiddenPDF = nil
@@ -471,88 +480,61 @@ final class ReadingCoordinator {
         if linked {
             needsFollow = true
             schedule()
-        }
-        if side == .pdf || linked {
-            if let settle {
-                settle.fireDate = Date(timeIntervalSinceNow: 0.12)
-                return
-            }
-            let timer = Timer(timeInterval: 0.12, repeats: false) { [weak self] _ in
-                guard let self else { return }
-                self.settle = nil
-                guard let pdf = self.project?.preview else { return }
-                pdf.pin = self.bookmark(pdf)
-            }
-            settle = timer
-            RunLoop.main.add(timer, forMode: .common)
+        } else if side == .pdf {
+            scheduleBookmark()
         }
     }
 
-    private func schedule() {
-        guard frame == nil else { return }
-        // One replaceable frame, including while a scroller tracks in the
-        // event-tracking run loop. No process or background queue per tick.
-        let timer = Timer(timeInterval: 1 / 60.0, repeats: false) { [weak self] _ in
-            self?.frame = nil
-            self?.follow()
+    private func scheduleBookmark() {
+        if let settle {
+            settle.fireDate = Date(timeIntervalSinceNow: 0.12)
+            return
         }
-        frame = timer
+        let timer = Timer(timeInterval: 0.12, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.settle = nil
+            self.frame?.invalidate()
+            self.frame = nil
+            // An occluded window can stop receiving display callbacks.
+            self.drainFollowFrame()
+            self.alignment = nil
+            guard let pdf = self.project?.preview else { return }
+            pdf.pin = self.bookmark(pdf)
+        }
+        settle = timer
         RunLoop.main.add(timer, forMode: .common)
     }
-    private func follow() {
-        guard linked, needsFollow, let p = project, let pdf = p.preview, let map = pdf.map,
-            map.build.matches(p), pdf.stack?.surface.version ?? -1 < 0,
-            let editor = p.editor, let path = p.active?.path, map.build.files[path] == editor.fileID,
-            let source = editor.readingClip, let paper = pdf.readingClip
-        else { return }
+
+    private func schedule() {
+        framePending = true
+        scheduleBookmark()
+        guard frame == nil, let view = project?.preview else { return }
+        // Read the latest clip position once per display refresh. Restarting
+        // a 16 ms timer on the next wheel event can skip every other frame.
+        let link = view.displayLink(target: self, selector: #selector(drainFollowFrame))
+        frame = link
+        link.add(to: .main, forMode: .common)
+    }
+    @objc func drainFollowFrame() {
+        guard framePending else { return }
+        framePending = false
+        guard linked, needsFollow, let leader, let p = project, let link = LinkedScroll(p) else { return }
         needsFollow = false
         moving = true
         defer { moving = false }
         #if COSET_QA
             followCount += 1
         #endif
-        let index = map.index
+        guard var origin = link.origin(from: leader) else { return }
+        if let alignment, alignment.index == ObjectIdentifier(link.index) {
+            origin.y = alignment.adjusted(origin.y)
+        }
         switch leader {
         case .source:
-            guard let center = editor.visiblePassage(caret: false) else { return }
-            let line = editor.row(containing: center.offset) + 1
-            let span = index.range(path, line: line)
-            let progress = Double(center.offset - (span?.location ?? 0)) / Double(max(span?.length ?? 1, 1))
-            let (a, b) = index.neighbors(path, line: line)
-            let middle = index.forward(path, line: line, progress: progress)
-            let rows = [a, middle, b].compactMap { $0 }
-            let points = rows.compactMap { hit -> (CGFloat, CGFloat)? in
-                guard let at = editor.offset(for: hit, in: index), let box = editor.position(at),
-                    let y = pdf.coordinate(page: hit.page, y: hit.y)
-                else { return nil }
-                return (source.convert(box, from: editor).midY, y)
-            }
-            guard let target = Self.interpolate(points, in: Viewport(source), other: Viewport(paper)) else {
-                return
-            }
-            pdf.pin = nil
-            pdf.alignCoordinate(target.0, at: target.1)
+            link.pdf.pin = nil
+            if abs(origin.y - link.paper.bounds.minY) > 0.25 { link.pdf.restore(origin) }
         case .pdf:
-            guard let spot = pdf.spot(at: 0.5),
-                let hit = index.reverse(page: spot.page, x: nil, y: spot.y, within: paper.bounds.height * 0.48),
-                hit.path == path
-            else { return }
-            // Never open another file just to follow a scroll. The explicit
-            // reverse jump is the only path which calls Project.select.
-            let (a, b) = index.neighbors(path, line: hit.line)
-            let rows = [a, hit, b].compactMap { $0 }
-            let points = rows.compactMap { row -> (CGFloat, CGFloat)? in
-                guard let at = editor.offset(for: row, in: index), let box = editor.position(at),
-                    let y = pdf.coordinate(page: row.page, y: row.y)
-                else { return nil }
-                return (y, source.convert(box, from: editor).midY)
-            }
-            guard let target = Self.interpolate(points, in: Viewport(paper), other: Viewport(source)) else {
-                return
-            }
-            let origin = Viewport(source).origin(target.0, at: target.1)
-            if abs(origin.y - source.bounds.minY) > 0.5 { editor.restore(origin) }
-        case nil: break
+            if abs(origin.y - link.source.bounds.minY) > 0.5 { link.editor.restore(origin) }
         }
     }
 
@@ -579,7 +561,7 @@ final class ReadingCoordinator {
         let sorted = points.sorted { $0.0 < $1.0 }
         let mid = rect.midY
         if let lower = sorted.last(where: { $0.0 <= mid }), let upper = sorted.first(where: { $0.0 > mid }),
-            upper.0 - lower.0 > 1, upper.1 >= lower.1, upper.1 - lower.1 < 3 * other.height
+            upper.0 > lower.0, upper.1 >= lower.1, upper.1 - lower.1 < 3 * other.height
         {
             let weight = (mid - lower.0) / (upper.0 - lower.0)
             return (lower.1 + weight * (upper.1 - lower.1), 0.5)
@@ -676,7 +658,7 @@ private final class ReadingObserver: NSObject {
         let momentum = event?.type == .scrollWheel && event?.momentumPhase.isEmpty == false
         guard coordinator?.input(side, momentum: momentum) == true else { return }
         track()
-        coordinator?.moved(side)
+        if note.name == NSScrollView.didLiveScrollNotification { coordinator?.moved(side) }
     }
     @objc private func changed() {
         guard let clip else { return }

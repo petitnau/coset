@@ -259,6 +259,99 @@ extension QA {
         return failures
     }
 
+    /// Advance the same frame callback used by the display link, with exact
+    /// two-point input in each direction. Native scroll notifications and
+    /// display timing are exercised separately in checkLongReading.
+    @MainActor private static func checkScrollMotion(
+        _ p: Project, editor: SourceView, pdf: PaperView, map: ReadingMap, path: String, anchor: Int
+    ) async throws {
+        let sample = (editor.string as NSString).range(of: "Observation 5.").location
+        guard let source = editor.readingClip, let paper = pdf.readingClip,
+            let sampleBox = editor.position(sample), let box = editor.position(anchor),
+            let sampleHit = map.index.forward(path, line: editor.row(containing: sample) + 1),
+            let samplePDF = pdf.coordinate(page: sampleHit.page, y: sampleHit.y)
+        else { throw CosetError("No matching paragraph for linked scroll") }
+        for side in [ReadingCoordinator.Side.source, .pdf] {
+            let (driver, follower) = side == .source ? (source, paper) : (paper, source)
+            let begin =
+                (side == .source ? source.convert(sampleBox, from: editor).midY : samplePDF)
+                - driver.bounds.height / 2
+            let step = (driver.isFlipped ? 2 : -2) * driver.bounds.height / driver.frame.height
+            let scale = (follower.isFlipped ? 1 : -1) * follower.frame.height / follower.bounds.height
+            func move(to y: CGFloat) -> CGFloat {
+                p.reading.input(side)
+                driver.scroll(to: CGPoint(x: driver.bounds.minX, y: y))
+                p.reading.moved(side)
+                p.reading.drainFollowFrame()
+                return follower.bounds.minY * scale
+            }
+            let start = ProcessInfo.processInfo.systemUptime
+            let points = (0...850).map { move(to: begin + CGFloat($0) * step) }
+            let motion = zip(points.dropFirst(), points).map { $0 - $1 }
+            let backwards = (0...850).reversed().map { move(to: begin + CGFloat($0) * step) }
+            let returning = zip(backwards, backwards.dropFirst()).map { $0 - $1 }
+            let delta = zip(backwards.reversed(), points).map { abs($0 - $1) }.max()!
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let both = motion + returning
+            let reversals = both.filter { $0 < -0.5 }.count
+            output(
+                "Motion from \(side) in \(elapsed)s, \(both.count) steps, total \(motion.reduce(0, +)), "
+                    + "worst \(both.min()!) ... \(both.max()!), backwards \(reversals), retrace error \(delta)")
+            try require(
+                motion.reduce(0, +) > 400 && both.min()! >= -0.5 && both.max()! < 9 && delta < 1.5,
+                "Linked scroll jumped, reversed or drifted across wraps or page boundaries from \(side)")
+
+            editor.place(.init(offset: anchor, fraction: 0.85))
+            click(editor, CGPoint(x: box.midX, y: box.midY))
+            try await Task.sleep(nanoseconds: 120_000_000)
+            let y = follower.bounds.minY * scale
+            let movement = move(to: driver.bounds.minY + step) - y
+            output("Motion from \(side) immediately after 85% jump was \(movement) points")
+            try require(movement >= -0.5 && movement < 9, "Recentred abruptly after an explicit jump")
+        }
+        try checkZoomedPageGap(p, editor: editor, pdf: pdf, map: map, path: path, from: sampleHit.line)
+    }
+
+    @MainActor private static func checkZoomedPageGap(
+        _ p: Project, editor: SourceView, pdf: PaperView, map: ReadingMap, path: String, from line: Int
+    ) throws {
+        let rows = map.index.scrollRows(path)
+        let saved = pdf.reading
+        p.reading.cancel()
+        defer {
+            p.reading.cancel()
+            pdf.align(to: saved)
+        }
+        pdf.magnify(5.5 / pdf.scaleFactor)
+        guard let source = editor.readingClip, let paper = pdf.readingClip,
+            let pair = zip(rows, rows.dropFirst()).first(where: { $0.line >= line && $0.page < $1.page }),
+            let a = pdf.coordinate(page: pair.0.page, y: pair.0.y),
+            let b = pdf.coordinate(page: pair.1.page, y: pair.1.y)
+        else { throw CosetError("No page gap to test") }
+        let step = (paper.isFlipped ? 2 : -2) * paper.bounds.height / paper.frame.height
+        let steps = Int((b - a) / step)
+        try require(steps > 200, "Zoomed page break should span hundreds of points")
+        var previous: CGFloat?
+        var largest: CGFloat = 0
+        var stalled = 0
+        var longest = 0
+        for i in -10...steps + 10 {
+            p.reading.input(.pdf)
+            paper.scroll(to: .init(x: paper.bounds.minX, y: a - paper.bounds.height / 2 + CGFloat(i) * step))
+            p.reading.moved(.pdf)
+            p.reading.drainFollowFrame()
+            let now = source.bounds.minY * (source.isFlipped ? 1 : -1)
+            if let previous {
+                largest = max(largest, abs(now - previous))
+                stalled = abs(now - previous) < 0.01 ? stalled + 1 : 0
+                longest = max(longest, stalled)
+            }
+            previous = now
+        }
+        output("PDF page gap at 550% over \(steps) steps, longest pause \(longest), largest change \(largest)")
+        try require(largest < 9 && longest < 20, "Lost the source in a zoomed page margin")
+    }
+
     @MainActor private static func checkLongReading(_ p: Project, _ window: NSWindow, chapter: String)
         async throws -> [String]
     {
@@ -272,7 +365,16 @@ extension QA {
             .joined(separator: "\n\n")
         let version = p.pageVersion
         let labels = "\n\\label{qa:double}\\label{qa:double}\n\\ref{qa:double} and \\ref{qa:missing}.\n"
-        editor.replace(NSRange(location: editor.string.utf16.count, length: 0), with: "\n\n" + long + labels)
+        let prose = (1...30)
+            .map { i in
+                let body = String(
+                    repeating: "Each element belongs to exactly one left coset of $H$ in $G$. ", count: i % 6 + 1)
+                return "Observation \(i). " + body + "\nThe claim follows.\nSo does the converse.\n"
+                    + (i % 4 == 0 ? "\\[ xH = yH \\iff x^{-1}y \\in H. \\]\n% A note for the author.\n" : "")
+            }
+            .joined(separator: "\n")
+        editor.replace(
+            NSRange(location: editor.string.utf16.count, length: 0), with: "\n\n" + long + labels + "\n" + prose)
         try await completeBuild(p, after: version)
         guard let pdf = p.preview, let map = pdf.map, let clip = pdf.readingClip,
             let source = editor.readingClip
@@ -448,6 +550,19 @@ extension QA {
         }
         try require(priorY > 1, "Source did not follow forward PDF motion.")
         for failure in reversals { output(failure) }
+        let count = p.reading.followCount
+        let startY = source.bounds.minY
+        let tick = ProcessInfo.processInfo.systemUptime
+        for i in 1...64 {
+            scroll(.source, to: startY + CGFloat(i) * 2)
+            try await Task.sleep(nanoseconds: 7_000_000)
+        }
+        let duration = ProcessInfo.processInfo.systemUptime - tick
+        try await Task.sleep(nanoseconds: 170_000_000)
+        let frames = p.reading.followCount - count
+        output("Delivered \(frames) linked frames for 64 events over \(duration)s")
+        try require(frames > 0 && frames <= 64 && p.reading.leader == .source, "Frame loss or echo")
+        try await checkScrollMotion(p, editor: editor, pdf: pdf, map: map, path: path, anchor: at)
         let unchanged = editor.visibleRect
         let top =
             clip.constrainBoundsRect(
@@ -559,10 +674,21 @@ extension QA {
         try await Task.sleep(nanoseconds: 320_000_000)
         let seen = recovered.fraction(pausedTarget) ?? -1
         clickPDF(recovered, pausedTarget)
-        try await wait("explicit reverse jump from PDF-only mode") {
-            guard p.layout == .split, let target = p.editor, target.window != nil else { return false }
-            return target.row(containing: target.selectedRange().location) + 1 == pausedTarget.line
-                && abs((target.passage(at: target.selectedRange().location)?.fraction ?? -1) - seen) < 0.04
+        do {
+            try await wait("explicit reverse jump from PDF-only mode") {
+                guard p.layout == .split, let target = p.editor, target.window != nil else { return false }
+                return target.row(containing: target.selectedRange().location) + 1 == pausedTarget.line
+                    && abs((target.passage(at: target.selectedRange().location)?.fraction ?? -1) - seen) < 0.04
+            }
+        } catch {
+            if let target = p.editor {
+                let offset = target.selectedRange().location
+                output(
+                    "Expected \(pausedTarget.line) at \(seen), got \(target.row(containing: offset) + 1) "
+                        + "at \(target.passage(at: offset)?.fraction ?? -1), \(p.layout), \(p.notice)")
+            }
+            logPosition(p, "PDF-only")
+            throw error
         }
         output(
             "PASS  Split, source-only and PDF-only, stale file and edition lookups, paused PDF, failure and recovery"

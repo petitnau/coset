@@ -64,6 +64,30 @@ struct SyncTeXIndexTests {
         #expect(map.reverse(page: 2, x: nil, y: 120, within: 30) == nil)
     }
 
+    @Test func scrollOrderKeepsWrapsAndBypassesFloatsAndSharedBaselines() throws {
+        let path = "sections/main.tex"
+        let map = try #require(
+            try index(
+                "Introduction.\nA floating caption.\nA long line.\nSame paragraph.\nNext.\nLast.",
+                records: """
+                    x2,1:1000,6578176
+                    x2,2:1000,24000000
+                    x2,3:1000,7893811
+                    x2,3:1000,9209446
+                    x2,4:8000,9209446
+                    x2,5:1000,10525082
+                    x2,6:1000,11840717
+                    """))
+        let rows = map.scrollRows(path)
+        #expect(rows.map(\.line) == [1, 3, 3, 5, 6])
+        #expect(rows.filter { $0.line == 3 }.map(\.progress) == [0.25, 0.75])
+        #expect(zip(rows, rows.dropFirst()).allSatisfy { $0.y < $1.y })
+        #expect(map.scrollRows("missing.tex").isEmpty)
+        // The user can still deliberately jump to either location.
+        #expect(map.jump(path, line: 2)?.line == 2)
+        #expect(map.jump(path, line: 4)?.line == 4)
+    }
+
     @Test func explicitLayoutHitsNeverSteerScrollingOrResurrectAmbiguity() throws {
         let path = "sections/main.tex"
         let map = try #require(
@@ -99,6 +123,7 @@ struct SyncTeXIndexTests {
         #expect(map.forward(path, line: 3) == nil)
         #expect(map.reverse(page: 1, x: nil, y: 140, within: 1) == nil)
         #expect(map.neighbors(path, line: 4).1?.line == 9)
+        #expect(map.scrollRows(path).map(\.line) == [1, 9])
         for i in [0, 6, 7, 8, 100] {
             #expect(map.jump(path, line: i) == nil)
         }

@@ -4,7 +4,7 @@
 
 1. Open **Example Paper** in a disposable workspace, or copy the whole `demo/` folder. Use **View → Source and PDF**. Open `sections/counting.tex`. Leave the preview menu on **Independent**.
 2. Scroll until “For each” in Lagrange’s proof is low in the source pane. ⌘-click it. The first line of the proof should appear directly across from the source. Try ⇧⌘J and a double-click back from the PDF. Then ⌘-click the displayed permutation equation and the `\includegraphics` line above the proof.
-3. Enable **Link Scrolling** with ⌃⌘L. Scroll either pane. Drag the divider or zoom the PDF. Scroll into a different PDF chapter. The source tab stays where it was until a deliberate jump.
+3. Enable **Link Scrolling** with ⌃⌘L. Scroll slowly across a paragraph and a page break. Reverse direction and try the other pane. After a ⌘-click low in the window, the first small scroll should keep the passage in view. Drag the divider or zoom the PDF. Scroll into a different PDF chapter. The source tab stays where it was until a deliberate jump.
 4. Place the caret in `\ref{cor:partition}`. Choose **Edit → Show Definition in PDF** (⌃⌥⌘J) or the reference context menu. The PDF is held at the corollary in `main.tex` while the source remains in `counting.tex`. You can type and scroll here or browse the PDF. A ⌘-click still goes to the printed reference itself.
 5. In the disposable copy, insert `\newpage` followed by `\vspace*{120pt}` just before `\begin{corollary}\label{cor:partition}` in `main.tex`. Save. Check the held statement after it changes pages. Use **Back to Writing** (⌃⌘H) to return to the updated proof. Disable linking and verify neither pane moves.
 

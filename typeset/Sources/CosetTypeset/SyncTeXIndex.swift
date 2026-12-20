@@ -16,12 +16,62 @@ public final class SyncTeXIndex: Sendable {
         public let progress: Double
     }
 
+    /// One ordered sequence for both scroll directions. Keep every wrapped
+    /// baseline, but only one source position per printed baseline. A float
+    /// can move past several paragraphs, so retain the longest increasing
+    /// subsequence rather than letting it displace the text that follows.
+    /// Explicit clicks still have access to the full, unordered index.
+    public struct ScrollRow: Sendable {
+        public let line: Int
+        public let progress: Double
+        public let page: Int
+        public let y: Double
+
+        fileprivate static func ordered(_ lines: [Int], _ rows: [Int: [Hit]]) -> [ScrollRow] {
+            var list = [ScrollRow]()
+            var previous = [Int]()
+            var tails = [Int]()
+            for line in lines {
+                for hit in rows[line] ?? [] {
+                    let row = ScrollRow(line: line, progress: hit.progress, page: hit.page, y: hit.y)
+                    // Nearly all runs arrive in reading order.
+                    var low = tails.count
+                    if let last = tails.last, (list[last].page, list[last].y) >= (row.page, row.y) {
+                        low = 0
+                    }
+                    var high = tails.count
+                    while low < high {
+                        let mid = (low + high) / 2
+                        let other = list[tails[mid]]
+                        if (other.page, other.y) < (row.page, row.y) { low = mid + 1 } else { high = mid }
+                    }
+                    if low < tails.count {
+                        let other = list[tails[low]]
+                        if other.page == row.page && other.y == row.y { continue }
+                    }
+                    previous.append(low > 0 ? tails[low - 1] : -1)
+                    if low == tails.count { tails.append(list.count) } else { tails[low] = list.count }
+                    list.append(row)
+                }
+            }
+            guard var cursor = tails.last, tails.count != list.count else { return list }
+            var result = [ScrollRow]()
+            result.reserveCapacity(tails.count)
+            while cursor >= 0 {
+                result.append(list[cursor])
+                cursor = previous[cursor]
+            }
+            return result.reversed()
+        }
+    }
+
     private struct Source: Sendable {
         let starts: [Int]
         let lines: [Substring]
         let lengths: [Int]
         let unique: [Substring: Int]
         let printed: [Int]
+        let scrollRows: [ScrollRow]
         let rows: [Int: [Hit]]
         let boxes: [Int: Hit]
         let ambiguous: Set<Int>
@@ -86,6 +136,7 @@ public final class SyncTeXIndex: Sendable {
             self.boxes = targets
             self.ambiguous = ambiguous
             printed = rows.keys.sorted()
+            scrollRows = ScrollRow.ordered(printed, rows)
         }
 
         // pdfTeX often attributes every glyph of a display to its closing
@@ -154,6 +205,8 @@ public final class SyncTeXIndex: Sendable {
     private let files: [String: Source]
     private let pages: [Int: [Hit]]
     public let pageCount: Int
+
+    public func scrollRows(_ path: String) -> [ScrollRow] { files[path]?.scrollRows ?? [] }
 
     public func line(_ path: String, at offset: Int) -> Int? {
         guard let file = files[path], offset >= 0, let end = file.starts.last, let last = file.lengths.last,
