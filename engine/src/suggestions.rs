@@ -198,6 +198,17 @@ impl Replica {
         }).collect())
     }
 
+    // If both writers submitted the same draft, display one consistent
+    // owner after sync. Replies and approval markers stay independent.
+    fn submission(&self, obj: &ObjId) -> Result<Option<Note>> {
+        Ok(self
+            .doc
+            .get_all(obj, "submittedBy")?
+            .into_iter()
+            .filter_map(|(value, _)| serde_json::from_str::<Note>(value.to_str()?).ok())
+            .min_by(|a, b| (a.time, &a.author).cmp(&(b.time, &b.author))))
+    }
+
     fn list_suggestions(&mut self, file: &ObjId, request: &Value) -> Result<Value> {
         let mut rows = vec![];
         let keys: Vec<String> = match request.get("threads") {
@@ -224,6 +235,9 @@ impl Replica {
                 continue;
             };
             let (state, diverged) = self.review_state(&obj, tracked, version)?;
+            if let Some(note) = self.submission(&obj)? {
+                proposal.note = note;
+            }
             let Ok(placement) = self.comment_placement(&obj, &mut proposal) else {
                 continue;
             };

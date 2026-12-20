@@ -5,6 +5,7 @@ use super::*;
 use automerge::PatchAction;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 const AMBIGUOUS: &str = "The surrounding text changed too. Coset can’t place this passage safely. Review it in the source.";
 const LARGE: &str =
@@ -25,6 +26,10 @@ pub struct Passage {
     file: String,
     #[serde(skip)]
     anchor: String,
+    #[serde(skip)]
+    fork: Arc<[ChangeHash]>,
+    #[serde(skip)]
+    author: String,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +258,30 @@ fn before(p: &Range<usize>, s: &Range<usize>) -> bool {
     p.end <= s.start && !(p.is_empty() && s.is_empty() && p.start == s.start)
 }
 
+// A splice can be disjoint in UTF-16 and still change the very same word.
+// In particular prefixing "finite" with "in" must not prefix a concurrent
+// replacement "abelian". A separate sentence or paragraph ends in a
+// separator, so adding it immediately before the passage remains safe.
+fn same_word(base: &[u16], a: &Run, a_text: &[u16], b: &Run, b_text: &[u16]) -> bool {
+    let word = |&unit: &u16| {
+        char::from_u32(unit.into()).is_none_or(|c| {
+            c.is_alphanumeric() || c == '_' || unicode_normalization::char::is_combining_mark(c)
+        })
+    };
+    let edge = |r: &Run, text: &[u16], last: bool| {
+        let part = if r.base.is_empty() {
+            &text[r.tip.clone()]
+        } else {
+            &base[r.base.clone()]
+        };
+        (if last { part.last() } else { part.first() }).is_some_and(word)
+    };
+    a.base.end <= b.base.start
+        && edge(a, a_text, true)
+        && edge(b, b_text, false)
+        && base[a.base.end..b.base.start].iter().all(word)
+}
+
 impl Replica {
     pub fn compare_passages(
         &mut self,
@@ -280,6 +309,8 @@ impl Replica {
                 .is_some_and(|p| p.base == edit.base && to[p.tip.clone()] == from[edit.tip.clone()])
         });
         let theirs = group(&base, changes, &ours, &proof_interiors(&original));
+        let fork: Arc<[ChangeHash]> = Self::hashes(fork)?.into();
+        let child_body = child.body(id)?;
         let file = self.object(id)?;
         let mut pending = vec![];
         for key in self
@@ -299,12 +330,16 @@ impl Replica {
         let mut result = vec![];
         let mut quoted = 0;
         for (i, run) in theirs.iter().enumerate() {
-            let first = ours.partition_point(|p| before(&p.base, &run.base));
-            let overlap = &ours[first..];
-            let n = overlap
-                .iter()
-                .take_while(|p| !before(&run.base, &p.base))
-                .count();
+            let mut first = ours.partition_point(|p| before(&p.base, &run.base));
+            let mut stop = first + ours[first..].partition_point(|p| !before(&run.base, &p.base));
+            while first > 0 && same_word(&base, &ours[first - 1], &to, run, &from) {
+                first -= 1;
+            }
+            while stop < ours.len() && same_word(&base, run, &from, &ours[stop], &to) {
+                stop += 1;
+            }
+            let overlap = &ours[first..stop];
+            let n = overlap.len();
             let conflict = n != 0;
             let left = if conflict {
                 run.base.start.min(overlap[0].base.start)
@@ -399,6 +434,19 @@ impl Replica {
                 child.mark(id, a)?,
                 edge(child, &replacement, b)?,
             ))?);
+            // Credit the writer of the changed text, independently of who
+            // brings it across or approves it on the destination branch.
+            let author = if run.tip.is_empty() {
+                None
+            } else {
+                child
+                    .doc
+                    .get(&child_body, run.tip.start)?
+                    .and_then(|(_, op)| match op {
+                        ObjId::Id(_, actor, _) => authorship::name(&actor).map(str::to_owned),
+                        _ => None,
+                    })
+            };
             result.push(Passage {
                 start,
                 base: common,
@@ -410,6 +458,8 @@ impl Replica {
                 thread,
                 file: id.to_owned(),
                 anchor,
+                fork: fork.clone(),
+                author: author.unwrap_or_default(),
             });
         }
         Ok(result)
@@ -426,10 +476,87 @@ impl Replica {
             "Both drafts changed this passage. Inspect the result before suggesting it."
         );
         let id = &p.file;
-        let b = self.mark(id, p.start + p.original.encode_utf16().count())?;
-        let request = json!({"edits":[{"a":p.anchor,"b":b,"original":p.original,"replacement":p.replacement}],"time":time});
-        let result = self.write_tracks(&[(id, self.object(id)?, &request)], Some(&p.thread))?;
-        decode(string(&result, "data")?)
+        let end = p
+            .start
+            .checked_add(p.original.encode_utf16().count())
+            .context(STALE)?;
+        let mut draft = Proposal {
+            a: p.anchor.clone(),
+            b: self.mark(id, end)?,
+            last: None,
+            original: p.original.clone(),
+            replacement: p.replacement.clone(),
+            note: Note {
+                author: p.author.clone(),
+                time: 0,
+                text: String::new(),
+            },
+        };
+        ensure!(draft.valid(), STALE);
+        draft.pin_last(self, id, end)?;
+        ensure!(
+            draft.span(self, id, &self.text(id)?.encode_utf16().collect::<Vec<_>>())?
+                == (p.start, end),
+            STALE
+        );
+
+        // Only depend on the fork and the characters actually selected on
+        // main. Even after an explicit conflict resolution, two reviewers
+        // with unrelated edits elsewhere must create the very same draft.
+        let body = self.body(id)?;
+        // One actor's latest selected operation covers all of its earlier
+        // ones. A paragraph typed one key at a time needs one dependency.
+        let mut latest = HashMap::new();
+        let mut include = |op: ObjId| -> Result<()> {
+            let ObjId::Id(counter, ref actor, _) = op else {
+                bail!(STALE)
+            };
+            let item = latest.entry(actor.clone()).or_insert((0, ObjId::Root));
+            if counter > item.0 {
+                *item = (counter, op);
+            }
+            Ok(())
+        };
+        let mut at = p.start;
+        if p.original.is_empty() {
+            if let Some((_, op)) = self.doc.get(&body, at)? {
+                include(op)?;
+            }
+        }
+        for c in p.original.chars() {
+            include(self.doc.get(&body, at)?.context(STALE)?.1)?;
+            at += c.len_utf16();
+        }
+        let mut deps: BTreeSet<_> = p.fork.iter().copied().collect();
+        for (_, op) in latest.into_values() {
+            deps.insert(self.doc.hash_for_opid(&op).context(STALE)?);
+        }
+        let deps = deps.into_iter().collect::<Vec<_>>();
+        let mut basis = self.fork();
+        basis.doc.isolate(&deps);
+        let mut pos = basis.resolve(id, &draft.a)?;
+        let stop = match (&draft.last, draft.original.chars().last()) {
+            (Some(last), Some(c)) => basis.resolve(id, last)? + c.len_utf16(),
+            _ => pos,
+        };
+        // A deletion on main need not be in the history of the surviving
+        // letters. Record any such gap in this immutable revision only.
+        let mut gaps = vec![];
+        if stop != pos + (end - p.start) {
+            let mut offset = p.start;
+            for (i, c) in p.original.chars().enumerate() {
+                let next = basis.resolve(id, &self.mark(id, offset)?)?;
+                ensure!(next >= pos, STALE);
+                if next > pos {
+                    gaps.push((i, next - pos));
+                }
+                pos = next + c.len_utf16();
+                offset += c.len_utf16();
+            }
+            ensure!(pos == stop, STALE);
+        }
+        draft.b = basis.mark(id, stop)?;
+        self.write_passage(id, &p.thread, draft, deps, &gaps, time)
     }
 }
 

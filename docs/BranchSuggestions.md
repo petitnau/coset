@@ -13,11 +13,14 @@ Start with two disposable writers sharing a copy of the Example Paper. For a sel
 - Compare a direct child from its open parent. Only text files present at the fork and on both tips participate. Renames follow file IDs. No file operation, binary, pending suggestion or discussion is imported.
 - The sheet is a private snapshot. The folder service rechecks the selection on submission. A received change never silently replaces the text being read. Offline comparisons use downloaded history. Missing history requires finishing sync.
 - Intervening parent edits can split a proof into several safe passages. Large replacements, overlapping pending changes and ambiguous surrounding rewrites require manual review. Grouping uses ordinary text boundaries and simple proof delimiters. It does not interpret TeX macros.
-- One proposal uses the normal 64 KiB limit on each side. Reopening or retrying the same change cannot create another pending or accepted copy. Existing review and undo rules still apply. If disconnected writers independently start the same thread, review the converged thread before continuing a discussion.
+- Edits to the same word require review, even when one draft only adds a prefix or suffix. For example, changing `finite` to `abelian` on main and to `infinite` on the child presents both alternatives. A paragraph added above the proof stays in place.
+- One proposal uses the normal 64 KiB limit on each side. If two writers independently suggest and accept the same passage offline, reconnecting keeps one copy of the change, both discussions and both approvals. Existing review and undo rules still apply.
+- Use Coset 0.9 on the reviewing Mac to accept suggestions brought over from another branch. Earlier versions can keep editing the paper. Ordinary inline suggestions still use the existing review workflow.
 
 ## Local checks
 
 ```sh
+cargo test --release --locked -p coset-core --test branch_review_reconnect
 scripts/build.sh --tests
 COSET_TEST_COMPARISON=1 scripts/qa.sh --integration
 python3 -B tests/branches.py

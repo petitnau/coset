@@ -11,6 +11,9 @@ use automerge::{
 
 pub(super) const TRACKED: &str = "suggestion.v2.";
 const REVISED: &str = "This suggestion has changed. Check the latest text first.";
+// A branch replacement is anchored inside the replaced range. Readers
+// without this rule must never synthesize different ops for the same actor.
+const BRANCH_ROOT: &str = "branch.1.";
 
 struct Write {
     key: String,
@@ -176,7 +179,7 @@ impl Replica {
                     REVISED
                 );
                 ensure!(
-                    p.note.author == note.author,
+                    self.submission(&obj)?.as_ref().unwrap_or(&p.note).author == note.author,
                     "Only the author can edit a suggestion."
                 );
                 Some((obj, p, rev))
@@ -221,27 +224,11 @@ impl Replica {
     }
 
     pub(crate) fn track_files(&mut self, files: &[(&str, ObjId, &Value)]) -> Result<Value> {
-        self.write_tracks(files, None)
-    }
-
-    pub(super) fn write_tracks(
-        &mut self,
-        files: &[(&str, ObjId, &Value)],
-        passage: Option<&str>,
-    ) -> Result<Value> {
         // Check every original, author and thread version before opening a
         // transaction. The thread IDs in the response follow request order.
         let mut writes = Vec::new();
         for (id, file, request) in files {
-            for mut w in self.prepare_drafts(id, file, request)? {
-                // Only the internal single-passage path may choose a repeatable key.
-                if let Some(key) = passage {
-                    ensure!(
-                        writes.is_empty() && w.old.is_none() && self.doc.get(file, key)?.is_none(),
-                        "This passage has already been suggested."
-                    );
-                    w.key = key.to_owned();
-                }
+            for w in self.prepare_drafts(id, file, request)? {
                 writes.push((file, w));
             }
         }
@@ -257,6 +244,105 @@ impl Replica {
             .commit_with(CommitOptions::default().with_message(history::SUGGEST));
         let bytes = self.delta(&before)?;
         Ok(json!({"threads":names,"data":encode(&bytes),"token":digest(&bytes)}))
+    }
+
+    // Two writers can independently bring over the same passage offline.
+    // Give them the same map, draft text and initial revision. A shared key
+    // alone leaves two competing map values, hiding replies on one of them
+    // and allowing two independent approvals to insert the same words.
+    pub(super) fn write_passage(
+        &mut self,
+        id: &str,
+        key: &str,
+        mut draft: Proposal,
+        deps: Vec<ChangeHash>,
+        gaps: &[(usize, usize)],
+        time: i64,
+    ) -> Result<Vec<u8>> {
+        let before = self.version();
+        let file = self.object(id)?;
+        ensure!(
+            self.doc.get(&file, key)?.is_none(),
+            "This passage has already been suggested."
+        );
+        let mut maximum = 0;
+        for hash in &deps {
+            maximum = maximum.max(
+                self.doc
+                    .get_change_meta_by_hash(hash)
+                    .context(STALE)?
+                    .max_op,
+            );
+        }
+        let start = maximum.checked_add(1).context(STALE)?;
+        let replacement = std::mem::take(&mut draft.replacement);
+        let data = serde_json::to_string(&draft)?;
+        let revision = format!("{BRANCH_ROOT}{}", serde_json::to_string(gaps)?);
+        let seed = blake3::hash(&serde_json::to_vec(&(
+            "Coset branch draft 1",
+            key,
+            &data,
+            &replacement,
+            &revision,
+            &deps,
+        ))?);
+        let actor =
+            authorship::labelled_actor(seed.as_bytes()[..16].try_into()?, Some(&draft.note.author));
+        let obj = ObjectId::Id(OpId::new(start, &actor));
+        let body = ObjectId::Id(OpId::new(start + 1, &actor));
+        let put = |obj, name: &str, action| Op {
+            action,
+            obj,
+            key: Key::Map(name.into()),
+            pred: Vec::<OpId>::new().into(),
+            insert: false,
+        };
+        let mut ops = vec![
+            put(ObjectId::Id(op_id(&file)?), key, OpType::Make(ObjType::Map)),
+            put(obj.clone(), "draft", OpType::Make(ObjType::Text)),
+            put(obj.clone(), "data", OpType::Put(data.into())),
+            put(obj, "revision", OpType::Put(revision.into())),
+        ];
+        let mut prev = ElementId::Head;
+        for c in replacement.chars() {
+            let next = OpId::new(start + ops.len() as u64, &actor);
+            ops.push(Op {
+                action: OpType::Put(c.to_string().into()),
+                obj: body.clone(),
+                key: Key::Seq(prev),
+                pred: Vec::<OpId>::new().into(),
+                insert: true,
+            });
+            prev = ElementId::Id(next);
+        }
+        let packet = Change::from(automerge::ExpandedChange {
+            operations: ops,
+            actor_id: actor,
+            hash: None,
+            seq: 1,
+            start_op: start.try_into()?,
+            time: 0,
+            message: Some(history::SUGGEST.into()),
+            deps,
+            extra_bytes: vec![],
+        });
+        self.doc.apply_changes_batch(vec![packet])?;
+        // Keep the real submitter and wall clock out of the common revision,
+        // just as acceptance records its reviewers in separate operations.
+        let (_, thread) = self.doc.get(&file, key)?.context(REVISED)?;
+        let note = Note {
+            author: self.writer().unwrap_or("").into(),
+            text: String::new(),
+            time: time.max(0) as u64,
+        };
+        self.doc
+            .put(&thread, "submittedBy", serde_json::to_string(&note)?)?;
+        self.doc.commit_with(
+            CommitOptions::default()
+                .with_message(history::SUGGEST)
+                .with_time(time.max(0) / 1000),
+        );
+        self.delta(&before)
     }
 
     fn write_draft(&mut self, file: &ObjId, w: Write) -> Result<()> {
@@ -321,7 +407,7 @@ impl Replica {
                 .context(REVISED)?;
             ensure!(self.doc.hash_for_opid(&op) == Some(head), REVISED);
             let prev = v.to_str().context(REVISED)?;
-            if prev.is_empty() || prev.starts_with("reset.") {
+            if prev.is_empty() || prev.starts_with(BRANCH_ROOT) || prev.starts_with("reset.") {
                 break;
             }
             head = prev.parse().map_err(|_| anyhow!(REVISED))?;
@@ -416,16 +502,33 @@ impl Replica {
                 };
                 let mut next = Vec::new();
                 let mut text = String::new();
+                let (root, _) = self.doc.get_at(obj, "revision", &[rev])?.context(REVISED)?;
+                let branch = root.to_str().context(REVISED)?.strip_prefix(BRANCH_ROOT);
+                let gaps: Vec<(usize, usize)> = branch
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default();
+                let mut gaps = gaps.into_iter().peekable();
                 // list_range_at counts scalar entries. get_at uses the
                 // document's UTF-16 positions, as do the original marks.
                 let mut pos = at;
-                for c in current.original.chars() {
+                for (i, c) in current.original.chars().enumerate() {
+                    if let Some((_, length)) = gaps.next_if(|(index, _)| *index == i) {
+                        pos = pos.checked_add(length).context(STALE)?;
+                    }
                     let (value, refid) = self.doc.get_at(&body, pos, &[rev])?.context(STALE)?;
                     next.push(op_id(&refid)?);
                     text.push_str(value.to_str().context(STALE)?);
                     pos += c.len_utf16();
                 }
-                ensure!(text == current.original, STALE);
+                ensure!(text == current.original && gaps.next().is_none(), STALE);
+                // A paragraph inserted immediately before the selection
+                // and a fork-based approval otherwise use the same parent.
+                // Follow the first removed character's stable ID, so the
+                // replacement stays after any new introduction on main.
+                if branch.is_some() && !next.is_empty() {
+                    left = ElementId::Id(next[0].clone());
+                }
                 let mut old = selected.iter().peekable();
                 for id in &next {
                     if old.peek() == Some(&id) {

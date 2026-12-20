@@ -79,6 +79,8 @@ The folder service handles `compareBranch` on its bounded history worker. A read
 
 `suggestBranch` takes an opaque passage token. The worker recomputes the comparison, checks the token and creates an ordinary tracked suggestion on its private replica. The sole folder writer scans for external saves and verifies the parent branch, heads, child edit watermark, policy and writer before journaling that delta. The tracked key derives from the child identity, file, fork span and child wording. Retries therefore resolve to the same review thread. No new relay record or merge operation is involved. Service generation 9 uses the existing graceful handover from an older helper.
 
+The first draft also needs a common Automerge object. Its creation depends on the fork and the operations that supplied the selected characters on the parent. The `branch.1.` revision marker records any gaps left by deletions between those characters. Acceptance follows the first replaced character so a newly inserted paragraph immediately before it stays in place. Earlier clients can read the thread and reply, but cannot approve this revision. The branch writer supplies the initial text credit. A separate `submittedBy` value records who brought it over and when. If two people submit it offline, the earliest submission supplies the displayed owner. Replies and approval markers merge independently on the same thread.
+
 See [Branch suggestions](BranchSuggestions.md) for the walkthrough, fallback cases and test commands.
 
 ## Project History in 0.5
