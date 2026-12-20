@@ -12,11 +12,11 @@ Unzip the download and use Finder to drag **Coset** into **Applications** before
 
 ![Coset project selector with three sample papers](docs/Projects.png)
 
-## Updating to 0.8.2
+## Updating to 0.9.0
 
-Press Return or Tab to accept a completion. Return also continues LaTeX lists. Choose **View → Check References** to find missing or duplicate keys across the paper. These tools run locally, so coauthors can update independently.
+Try **View → Link Scrolling** (⌃⌘L) to [read the source and PDF together](#reading-source-and-pdf-together). To bring one proof back from a draft, open **File → Live Branches** on the parent and click **Compare…** beside the child. You can [suggest a single passage](docs/BranchSuggestions.md) and leave the rest of the draft alone.
 
-Choose **Coset → Check for Updates** in the regular Mac app. Quit normally to install the update and reopen your existing folder. Reference search and command suggestions run locally on Macs with 0.8. Each coauthor needs 0.7 or later to see [suggestions and comments](#suggesting-mode). Older builds show the approved source. macOS may ask for Keychain access again after an update.
+Choose **Coset → Check for Updates** in the regular Mac app. Quit normally to install the update and reopen your existing folder. Coauthors on 0.8.2 can keep editing and discussing suggestions. **Use 0.9 or later to accept a suggestion from another branch.** macOS may ask for Keychain access again after an update.
 
 ## Start a paper
 
