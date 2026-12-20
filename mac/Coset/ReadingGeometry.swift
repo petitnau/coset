@@ -173,7 +173,45 @@ private final class JumpHighlight: NSView {
 /// stay the same height while its visible content area shrinks.
 final class SourceScrollView: NSScrollView {
     private var resizing = false
+    private var ready: (() -> Void)?
+    private var queued = false
+
+    /// SwiftUI can construct this view several run loops before it has a
+    /// window or usable bounds. Wait for both before consuming a jump.
+    func whenAttached(_ action: @escaping () -> Void) {
+        ready = action
+        scheduleReady()
+    }
+
+    private var attached: Bool {
+        window != nil && documentView?.window != nil && contentView.bounds.width > 1
+            && contentView.bounds.height > 1
+    }
+
+    private func scheduleReady() {
+        guard ready != nil, !queued, attached else { return }
+        queued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.queued = false
+            guard self.attached, let action = self.ready else { return }
+            self.ready = nil
+            action()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        scheduleReady()
+    }
+
+    override func layout() {
+        super.layout()
+        scheduleReady()
+    }
+
     override func setFrameSize(_ size: NSSize) {
+        defer { scheduleReady() }
         guard !resizing, window != nil, size != frame.size, size.width > 80, size.height > 40,
             let editor = documentView as? SourceView, let passage = editor.resizePassage
         else {

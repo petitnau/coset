@@ -214,12 +214,13 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             id: project.activeID, text: project.activeText, selection: project.savedPosition(project.activeID))
         v.configureLineAuthors(in: scroll)
         project.redrawPeers()
-        DispatchQueue.main.async { [weak v, weak project] in
-            guard let v, let project else { return }
+        scroll.whenAttached { [weak v, weak project] in
+            guard let v, let project, project.editor === v else { return }
             if let window = v.window, window.firstResponder === window, project.sheet == nil, project.pane == .files
             {
                 window.makeFirstResponder(v)
             }
+            if let container = v.textContainer { v.layoutManager?.ensureLayout(for: container) }
             v.restore(project.scrollPositions[v.fileID] ?? .zero)
             project.reading.sourceReady(v)
         }

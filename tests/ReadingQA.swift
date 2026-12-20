@@ -40,6 +40,7 @@ extension QA {
         defer { window.orderOut(nil) }
         initial.update(data)
         try await wait("first visible page") { !initial.front.visiblePages.isEmpty }
+        try require(initial.front.spot(at: 0.1)?.page == 1, "Fresh preview opened at the end of the document")
         initial.front.magnify(1.5)
         initial.front.place(.init(page: 2, y: 270, fraction: 0.5))
         let reading = initial.front.reading
@@ -59,6 +60,26 @@ extension QA {
                 && spot?.page == 2 && abs((spot?.y ?? 0) - 270) < 2
         }
         output("PASS  Delayed PDF attachment retains manual zoom and page position")
+        let fresh = PaperStack(project: project)
+        fresh.update(data)
+        window.contentView = fresh
+        fresh.layoutSubtreeIfNeeded()
+        try await wait("first page after detached startup", timeout: 2) {
+            fresh.front.spot(at: 0.1)?.page == 1
+        }
+        let source = SourceScrollView(frame: .zero)
+        source.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 410, height: 900))
+        var placements = 0
+        source.whenAttached { placements += 1 }
+        fresh.addSubview(source)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        try require(placements == 0, "Restored a jump into an empty source pane")
+        source.setFrameSize(NSSize(width: 410, height: 400))
+        try await wait("attached source editor") { placements == 1 }
+        source.setFrameSize(NSSize(width: 430, height: 395))
+        try await Task.sleep(nanoseconds: 80_000_000)
+        try require(placements == 1, "Replayed a source jump after a later resize")
+        output("PASS  Fresh PDF starts on page one and source jump waits for a usable viewport")
     }
 
     @MainActor static func checkReading(_ p: Project, _ window: NSWindow) async throws {
@@ -74,6 +95,7 @@ extension QA {
             let corollary = map.index.forward("main.tex", line: 47)
         else { throw CosetError("No split view or proof") }
         guard let sample = p.lastPDF else { throw CosetError("Missing complete paper") }
+        try require(pdf.spot(at: 0.1)?.page == 1, "Launched at the end of the paper")
         try await checkLateLayout(sample)
         p.select(chapter)
         window.makeFirstResponder(editor)
@@ -670,25 +692,25 @@ extension QA {
         try require(
             abs((recovered.fraction(pausedTarget) ?? -1) - 0.45) < 0.025,
             "Could not jump in a current paused PDF")
-        p.layout = .paper
-        try await Task.sleep(nanoseconds: 320_000_000)
-        let seen = recovered.fraction(pausedTarget) ?? -1
-        clickPDF(recovered, pausedTarget)
-        do {
-            try await wait("explicit reverse jump from PDF-only mode") {
+        // A newly constructed editor can have zero bounds for several
+        // run loops. Check that the gesture survives that interval and that
+        // an older saved position never comes back over the explicit jump.
+        for height: CGFloat in [0.45, 0.78, 0.20] {
+            p.layout = .paper
+            try await Task.sleep(nanoseconds: 320_000_000)
+            recovered.reveal(pausedTarget, at: height)
+            let seen = recovered.fraction(pausedTarget) ?? -1
+            clickPDF(recovered, pausedTarget)
+            try await wait("explicit reverse jump from PDF-only mode at \(height)") {
                 guard p.layout == .split, let target = p.editor, target.window != nil else { return false }
                 return target.row(containing: target.selectedRange().location) + 1 == pausedTarget.line
-                    && abs((target.passage(at: target.selectedRange().location)?.fraction ?? -1) - seen) < 0.04
+                    && abs((target.passage(at: target.selectedRange().location)?.fraction ?? -1) - seen) < 0.025
             }
-        } catch {
-            if let target = p.editor {
-                let offset = target.selectedRange().location
-                output(
-                    "Expected \(pausedTarget.line) at \(seen), got \(target.row(containing: offset) + 1) "
-                        + "at \(target.passage(at: offset)?.fraction ?? -1), \(p.layout), \(p.notice)")
+            try await Task.sleep(nanoseconds: 130_000_000)
+            guard let target = p.editor, let place = target.passage(at: target.selectedRange().location) else {
+                throw CosetError("Lost reverse jump after source layout")
             }
-            logPosition(p, "PDF-only")
-            throw error
+            try require(abs(place.fraction - seen) < 0.025, "Late source layout changed the jump height")
         }
         output(
             "PASS  Split, source-only and PDF-only, stale file and edition lookups, paused PDF, failure and recovery"

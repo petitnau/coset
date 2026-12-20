@@ -163,7 +163,7 @@ final class ReadingCoordinator {
         let ticket = Ticket(p, generation)
         let deliver = { [weak self] in
             guard let self, let p = ticket.current(in: self) else { return }
-            if source && (p.editor?.window == nil || self.sourceObserver == nil) {
+            if source && (p.editor?.window == nil || self.sourceObserver?.clip !== p.editor?.readingClip) {
                 self.waitingForEditor = { [weak self] in
                     guard let self, let p = ticket.current(in: self) else { return }
                     action(self, p)

@@ -186,7 +186,12 @@ final class PaperView: PDFView {
         } else {
             fit()
             layoutDocumentView()
-            restore(.zero)
+            // In an unflipped PDFKit clip the origin is the bottom of the
+            // final page. A new paper starts at the visual top on both axes.
+            if let clip = readingClip {
+                let top = clip.isFlipped ? clip.documentRect.minY : clip.documentRect.maxY - clip.bounds.height
+                restore(CGPoint(x: 0, y: top))
+            }
             applying = false
             report()
         }
