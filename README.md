@@ -59,7 +59,7 @@ With **Live** on, let the first build finish, then type in a paragraph you can s
 
 ### Reading source and PDF together
 
-**⌘-click** a source line or press **⇧⌘J** at the caret. The matching line in the PDF appears at the same visible height when there is room. **⌘-click** or double-click the PDF to go back to source, including across files.
+**⌘-click** a source line or press **⇧⌘J** at the caret. The matching line in the PDF appears at the same visible height when there is room. **⌘-click** or double-click the PDF to go back to source, including across files. From **PDF Only**, this opens the split view and places the matching source line at the height you clicked.
 
 - Choose **Link Scrolling** from the preview menu or **View** (⌃⌘L). The pane you scroll leads. The other pane follows matching text. The source stays in the current file until you explicitly jump. This setting starts off and is saved locally for each paper.
 - Choose **Hold PDF** (⌃⌘H) to browse the live PDF while writing. **Back to Writing** (⌃⌘H again) returns to the visible caret or the current passage if the caret is offscreen. Your link choice is preserved.
@@ -185,7 +185,7 @@ scripts/build.sh
 open .build/Local/Coset.app
 ```
 
-For a separate universal development build, run `COSET_NIGHTLY_VERSION=0.9.0 COSET_NIGHTLY_BUILD=25 scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
+For a separate universal development build, run `COSET_NIGHTLY_VERSION=0.9.0 COSET_NIGHTLY_BUILD=26 scripts/build.sh --nightly` and open `.build/Nightly/Coset.app`. Nightly has a distinct bundle identifier and no production update feed. It shares the Mac account and real project folders with the release app. Use the example or a test project for experiments.
 
 By default, rebuilding Nightly changes its ad hoc signature and macOS can ask for Keychain access again. For a personal development build, choose the 40-character fingerprint of your **Apple Development** certificate from `security find-identity -v -p codesigning`. Pass it as `COSET_NIGHTLY_SIGN_IDENTITY` to the Nightly build or store just that fingerprint in `.build/Nightly/signing-identity.local` for repeated builds. This is the public certificate fingerprint. Keep the private key in Keychain. The first signed Nightly may need its own approval. Future builds check that macOS recognizes the previous signed Nightly and the new one as the same app. Signing choices for Nightly do not affect release or test builds.
 
