@@ -24,6 +24,9 @@ pkg_check_modules(POPPLER REQUIRED IMPORTED_TARGET poppler-qt6)
 pkg_check_modules(SECCOMP REQUIRED IMPORTED_TARGET libseccomp)
 
 get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${ROOT}/scripts/typeset.py"
+    COMMAND_ERROR_IS_FATAL ANY)
 set(COSET_BUILD "rc3" CACHE STRING "Use rcN, devN or an empty string for a stable release")
 set(COSET_VERSION "${PROJECT_VERSION}")
 set(DEB_VERSION "${PROJECT_VERSION}")
@@ -53,6 +56,8 @@ if(EXISTS "${COSET_PAGE_ENGINE}")
     list(APPEND SWIFT_OPTIONS -Xswiftc -DCOSET_PAGE_WORKER)
 endif()
 add_custom_target(coset-swift
+    # A Git pull can change only the submodule pin without rerunning CMake.
+    COMMAND "${Python3_EXECUTABLE}" -B "${ROOT}/scripts/typeset.py"
     COMMAND "${SWIFT}" build -c release -j 3 --product CosetFeatures --disable-automatic-resolution
             --scratch-path "${ROOT}/.build/${BUILD_KIND}" -Xlinker "-L${CMAKE_BINARY_DIR}" ${SWIFT_OPTIONS}
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${ROOT}/.build/${BUILD_KIND}/release/libCosetFeatures.so" "${FEATURES}"
@@ -114,7 +119,6 @@ install(SCRIPT "${CMAKE_BINARY_DIR}/InstallRuntime.cmake")
 
 # Keep notices for the same locked set as the binary, including Linux-only
 # dependencies. This step uses Cargo's on-disk checkout and works offline.
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     set(TRIPLE "aarch64-unknown-linux-gnu")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")

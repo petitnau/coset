@@ -2,6 +2,7 @@
 # Prepare the GitHub release assets. Publishing is a separate step.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+python3 -B scripts/typeset.py --clean
 app=.build/Release/Coset.app
 info="$app/Contents/Info.plist"
 repo=https://github.com/petitnau/coset

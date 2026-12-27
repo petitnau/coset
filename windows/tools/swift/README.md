@@ -123,7 +123,7 @@ Both builds had identical executable code.
   through `-Xcc -isystem`. Clang uses `-idirafter` to keep its own intrinsic
   headers first. App native code uses C++20 with the DLL C runtime.
 - The Swift source list follows [Package.swift](../../../Package.swift) and
-  [typeset/Package.swift](../../../typeset/Package.swift). Shared app files
+  [typeset/Package.swift](https://github.com/petitnau/coset-typeset/blob/1.0.0-rc3/Package.swift). Shared app files
   use Swift language mode 5. [Swift Crypto 4.5.2](https://github.com/apple/swift-crypto/tree/4.5.2)
   uses language mode 6 with its Windows package definitions. The Crypto product
   builds CryptoBoringWrapper, BoringSSL, XKCP and their shims. The CryptoExtras

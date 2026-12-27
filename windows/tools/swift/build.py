@@ -19,6 +19,9 @@ from toolchain import Toolchain
 sys.path.insert(0, str(HERE.parent))
 from stage import inspect, system
 
+sys.path.insert(0, str(REPO / "scripts"))
+from typeset import require_typeset
+
 TEX = REPO / "typeset/Sources"
 PLATFORM = REPO / "windows/native"
 ENGINE = REPO / "target/x86_64-pc-windows-gnullvm/release"
@@ -197,6 +200,8 @@ def verify(tools, entry, engine, qa):
 
 
 def build(args):
+    if not args.probe:
+        require_typeset()
     work = args.work.resolve()
     tools = Toolchain(work, args.jobs, args.verbose)
     engine = None if args.probe else args.engine.resolve()

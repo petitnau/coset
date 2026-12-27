@@ -1,10 +1,10 @@
 # Preparing Coset 1.0 on macOS and Ubuntu
 
-The 1.0 candidates are private. Public 0.9 and existing rooms must remain usable during testing. The [Linux desktop](../linux/README.md) shares the core and service protocol. The [server operations plan](ServerOperations.md) covers the remaining production backup and monitoring work.
+[1.0 RC3](https://github.com/petitnau/coset/releases/tag/v1.0.0-rc3) is a public prerelease. The 0.9 update channel and existing rooms must remain usable during testing. The [Linux desktop](../linux/README.md) shares the core and service protocol. The [server operations plan](ServerOperations.md) covers the remaining production backup and monitoring work.
 
 ## Checks for a candidate
 
-1. Build the page worker with `typeset/Native/build.sh`. On an unlocked Mac with the Command Line Tools, MacTeX, GnuPG and Rust installed, run `COSET_PAGE_ENGINE=1 COSET_REFERENCE_BENCH=1 scripts/check.sh`. Use a separate test account and a disposable copy of a paper. Keep real accounts out of the tests.
+1. Start from a [complete checkout](../README.md#build-and-test). Build the page worker with `typeset/Native/build.sh`. On an unlocked Mac with the Command Line Tools, MacTeX, GnuPG and Rust installed, run `COSET_PAGE_ENGINE=1 COSET_REFERENCE_BENCH=1 scripts/check.sh`. Use a separate test account and a disposable copy of a paper. Keep real accounts out of the tests.
 2. Run `python3 -B tests/compatibility.py` from the repository root. This builds the local 0.9 tag and uses both relay versions on loopback. Check the old coauthor, the transition away from the previous menu helper, device replacement and upgrade in place. Test a reviewer in a separate room with all writers updated.
 3. Exercise a clean macOS user account with no TeX tools and no pre-existing keychain grant. Verify local creation, Finder routing, import, editing, export, the setup link and retry after installation. A simulated missing compiler covers the editor path in automation. The simulator cannot check the installer or macOS security prompts.
 4. Test Intel hardware as well as Apple silicon. Check VoiceOver names, keyboard navigation, large editor fonts, dark mode and a narrow window. Keep source position and zoom across a build failure, recovery and an incoming edit. Verify a real paper with a nonstandard main document, a large bibliography, a referenced figure and a deliberately unused figure.

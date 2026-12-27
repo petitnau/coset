@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ "${1:-}" == --release ]]; then
+    python3 -B scripts/typeset.py --clean
+else
+    python3 -B scripts/typeset.py
+fi
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CFLAGS="${CFLAGS:--mmacosx-version-min=14.0}"
 build=.build/Local

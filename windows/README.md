@@ -2,9 +2,9 @@
 
 The x64 development build opens **Projects**. Choose **Example Paper…** for a disposable paper, create a local project, or open a folder on a local NTFS volume. You can write, save and export local projects without a Coset account. Use a copy of a paper for first tests and keep an independent backup.
 
-## Run the private build
+## Run the release candidate
 
-Run **Coset-Windows-x64-1.0.0-rc3-Setup.exe** and open **Coset** from Start. Setup installs for the current Windows user. Explorer’s **Open with** menu offers Coset for `.tex`, `.ltx` and `.bib` files. You keep your default editor. No administrator access is needed. The private build is unsigned. Check its origin and SHA-256 digest before running it.
+Run **Coset-Windows-x64-1.0.0-rc3-Setup.exe** and open **Coset** from Start. Setup installs for the current Windows user. Explorer’s **Open with** menu offers Coset for `.tex`, `.ltx` and `.bib` files. You keep your default editor. No administrator access is needed. The [RC3 build](https://github.com/petitnau/coset/releases/tag/v1.0.0-rc3) is unsigned. Check its origin and SHA-256 digest before running it.
 
 For a portable copy, extract the complete ZIP into a new local folder and open **Coset.exe**. Keep the files together.
 
@@ -18,11 +18,11 @@ For a portable copy, extract the complete ZIP into a new local folder and open *
 
 Windows and Ubuntu build the same [Qt workspace](../linux/src/desktop.cmake) and the same [desktop checks](../linux/tests/workspace.cpp). This includes Projects, the editor, PDF view and navigation, review, history, sharing, branches, Git and export. The display model, command rules, Vim engine, document engine, folder service, encryption, editing history and typesetting pipeline also run on the Mac. The shared Swift sources are listed in [Package.swift](../Package.swift).
 
-The Windows adapters handle file identity and replacement, the account vault, spelling, printing and sharing. The [typesetting adapter](../typeset/Sources/CWindowsTeX) runs Windows TeX Live in a restricted process with a private working copy. The compiler can read past earlier figures while the cursor is resting, take the latest edit and stop after the requested pages. It checks this preparation against all pages of an unchanged build. Windows prepares a new process for each edit. macOS and Ubuntu can reuse the same checkpoint. The full build supplies the authoritative PDF and source map. Check performance on native hardware before comparing latency across systems.
+The Windows adapters handle file identity and replacement, the account vault, spelling, printing and sharing. The [typesetting adapter](https://github.com/petitnau/coset-typeset/tree/1.0.0-rc3/Sources/CWindowsTeX) runs Windows TeX Live in a restricted process with a private working copy. The compiler can read past earlier figures while the cursor is resting, take the latest edit and stop after the requested pages. It checks this preparation against all pages of an unchanged build. Windows prepares a new process for each edit. macOS and Ubuntu can reuse the same checkpoint. The full build supplies the authoritative PDF and source map. Check performance on native hardware before comparing latency across systems.
 
 ## Build the desktop from macOS
 
-Use an Apple silicon Mac with the Command Line Tools, CMake 3.22 or later, Ninja, Rust and Python 3.14 or newer. The packaging check reads Zstandard-compressed archives. Run commands from the repository root. Toolchains and Microsoft libraries stay in the private build directory and must stay out of source archives.
+Start with a [complete checkout](../README.md#build-and-test) including the `typeset/` submodule. Use an Apple silicon Mac with the Command Line Tools, CMake 3.22 or later, Ninja, Rust and Python 3.14 or newer. The packaging check reads Zstandard-compressed archives. Run commands from the repository root. Toolchains and Microsoft libraries stay in the private build directory and must stay out of source archives.
 
 1. Prepare LLVM-MinGW, the Qt host tools, the Windows x64 CLANG64 packages and the Rust builds. The [Rust notes](tools/Rust.md) include a verified standalone target alternative to rustup.
 2. Follow [Prepare a private toolchain](tools/swift/README.md#prepare-a-private-toolchain) for Swift and the Windows SDK. Check the Microsoft terms before acquiring those components.

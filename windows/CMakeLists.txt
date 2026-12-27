@@ -201,6 +201,9 @@ if(BUILD_TESTING)
 
         # Exercise the native vault and TeX launcher only in the isolated
         # test executable. The app uses the production code in CosetFeatures.
+        if(NOT EXISTS "${ROOT}/typeset/Sources/CWindowsTeX/WindowsTeX.cpp")
+            message(FATAL_ERROR "Initialize CosetTypeset with git submodule update --init -- typeset")
+        endif()
         add_executable(coset-native-check tests/platform.cpp native/CosetPlatform.cpp
             "${ROOT}/typeset/Sources/CWindowsTeX/WindowsTeX.cpp")
         set_target_properties(coset-native-check PROPERTIES AUTOMOC OFF)

@@ -12,7 +12,7 @@ Run `dpkg --print-architecture` on Ubuntu. Choose `amd64` for 64-bit Intel and A
 sudo apt install "./coset-linux_1.0.0~rc3_$(dpkg --print-architecture).deb"
 ```
 
-RC3 is a private installer. **Help → Check for Updates** checks for stable releases. Until the first Linux release, it may report that no update list is published. Turn daily checks off in Settings if you prefer manual checks.
+RC3 is a [prerelease](https://github.com/petitnau/coset/releases/tag/v1.0.0-rc3). **Help → Check for Updates** checks for stable releases. Until the first Linux release, it may report that no update list is published. Turn daily checks off in Settings if you prefer manual checks.
 
 Launch **Coset** from the desktop or run `coset-linux`. Each package includes its own Swift runtime. Git, the spelling dictionary and TeX Live come from Ubuntu. **Help → TeX Live Setup** checks for pdfLaTeX and BibTeX. Editing works without TeX. If you skipped recommended packages and the example reports a missing EC font, TeX Live Setup also provides the Ubuntu font installation command.
 
@@ -39,7 +39,7 @@ Full account and reviewer flows require the compatible 1.0 server and clients. T
 
 ## Build from source
 
-Run from the repository root in a path without spaces. Use Ubuntu 24.04 with updates and universe enabled, Rust 1.89 or later and the [Swift toolchain for Linux](https://www.swift.org/install/linux/) for your architecture. The development VM uses Swift 6.3.2. Put its `usr/bin` on PATH. The first build resolves the versions in `Cargo.lock` and `Package.resolved`.
+Use a [complete checkout](../README.md#build-and-test) with the `typeset/` submodule or the [Ubuntu source ZIP](https://github.com/petitnau/coset/releases/download/v1.0.0-rc3/Coset-1.0.0-rc3-Ubuntu-26.04-Source.zip). Run from the repository root in a path without spaces. Use Ubuntu 24.04 with updates and universe enabled, Rust 1.89 or later and the [Swift toolchain for Linux](https://www.swift.org/install/linux/) for your architecture. The development VM uses Swift 6.3.2. Put its `usr/bin` on PATH. The first build resolves the versions in `Cargo.lock` and `Package.resolved`.
 
 ```sh
 sudo apt-get update
@@ -59,7 +59,7 @@ cmake --build .build/linux --parallel 3
 .build/linux/coset-linux
 ```
 
-The [page worker](../typeset/Native/README.md#linux-preview-worker) is optional. Build it before configuring CMake. To use the system compiler and read-ahead alone, skip the worker and configure with `-DCOSET_PAGE_ENGINE=`. The worker accelerates temporary previews. The shared typesetter checks those previews against complete builds. The Linux runner confines each process to a private snapshot and the required system resources using Landlock ABI 3 or later and seccomp. If confinement fails, the build stops. Shell escape, arbitrary scripts and personal TeX trees are outside this configuration.
+The [page worker](https://github.com/petitnau/coset-typeset/blob/1.0.0-rc3/Native/README.md#linux-preview-worker) is optional. Build it before configuring CMake. To use the system compiler and read-ahead alone, skip the worker and configure with `-DCOSET_PAGE_ENGINE=`. The worker accelerates temporary previews. The shared typesetter checks those previews against complete builds. The Linux runner confines each process to a private snapshot and the required system resources using Landlock ABI 3 or later and seccomp. If confinement fails, the build stops. Shell escape, arbitrary scripts and personal TeX trees are outside this configuration.
 
 Close the editor before running `cmake --install .build/linux --prefix "$HOME/.local"` for a per-user installation. Include `~/.local/bin` in your session's PATH. No login agent is installed.
 
@@ -177,6 +177,6 @@ See the [desktop checklist](../desktop/PARITY.md) for equivalent Mac, Linux and 
 | Project and branch review | [Shared UI](../desktop/ui) for transfers, Git, merge conflicts, history, file restoration and outside edits | Native trees, confirmation dialogs and figure rendering |
 | Accounts | Swift account registration, project keys, device protection and recovery | Secret Service, fixed directory request transport and Qt dialogs |
 | Writing and review | [Swift source list](../Package.swift) for Vim, completion, references, review positions, history, Git and merges | Qt input, text layout, menus, review cards and spelling through Enchant |
-| Preview | [Swift typesetter](../typeset/Sources/CosetTypeset), SyncTeX index, scroll mapping and checkpoint worker | Process isolation, Qt PDF, Poppler text and verification, desktop portals |
+| Preview | [Swift typesetter](https://github.com/petitnau/coset-typeset/tree/1.0.0-rc3/Sources/CosetTypeset), SyncTeX index, scroll mapping and checkpoint worker | Process isolation, Qt PDF, Poppler text and verification, desktop portals |
 
 The shipped library lives next to the executable. The Qt shell and the Swift feature library load the same Rust engine. See [Architecture](../docs/Architecture.md) for the persistence and service contracts.

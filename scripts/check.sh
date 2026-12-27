@@ -2,6 +2,7 @@
 # Real folder agents, isolated directory and disposable macOS test bundles.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+python3 -B scripts/typeset.py
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CFLAGS="${CFLAGS:--mmacosx-version-min=14.0}"
 cargo fmt --all -- --check

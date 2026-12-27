@@ -1,0 +1,3 @@
+[submodule "typeset"]
+	path = typeset
+	url = https://github.com/petitnau/coset-typeset.git

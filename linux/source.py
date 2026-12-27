@@ -6,28 +6,25 @@ import os
 from pathlib import Path
 import re
 import subprocess as sp
+import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from source import ROOT, export, git, revision, verify
+
 FOLDER = "Coset-Ubuntu-26.04/"
 SOURCE = FOLDER + "coset/"
 
 
-def git(*args):
-    return sp.check_output(["git", *args], cwd=ROOT, env=dict(os.environ, TZ="UTC"))
-
-
 def package(output):
-    commit = git("rev-parse", "HEAD").decode().strip()
-    if git("status", "--porcelain", "--untracked-files=normal").strip():
-        raise SystemExit("Commit the intended changes before archiving the source.")
+    commit = revision()
     output.mkdir(parents=True, exist_ok=True)
     time = int(git("show", "-s", "--format=%ct", commit))
     stamp = datetime.fromtimestamp(time, timezone.utc).timetuple()[:6]
     with TemporaryDirectory(dir=output) as temp:
         path = Path(temp) / "source.zip"
-        git("archive", "--format=zip", "--prefix=" + SOURCE, "--output=" + str(path.resolve()), commit)
+        pin = export(path, SOURCE, commit)
         with ZipFile(path, "a") as archive:
             def add(name, data, mode=0o644):
                 entry = ZipInfo(FOLDER + name, stamp)
@@ -51,9 +48,10 @@ def package(output):
             script = script.replace("@REVISION@", commit[:12]).replace("@DEB_VERSION@", deb)
             sp.run(["bash", "-n"], input=script, text=True, check=True)
             add("build.sh", script, 0o755)
-            status = "Private test build. Use a copy of your paper.\n" if build[1] else ""
+            status = "Test build. Use a copy of your paper.\n" if build[1] else ""
             add("START HERE.txt", f"""Coset {app} source for Ubuntu 26.04 on Intel and AMD PCs
 Revision {commit}
+CosetTypeset {pin}
 {status}
 Extract the ZIP. Open a terminal in the folder containing this file.
 
@@ -80,14 +78,7 @@ The complete checkout is in coset/. See coset/linux/README.md for the native
 build and tests. The Mac build is described in coset/README.md. See
 coset/docs/Release.md for changes and coset/docs/LinuxUpdates.md for updates.
 """)
-        with ZipFile(path) as archive:
-            if archive.testzip() or archive.comment != commit.encode():
-                raise SystemExit("Failed to verify the source archive.")
-            files = {SOURCE + name for name in git("ls-tree", "-r", "--name-only", "-z", commit).decode().split("\0")
-                     if name}
-            entries = [p for p in archive.namelist() if p.startswith(SOURCE) and not p.endswith("/")]
-            if set(entries) != files or len(entries) != len(files):
-                raise SystemExit("The ZIP contents differ from the committed file list.")
+        verify(path, SOURCE, commit)
         os.link(path, target)
     print(f"Archived {commit} in {target}")
 

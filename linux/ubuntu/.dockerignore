@@ -2,7 +2,10 @@
 !coset/
 !coset/**
 !Containerfile
-coset/.git/
+coset/.git
+coset/typeset/.git
+coset/typeset/.build/
+coset/typeset/.swiftpm/
 coset/.build/
 coset/target/
 coset/artifacts/

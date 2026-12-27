@@ -1,6 +1,6 @@
 # Coset 1.0 RC3
 
-Private test build for macOS 14 or later, Ubuntu 26.04 on Intel and AMD PCs, and Windows 11 x64. The public Mac release is still 0.9.0. Use a copy of a paper and keep an independent backup.
+[Public release candidate](https://github.com/petitnau/coset/releases/tag/v1.0.0-rc3) for macOS 14 or later, Ubuntu 26.04 on Intel and AMD PCs, and Windows 11 x64. The public Mac release is still 0.9.0. Use a copy of a paper and keep an independent backup.
 
 ## New in RC3
 
@@ -41,7 +41,7 @@ Removing a computer blocks future service access. Previously downloaded files st
 
 - **Mac** — The universal build runs on Apple silicon and Intel. Install MacTeX for typesetting. RC3 uses the regular app identity and shares its local state. Quit other copies first. The app is ad hoc signed and lacks Apple notarization. macOS may block a fresh download or ask for Keychain access. A [source build](../README.md#build-and-test) is available.
 - **Ubuntu** — Extract the Intel/AMD ZIP and open `coset-linux_1.0.0~rc3_amd64.deb` in Ubuntu App Center. Quit and reopen Coset after installation. Use **Help → TeX Live Setup** for missing packages. See the [Ubuntu guide](../linux/README.md).
-- **Windows** — Run the per-user installer or extract the entire portable ZIP. This private build is unsigned. Quit Coset before upgrading. Keep papers outside the application folder. Install TeX Live for typesetting and Git for Windows for local version control. See the [Windows guide](../windows/README.md).
+- **Windows** — Run the per-user installer or extract the entire portable ZIP. This build is unsigned. Quit Coset before upgrading. Keep papers outside the application folder. Install TeX Live for typesetting and Git for Windows for local version control. See the [Windows guide](../windows/README.md).
 - **Updates** — This candidate has no public feed entry. On Ubuntu, **Help → Check for Updates** looks for a signed list of stable releases. Until the first one is published, a manual check can report that no list is available. You can disable daily checks in Settings. When an update is available, Coset verifies its download and opens the installer for Ubuntu to confirm.
 
 Use **Help → Report a Problem** to review the details before sharing them. Include the platform, version and steps that led to the problem. Keep private papers and recovery information out of reports.

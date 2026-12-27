@@ -1,0 +1,34 @@
+name: Check compiler dependency
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize a plain checkout at the pinned revision
+        run: |
+          python3 -B scripts/typeset.py --clean
+          test "$(git -C typeset rev-parse HEAD)" = "$(git rev-parse HEAD:typeset)"
+      - name: Verify the complete desktop and Ubuntu archives
+        run: |
+          python3 -B scripts/source.py artifacts/Coset-Source.zip
+          python3 -B linux/source.py
+          unzip -q artifacts/Coset-Source.zip -d "$RUNNER_TEMP"
+          unzip -q artifacts/Coset-*-Ubuntu-26.04-Source.zip -d "$RUNNER_TEMP"
+          for src in "$RUNNER_TEMP/Coset" "$RUNNER_TEMP/Coset-Ubuntu-26.04/coset"; do
+            test -x "$src/typeset/Native/build.sh"
+            test -x "$src/typeset/test.sh"
+            diff -qr --exclude=.git typeset "$src/typeset"
+            python3 -B "$src/scripts/typeset.py" --clean
+          done

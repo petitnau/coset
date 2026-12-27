@@ -4,23 +4,13 @@
 
 Write a paper with coauthors on macOS, Ubuntu and Windows. The project lives in an ordinary folder on each computer. Edit offline, see a live PDF and follow a collaborator’s cursor. A single Coset service manages accounts, projects, invitations and sync.
 
-[Download Coset for Mac](https://github.com/petitnau/coset/releases/latest/download/Coset-macOS.zip) · [Release notes and checksums](https://github.com/petitnau/coset/releases/latest) · [How sync works](docs/Architecture.md)
-
-**Early preview for macOS 14 or newer** on Apple silicon and Intel. This build has an ad hoc code signature. It lacks Apple Developer ID signing and notarization, so macOS may block the downloaded app. You can also build from source. Use a copy of your work, keep independent backups and invite only trusted collaborators.
-
-Unzip the download and use Finder to drag **Coset** into **Applications** before you open it. If you already opened it from Downloads, quit Coset first. Launch the copy in Applications so the updater can replace it.
-
-## Ubuntu 26.04 candidate
-
-The [private Linux candidate](linux/README.md) opens local and shared projects in a native Qt editor. It uses the same Swift editing and typesetting tools, Rust document engine, folder service and encrypted project format as the Mac. See the Linux guide for building on Ubuntu, keyboard shortcuts, test coverage and platform differences. The [desktop checklist](desktop/PARITY.md) pairs each workflow with its Mac and Linux checks. The public download above is for Mac.
-
-## Windows 11 candidate
-
-The [private Windows x64 candidate](windows/README.md) uses the same Qt workspace as Ubuntu, the shared Swift editing and typesetting tools, and the Rust document and sync engines. It supports local and shared projects, inline review, Git and PDF navigation. Install TeX Live for typesetting and Git for Windows for version control. The Windows build is for private testing.
+[Try 1.0 RC3 on macOS, Ubuntu or Windows](https://github.com/petitnau/coset/releases/tag/v1.0.0-rc3) · [Download 0.9 for Mac](https://github.com/petitnau/coset/releases/latest/download/Coset-macOS.zip) · [Build from source](#build-and-test) · [How sync works](docs/Architecture.md)
 
 ## Coset 1.0 RC3
 
-The [public preview](https://github.com/petitnau/coset/releases/latest) is 0.9.0. This branch contains private macOS, Ubuntu and Windows x64 candidates. Read [what changed in 1.0](docs/Release.md) before upgrading. See the [Ubuntu update workflow](docs/LinuxUpdates.md) and [production backup plan](docs/ServerOperations.md). The rest of this guide uses Mac shortcuts. See the [release checklist](docs/Readiness.md) for staging and compatibility.
+`main` tracks 1.0 development. The [release candidate](docs/Release.md) is available for macOS 14 or later, [Ubuntu 26.04 on Intel and AMD PCs](linux/README.md) and [Windows 11 x64](windows/README.md). Use a copy of your paper and keep an independent backup. The [regular Mac update channel](https://github.com/petitnau/coset/releases/latest) remains on 0.9.0.
+
+On Mac, quit Coset and drag the unzipped app into **Applications** before opening it. The universal build runs on Apple silicon and Intel. It is ad hoc signed and lacks Apple notarization, so macOS may block the download. See [the installation notes for all three platforms](docs/Release.md#try-this-candidate) before upgrading.
 
 ![The source and PDF of the example chapter in Nightly](site/writing.png)
 
@@ -184,7 +174,7 @@ The status bar shows pending uploads while paused or offline. **People** shows t
 
 - Use a separate folder per writer. Before opening it, put local exclusions in `.cosetignore` using Git-style patterns. The [file policy](engine/src/paths.rs) includes several source formats in addition to TeX, plus images, PDFs and fonts. Dotfiles, `.git` and common build directories are excluded. Excluding a file later cannot remove past versions from the history.
 - The import limits are 4 MiB per UTF-8 source and 24 MiB per asset. Avoid another file sync service on the same folder. See **Project → Show Recovered Files** for local recovery copies.
-- Command-click source or PDF to jump between them. The [local compiler](typeset/README.md) prepares the pages before the cursor while you write. It checks previews against regular builds and keeps the last successful PDF visible during errors. Export builds a clean copy. This version supports pdfLaTeX and classic BibTeX. Shell escape is disabled.
+- Command-click source or PDF to jump between them. The [local compiler](https://github.com/petitnau/coset-typeset) prepares the pages before the cursor while you write. It checks previews against regular builds and keeps the last successful PDF visible during errors. Export builds a clean copy. This version supports pdfLaTeX and classic BibTeX. Shell escape is disabled.
 
 ### Live branches
 
@@ -219,7 +209,16 @@ Open **Project → Local Git** (⌃⌘G). Use the system Git tools with an exist
 
 ## Build and test
 
-On a Mac with Apple command line tools, Rust 1.89 or newer and Python 3, run
+All three desktops use [CosetTypeset](https://github.com/petitnau/coset-typeset). Git records the exact compiler revision in the `typeset/` submodule. Clone both together with
+
+```sh
+git clone --recurse-submodules https://github.com/petitnau/coset.git
+cd coset
+```
+
+In an existing clone, run `git submodule update --init --checkout -- typeset` after pulling. If you have local compiler work, save it in the compiler repository first. For a build without a Git checkout, use the [complete RC3 source ZIP](https://github.com/petitnau/coset/releases/download/v1.0.0-rc3/Coset-1.0.0-rc3-Source.zip). GitHub’s automatic **Download ZIP** omits submodule files.
+
+See the [Ubuntu](linux/README.md#build-from-source) and [Windows](windows/README.md#build-the-desktop-from-macos) guides for their toolchains. On a Mac with Apple command line tools, Rust 1.89 or newer and Python 3, run
 
 ```sh
 scripts/build.sh
@@ -234,9 +233,11 @@ For a public Developer ID build, configure the separate release certificate and 
 
 The local build uses the host architecture and disables the production update feed. The build downloads the pinned Sparkle framework and checks its SHA-256 digest. Cargo dependencies are locked. The Swift build was tested with Swift 6.3 in Swift 5 language mode.
 
-All three desktops use the [CosetTypeset](typeset/README.md) Swift module in this checkout. Run `typeset/test.sh` to test it independently on macOS or Linux. On Mac, to measure edit latency on a generated research paper, run `swift run --package-path typeset -c release coset-bench`. Add `--no-read-ahead` for a comparison.
+Run `typeset/test.sh` to test [CosetTypeset](https://github.com/petitnau/coset-typeset) independently on macOS or Linux. On Mac, to measure edit latency on a generated research paper, run `swift run --package-path typeset -c release coset-bench`. Add `--no-read-ahead` for a comparison.
 
-The distributed Mac app includes the [native page worker](typeset/Native/README.md). To include it in a local build, run `typeset/Native/build.sh`, then `COSET_PAGE_ENGINE=1 scripts/build.sh`. MacTeX supplies the format, fonts and packages. For a command-line measurement, run `swift run --package-path typeset -c release coset-bench --pages`. The matching [standalone source package](https://github.com/petitnau/coset/releases/latest/download/CosetTypeset-source.zip) includes the TeX Live source archive for an offline worker build.
+The distributed Mac app includes the [native page worker](https://github.com/petitnau/coset-typeset/blob/1.0.0-rc3/Native/README.md). To include it in a local build, run `typeset/Native/build.sh`, then `COSET_PAGE_ENGINE=1 scripts/build.sh`. MacTeX supplies the format, fonts and packages. For a command-line measurement, run `swift run --package-path typeset -c release coset-bench --pages`. The [RC3 worker source package](https://github.com/petitnau/coset/releases/download/v1.0.0-rc3/CosetTypeset-source.zip) includes the TeX Live source archive for an offline worker build.
+
+To archive a clean checkout with the pinned compiler sources, run `python3 -B scripts/source.py artifacts/Coset-Source.zip`. See [how to update the compiler](docs/Architecture.md#tex-package).
 
 Run the full checks with `scripts/check.sh`. They cover the Rust engine, compiler, closed account service, native UI, offline replay, Git and automatic updates. The compiler tests use Swift Testing in Swift 6.
 

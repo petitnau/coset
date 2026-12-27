@@ -17,7 +17,7 @@ Use this list to review a desktop change. A check in one column alone does not e
 | Local Git | Stage or unstage, commit, configure a remote, fetch and compare, fast-forward a clean checkout, push explicitly. An outside checkout pauses writes. | GitQA, GitSmoke, [pull.py](../tests/pull.py) | gitOperations, outsideGitSwitch |
 | Live branches | Switch the live version with its Git overlay. Review in either direction. Resolve text and figures, inspect a private result and merge live or also in Git. Refresh a stale comparison. | QA, [merges.py](../tests/merges.py) | liveBranchesAndMerge, mergeFigures, cursorAndBranchIsolation |
 | Reading | Search the PDF in both directions. Jump at the same relative height, follow at the clicked height, unlink to keep a passage in view, keep zoom and use the last good PDF during errors. | ReadingQA, WorkspaceQA | pdfTextAndLinks, linkedScrolling, frozenPdfEditions, failedBuildKeepsPageAndZoom |
-| Typeset and deliver | Preview quickly, verify with the full compiler, export PDF or paper, include selected extras and keep a private copy. | [typeset tests](../typeset/Tests), ProjectLifecycleQA, QA | fastTypesetting, concurrentTypesetting, pdfDialogs, exportIncludesChosenFiles, [illustrated workload](../linux/tests/measure.py) |
+| Typeset and deliver | Preview quickly, verify with the full compiler, export PDF or paper, include selected extras and keep a private copy. | [typeset tests](https://github.com/petitnau/coset-typeset/tree/1.0.0-rc3/Tests), ProjectLifecycleQA, QA | fastTypesetting, concurrentTypesetting, pdfDialogs, exportIncludesChosenFiles, [illustrated workload](../linux/tests/measure.py) |
 
 ## Run the matching checks
 
