@@ -1,4 +1,9 @@
+#if canImport(Combine)
 import Combine
+typealias VimObservable = ObservableObject
+#else
+protocol VimObservable: AnyObject {}
+#endif
 import Foundation
 
 enum VimMode: String, Hashable {
@@ -298,13 +303,24 @@ struct VimFile: Identifiable, Codable, Equatable {
     var enabled: Bool
     var id: String { path }
     var url: URL { URL(fileURLWithPath: path) }
-    var shortPath: String { (path as NSString).abbreviatingWithTildeInPath }
+    var shortPath: String {
+        #if os(Linux) || os(Windows)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+        #else
+        return (path as NSString).abbreviatingWithTildeInPath
+        #endif
+    }
 }
 
-/// Both preferences and the list of trusted config paths belong to this Mac
+/// Both preferences and the list of trusted config paths belong to the local
 /// login. They are never derived from the current project or synced to peers.
-final class VimSettings: ObservableObject {
+final class VimSettings: VimObservable {
+    #if os(Linux) || os(Windows)
+    static let shared = VimSettings(defaults: DesktopStorage.defaults, home: DesktopStorage.home)
+    #else
     static let shared = VimSettings()
+    #endif
     static let changed = Notification.Name("CosetVimSettingsChanged")
     static let sample = #"""
         " Personal Coset Vim settings. Remove a leading quote to enable an example.
@@ -321,17 +337,26 @@ final class VimSettings: ObservableObject {
         " nnoremap <Leader>b :build<CR>
         """# + "\n"
 
-    private let defaults: UserDefaults
+    private let defaults: DesktopDefaults
     private let modeKey = "editor.vim.enabled"
     private let listKey = "editor.vim.files"
     let personal: URL
-    @Published private(set) var enabled: Bool
-    @Published private(set) var files: [VimFile]
-    @Published private(set) var issues = [String: [String]]()
+    #if canImport(Combine)
+    @Published
+    #endif
+    private(set) var enabled: Bool
+    #if canImport(Combine)
+    @Published
+    #endif
+    private(set) var files: [VimFile]
+    #if canImport(Combine)
+    @Published
+    #endif
+    private(set) var issues = [String: [String]]()
     private(set) var config = VimConfig()
     var activeCount: Int { files.filter(\.enabled).count }
 
-    init(defaults: UserDefaults = .standard, home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+    init(defaults: DesktopDefaults = .standard, home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.defaults = defaults
         personal = home.appendingPathComponent(".config/coset/vimrc")
         enabled = defaults.bool(forKey: modeKey)

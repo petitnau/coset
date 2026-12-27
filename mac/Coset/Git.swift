@@ -1,19 +1,45 @@
+#if canImport(Combine)
 import Combine
+#endif
 import Foundation
 
 struct GitFile: Identifiable, Hashable {
+    enum Area { case staged, working, conflict }
     let path: String
-    let status: String
-    var id: String { path }
-    var staged: Bool { !status.hasPrefix(" ") && !status.hasPrefix("?") }
+    let status: Character
+    let area: Area
+    var id: String { "\(area):\(path)" }
+    var staged: Bool { area == .staged }
+
+    // XY is two comparisons. A path can legitimately appear in both lists.
+    static func parse(_ row: Substring) throws -> [GitFile] {
+        let pair = row.prefix(2)
+        let path = String(row.dropFirst(3))
+        guard pair.count == 2, !path.isEmpty, row.dropFirst(2).first == " " else {
+            throw CosetError("Git returned an unreadable file status.")
+        }
+        if pair.contains("U") || pair == "AA" || pair == "DD" {
+            return [GitFile(path: path, status: "U", area: .conflict)]
+        }
+        var files: [GitFile] = []
+        if let x = pair.first, x != " ", x != "?" {
+            files.append(GitFile(path: path, status: x, area: .staged))
+        }
+        if let y = pair.last, y != " " {
+            files.append(GitFile(path: path, status: y, area: .working))
+        }
+        return files
+    }
+
     var description: String {
-        if status == "??" { return "New" }
-        switch status.trimmingCharacters(in: .whitespaces).first {
+        switch status {
+        case "?": return "New"
         case "M": return "Modified"
         case "A": return "Added"
         case "D": return "Deleted"
+        case "T": return "Type changed"
         case "U": return "Conflict"
-        default: return status
+        default: return String(status)
         }
     }
 }
@@ -28,18 +54,81 @@ struct GitState {
     var nested = false
     var branch = ""
     var head = ""
-    var tracking = ""
-    var remote = ""
+    var upstream: GitDestination?
+    var remotes: [GitRemote] = []
+    var trackingBranches: [String] = []
+    var tracking: String { upstream?.label ?? "" }
+    var preferredRemote: GitRemote? {
+        remotes.first { $0.name == upstream?.remote.name } ?? remotes.first { $0.name == "origin" } ?? remotes.first
+    }
+    func destination(for selected: String = "") -> GitDestination? {
+        guard let remote = remotes.first(where: { $0.name == selected }) ?? preferredRemote else { return nil }
+        if let upstream, upstream.remote == remote { return upstream }
+        return GitDestination(remote: remote, branch: branch)
+    }
     var ahead = 0
     var behind = 0
     var changes: [GitFile] = []
     var history: [Revision] = []
+    var author = ""
     var identity = ""
     var indexIdentity = ""
-    var blocksCommit: Bool { changes.contains { $0.status.contains("U") || ["DD", "AA"].contains($0.status) } }
+    var operationInProgress = false
+    var staged: [GitFile] { changes.filter(\.staged) }
+    var working: [GitFile] { changes.filter { $0.area == .working } }
+    var conflicts: [GitFile] { changes.filter { $0.area == .conflict } }
+    var blocked: String? {
+        if !repository { return "Open a Git repository first." }
+        if branch.isEmpty { return "Check out a named Git branch first." }
+        if !conflicts.isEmpty { return "Resolve the Git conflicts outside Coset first." }
+        if operationInProgress { return "Finish the current Git operation first." }
+        return nil
+    }
+    func checkBranch(_ base: GitState) throws {
+        if let blocked { throw CosetError(blocked) }
+        guard base.repository, base.branch == branch, base.head == head else {
+            throw CosetError("The branch changed. Review it again.")
+        }
+    }
+    func checkIndex(_ base: GitState) throws {
+        try checkBranch(base)
+        guard base.indexIdentity == indexIdentity else {
+            throw CosetError("Staged content changed. Review the staged files again.")
+        }
+    }
 }
+// The single reader finishes before the owner can inspect diagnostics.
+private final class GitDiagnostics: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bytes = Data()
+    func store(_ data: Data) { lock.withLock { bytes = data } }
+    var data: Data { lock.withLock { bytes } }
+}
+
 struct GitRunner {
     let folder: URL
+    // On a fresh Mac /usr/bin/git is a launcher which can put up a system
+    // installer. Probe the selected developer tools without running that shim.
+    static var installed: Bool {
+        #if os(Windows)
+        return WindowsPaths.git != nil
+        #elseif os(Linux)
+        return FileManager.default.isExecutableFile(atPath: "/usr/bin/git")
+        #else
+        let task = Process(), output = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        task.arguments = ["-p"]
+        task.standardInput = FileHandle.nullDevice
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return false }
+        let path = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        task.waitUntilExit()
+        return task.terminationStatus == 0 && path.hasPrefix("/") &&
+            FileManager.default.isExecutableFile(atPath: path + "/usr/bin/git")
+        #endif
+    }
     @discardableResult
     func run(_ args: [String], accept: Set<Int32> = [0], extra: [String: String] = [:], trim: Bool = true) throws
         -> String
@@ -47,41 +136,63 @@ struct GitRunner {
         let task = Process()
         let stdout = Pipe()
         let stderr = Pipe()
+        #if os(Windows)
+        guard let executable = WindowsPaths.git else { throw CosetError("Install Git for Windows to use version control.") }
+        task.executableURL = executable
+        #else
         task.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        #endif
         task.currentDirectoryURL = folder
-        task.arguments =
-            ["--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "color.ui=false"] + args
-        var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
+        var options = ["--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "color.ui=false"]
+        #if os(Windows)
+        // The folder service compares the checkout byte for byte with the
+        // live draft. Use its EOL policy without changing the user's Git config.
+        options += ["-c", "core.autocrlf=false", "-c", "core.eol=lf"]
+        #endif
+        task.arguments = options + args
+        var env = ProcessInfo.processInfo.environment.filter { !$0.key.uppercased().hasPrefix("GIT_") }
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GIT_OPTIONAL_LOCKS"] = "0"
+        env["GIT_NO_LAZY_FETCH"] = "1"
+        env["GIT_NO_REPLACE_OBJECTS"] = "1"
         env["LC_ALL"] = "C"
+        #if os(Windows)
+        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+        env["GCM_INTERACTIVE"] = "Never"
+        #else
         env["GIT_SSH_COMMAND"] = "/usr/bin/ssh -o BatchMode=yes"
+        #endif
         env.merge(extra) { _, v in v }
         task.environment = env
         task.standardInput = FileHandle.nullDevice
         task.standardOutput = stdout
         task.standardError = stderr
+        let finished = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in finished.signal() }
         try task.run()
         let timeout = DispatchWorkItem { [weak task] in if let t = task, t.isRunning { t.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: timeout)
         defer { timeout.cancel() }
         let err = DispatchGroup()
-        let errorData = NSMutableData()
+        let errorData = GitDiagnostics()
         err.enter()
         DispatchQueue.global()
             .async {
                 let d = stderr.fileHandleForReading.readDataToEndOfFile()
-                errorData.append(d)
+                errorData.store(d)
                 err.leave()
             }
         let output = stdout.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
+        finished.wait()
         err.wait()
         guard accept.contains(task.terminationStatus) else {
-            var reason = String(decoding: errorData as Data, as: UTF8.self)
+            var reason = String(decoding: errorData.data, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if reason.isEmpty { reason = "Git exited with code \(task.terminationStatus)." }
-            throw CosetError(String(reason.prefix(2000)))
+            throw CosetError(String(GitRemote.sanitized(reason).prefix(2000)))
+        }
+        if args.contains("-z"), String(data: output, encoding: .utf8) == nil {
+            throw CosetError("A Git path isn’t valid UTF-8. Rename it before staging.")
         }
         let result = String(decoding: output, as: UTF8.self)
         return trim ? result.trimmingCharacters(in: .whitespacesAndNewlines) : result
@@ -97,16 +208,42 @@ struct GitRunner {
                     state.nested = true
                     break
                 }
-                parent.deleteLastPathComponent()
+                let ancestor = parent.deletingLastPathComponent()
+                if ancestor.path == parent.path { break }
+                parent = ancestor
             }
             return state
         }
-        guard try run(["rev-parse", "--is-inside-work-tree"]) == "true" else { return state }
+        guard Self.installed else {
+            #if os(Linux) || os(Windows)
+            throw CosetError("Install Git to use version control.")
+            #else
+            throw CosetError("Install Apple’s Command Line Tools to use Git.")
+            #endif
+        }
+        let top = try run(["rev-parse", "--show-toplevel"])
+        guard URL(fileURLWithPath: top).resolvingSymlinksInPath().path == folder.resolvingSymlinksInPath().path else {
+            state.nested = true
+            return state
+        }
         state.repository = true
-        state.branch = (try? run(["symbolic-ref", "--short", "HEAD"])) ?? "Detached HEAD"
-        state.head = (try? run(["rev-parse", "--verify", "HEAD"])) ?? ""
-        state.remote = (try? run(["remote"]).components(separatedBy: "\n").first) ?? ""
-        state.tracking = (try? run(["rev-parse", "--abbrev-ref", "@{upstream}"])) ?? ""
+        let gitDir = URL(fileURLWithPath: try run(["rev-parse", "--absolute-git-dir"]))
+        state.operationInProgress = [
+            "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer", "BISECT_LOG",
+        ].contains { FileManager.default.fileExists(atPath: gitDir.appendingPathComponent($0).path) }
+        let ref = try run(["symbolic-ref", "-q", "HEAD"], accept: [0, 1])
+        if ref.hasPrefix("refs/heads/") { state.branch = String(ref.dropFirst("refs/heads/".count)) }
+        state.head = try run(["rev-parse", "--verify", "--quiet", "HEAD"], accept: [0, 1])
+        state.remotes = try remotes()
+        if !state.remotes.isEmpty && !state.branch.isEmpty {
+            let names = try run(["for-each-ref", "--format=%(refname:strip=2)", "refs/remotes/"])
+            state.trackingBranches = names.split(separator: "\n").map(String.init).filter { !$0.hasSuffix("/HEAD") }
+            let name = try run(["config", "--get", "branch.\(state.branch).remote"], accept: [0, 1])
+            let merge = try run(["config", "--get", "branch.\(state.branch).merge"], accept: [0, 1])
+            if let remote = state.remotes.first(where: { $0.name == name }), merge.hasPrefix("refs/heads/") {
+                state.upstream = GitDestination(remote: remote, branch: String(merge.dropFirst("refs/heads/".count)))
+            }
+        }
         if !state.tracking.isEmpty, let s = try? run(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
         {
             let counts = s.split(whereSeparator: \.isWhitespace).compactMap { Int($0) }
@@ -115,78 +252,80 @@ struct GitRunner {
                 state.behind = counts[1]
             }
         }
-        let raw = try run(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], trim: false)
-        state.changes = raw.split(separator: "\0")
-            .compactMap { row in
-                guard row.count > 3 else { return nil }
-                return GitFile(path: String(row.dropFirst(3)), status: String(row.prefix(2)))
-            }
+        let raw = try run(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+                           "--ignore-submodules=none"], trim: false)
+        state.changes = try raw.split(separator: "\0").flatMap(GitFile.parse)
         if state.changes.contains(where: \.staged) {
             state.indexIdentity = try run(
-                ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--raw", "--no-abbrev", "-z"], trim: false)
+                ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames",
+                 "--ignore-submodules=none", "--raw", "--no-abbrev", "-z", "--"], trim: false)
         }
         if !state.head.isEmpty {
-            let log = try run(["log", "-40", "--pretty=format:%H%x00%s%x00%an%x00%ar"])
-            state.history = log.split(separator: "\n")
-                .compactMap { row in
-                    let c = row.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
-                    guard c.count == 4 else { return nil }
-                    return Revision(id: c[0], title: c[1], author: c[2], when: c[3])
-                }
+            state.history = try log(state.head)
         }
+        state.author = (try? run(["config", "user.name"])) ?? ""
         state.identity = (try? run(["config", "user.email"])) ?? ""
         return state
     }
-    func diff(_ file: GitFile, head: String) throws -> String {
-        let opts = ["--no-ext-diff", "--no-textconv", "--no-color"]
-        let result: String
-        if file.status == "??" {
-            result = try run(
-                ["diff", "--no-index"] + opts + ["--", "/dev/null", file.path], accept: [0, 1], trim: false)
-        } else if file.staged || head.isEmpty {
-            result = try run(["diff", "--cached"] + opts + ["--", file.path], trim: false)
-        } else {
-            result = try run(["diff"] + opts + [head, "--", file.path], trim: false)
-        }
-        return String(result.prefix(350_000))
+    func log(_ range: String) throws -> [Revision] {
+        try run(["log", "-40", "--pretty=format:%H%x00%s%x00%an%x00%ar", range, "--"])
+            .split(separator: "\n").compactMap { row in
+                let c = row.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
+                guard c.count == 4 else { return nil }
+                return Revision(id: c[0], title: c[1], author: c[2], when: c[3])
+            }
     }
-    func commit(_ message: String, files: [String], against base: GitState, identity: (String, String)?) throws {
+    var diffOptions: [String] { ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"] }
+    func diff(_ revision: Revision) throws -> String {
+        try preview(run(["show","--no-ext-diff","--no-textconv","--stat","--patch","--format=medium",revision.id,"--"]))
+    }
+    func diff(_ file: GitFile) throws -> String {
+        let result: String
+        if file.status == "?" {
+            result = try run(
+                ["diff", "--no-index"] + diffOptions + ["--", "/dev/null", file.path], accept: [0, 1], trim: false)
+        } else {
+            let args = ["diff"] + (file.staged ? ["--cached"] : []) + diffOptions
+            result = try run(args + ["--", file.path], trim: false)
+        }
+        return preview(result)
+    }
+    func preview(_ text: String) -> String {
+        text.utf8.count > 350_000 ? String(text.prefix(350_000)) + "\n… Preview truncated" : text
+    }
+    func changeIndex(_ files: [GitFile], against base: GitState) throws {
         let current = try inspect()
-        guard current.repository, current.head == base.head, current.branch == base.branch, !current.blocksCommit else {
-            throw CosetError("The branch or merge state changed. Refresh the review first.")
+        try current.checkIndex(base)
+        guard let first = files.first, first.area != .conflict, files.allSatisfy({ $0.area == first.area }),
+            Set(files).isSubset(of: Set(base.changes)), Set(files).isSubset(of: Set(current.changes))
+        else { throw CosetError("The file list changed. Check the changes again.") }
+        let paths = files.map(\.path)
+        if !first.staged {
+            try run(["add", "-A", "--"] + paths)
+        } else if current.head.isEmpty {
+            // The first commit has no tree to restore from. Only remove the index entries.
+            try run(["rm", "--cached", "-f", "--"] + paths)
+        } else {
+            try run(["restore", "--source=\(current.head)", "--staged", "--"] + paths)
         }
-        guard current.indexIdentity == base.indexIdentity else {
-            throw CosetError("Staged content changed. Reopen the review to see the new version.")
+    }
+    func commit(_ message: String, against base: GitState, identity: (String, String)?) throws {
+        let current = try inspect()
+        try current.checkIndex(base)
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !current.staged.isEmpty else {
+            throw CosetError("Stage changes and enter a commit message.")
         }
-        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !files.isEmpty else {
-            throw CosetError("Select files and enter a commit message.")
-        }
-        let staged = current.changes.filter(\.staged).map(\.path)
         var prefix = [String]()
         if let (name, email) = identity, !name.isEmpty, !email.isEmpty {
             prefix = ["-c", "user.name=" + name, "-c", "user.email=" + email]
         }
-        if !staged.isEmpty {
-            guard Set(staged) == Set(files) else {
-                throw CosetError("The staged selection changed. Review the index again.")
-            }
-            try run(prefix + ["commit", "-m", message])
-            return
-        }
-        let chosen = files.sorted()
-        guard Set(chosen).isSubset(of: Set(current.changes.map(\.path))) else {
-            throw CosetError("The selection is out of date. Refresh and retry.")
-        }
-        // Build a temporary index from HEAD and the exact selected files. Edits
-        // arriving during Git hooks stay in the working tree for the next commit.
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Coset-index-" + UUID().uuidString)
-        let env = ["GIT_INDEX_FILE": tmp.path]
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        try run(["read-tree", current.head.isEmpty ? "--empty" : "HEAD"], extra: env)
-        try run(["add", "-A", "--"] + chosen, extra: env)
-        try run(prefix + ["commit", "-m", message], extra: env)
-        try run(["restore", "--source=HEAD", "--staged", "--"] + chosen)
+        try run(prefix + ["commit", "-m", message])
     }
+}
+
+#if canImport(Combine)
+enum GitPanel {
+    case changes(GitFile?), revision(Revision), remotes, push, pull, fetched
 }
 
 final class GitController: ObservableObject {
@@ -196,30 +335,39 @@ final class GitController: ObservableObject {
     @Published var busy = false
     @Published var problem = ""
     @Published var diffText = ""
-    @Published var viewing = ""
+    @Published var panel: GitPanel = .changes(nil)
+    @Published var pullReview: PullReview?
+    @Published var selection: GitFile?
+    @Published var loadingDiff = false
     @Published var info = ""
+    @Published var selectedRemote = ""
+    var remote: GitRemote? { destination?.remote }
+    var destination: GitDestination? { state.destination(for: selectedRemote) }
     private var diffToken = 0
     private var loading = false
-    private var reloadAfterSwitch = false
+    private var needsRefresh = false
     init(folder: URL) { runner = GitRunner(folder: folder) }
     func didSwitchBranch() {
         diffToken += 1
         diffText = ""
-        viewing = ""
+        selection = nil
+        panel = .changes(nil)
+        pullReview = nil
+        selectedRemote = ""
         info = ""
         problem = ""
-        if loading { reloadAfterSwitch = true } else { refresh() }
+        refresh()
     }
     func refresh() {
-        guard !loading, !busy else { return }
+        guard !loading, !busy else { needsRefresh = true; return }
+        needsRefresh = false
         loading = true
         queue.async { [weak self] in
             guard let self else { return }
             let result = Result { try self.runner.inspect() }
             DispatchQueue.main.async {
                 self.loading = false
-                if self.reloadAfterSwitch {
-                    self.reloadAfterSwitch = false
+                if self.needsRefresh || self.busy {
                     self.refresh()
                     return
                 }
@@ -231,23 +379,29 @@ final class GitController: ObservableObject {
         }
     }
     func execute(_ success: String, work: @escaping (GitRunner) throws -> Void, done: (() -> Void)? = nil) {
+        perform({ runner in
+            try work(runner)
+            return try runner.inspect()
+        }) { [weak self] state in
+            self?.state = state
+            self?.info = success
+            done?()
+        }
+    }
+    func perform<T>(_ work: @escaping (GitRunner) throws -> T, done: @escaping (T) -> Void) {
         guard !busy else { return }
         busy = true
         problem = ""
         info = ""
         queue.async { [weak self] in
             guard let self else { return }
-            let result = Result {
-                try work(self.runner)
-                return try self.runner.inspect()
-            }
+            let result = Result { try work(self.runner) }
             DispatchQueue.main.async {
                 self.busy = false
                 switch result {
-                case .success(let state):
-                    self.state = state
-                    self.info = success
-                    done?()
+                case .success(let value):
+                    done(value)
+                    if self.needsRefresh { self.refresh() }
                 case .failure(let e):
                     self.problem = e.localizedDescription
                     self.refresh()
@@ -258,28 +412,28 @@ final class GitController: ObservableObject {
     func view(file: GitFile? = nil, revision: Revision? = nil) {
         diffToken += 1
         let token = diffToken
-        let head = state.head
-        viewing = file?.path ?? revision?.title ?? ""
+        selection = file
         diffText = ""
+        loadingDiff = file != nil || revision != nil
         queue.async { [weak self] in
             guard let self else { return }
             let content: String
             do {
                 if let file {
-                    content = try self.runner.diff(file, head: head)
+                    content = try self.runner.diff(file)
                 } else if let r = revision {
-                    content = String(
-                        try self.runner
-                            .run([
-                                "show", "--no-ext-diff", "--no-textconv", "--stat", "--patch", "--format=medium",
-                                r.id,
-                            ])
-                            .prefix(350_000))
+                    content = try self.runner.diff(r)
                 } else {
                     content = ""
                 }
             } catch { content = error.localizedDescription }
-            DispatchQueue.main.async { if self.diffToken == token { self.diffText = content } }
+            DispatchQueue.main.async {
+                if self.diffToken == token {
+                    self.diffText = content
+                    self.loadingDiff = false
+                }
+            }
         }
     }
 }
+#endif

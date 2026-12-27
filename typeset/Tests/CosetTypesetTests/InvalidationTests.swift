@@ -34,6 +34,19 @@ struct InvalidationTests {
         #expect(ReadAhead.Boundary(TypesetFocus(path: "missing.tex", line: 1), in: first) == nil)
     }
 
+    @Test func testCheckpointSkipsCompletedFiguresAndPageBreaks() {
+        let start = ReadAhead.Boundary(path: "chap.tex", count: 0)
+        let prefix = "αβ\n\\newpage\n\\input{large-figure}\n"
+        let text = prefix + "One line.\nAnother line.\n\\input{next}"
+        let input = snapshot(text)
+        let end = ReadAhead.Boundary(path: start.path, count: text.utf8.count)
+        let after = start.advanced(toward: end, in: input)
+        #expect(after.count == prefix.utf8.count)
+        #expect(after.advanced(toward: end, in: input) == after)
+        #expect(ReadAhead.canResume(input, snapshot(prefix + "Changed"), at: after))
+        #expect(!ReadAhead.canResume(input, snapshot("Changed\n" + text), at: after))
+    }
+
     @Test func testInputValidation() {
         for name in ["/etc/passwd", "../hello.tex", "a/.git/config", "./x", "a//b", "", "a\0b.tex", "x/"] {
             #expect(!BuildInput.validPath(name))

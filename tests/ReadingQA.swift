@@ -1,6 +1,7 @@
 import AppKit
 import CosetTypeset
 import PDFKit
+import SwiftUI
 
 extension QA {
     @MainActor private static func click(_ view: NSView, _ point: NSPoint, twice: Bool = false) {
@@ -80,6 +81,78 @@ extension QA {
         try await Task.sleep(nanoseconds: 80_000_000)
         try require(placements == 1, "Replayed a source jump after a later resize")
         output("PASS  Fresh PDF starts on page one and source jump waits for a usable viewport")
+
+        // SwiftUI may also construct the PDF search field before the split
+        // view joins its window. Its first focus request must survive that.
+        project.findingPDF = true
+        let search = project.searchPDF
+        let bar = NSHostingView(rootView: PaperSearchBar(search: search))
+        bar.frame = CGRect(x: 0, y: 0, width: 400, height: 36)
+        bar.layoutSubtreeIfNeeded()
+        try await wait("detached search field", timeout: 2) { search.field != nil }
+        try await Task.sleep(for: .milliseconds(90))
+        try require(search.field?.window == nil, "Search field unexpectedly attached")
+        window.contentView = bar
+        try await wait("PDF search focus after late attachment", timeout: 2) { search.hasFocus }
+        search.close()
+        output("PASS  PDF search receives focus after delayed attachment")
+    }
+
+    @MainActor private static func checkPDFFind(_ p: Project, _ window: NSWindow, _ pdf: PaperView) async throws {
+        guard let editor = p.editor, let menu = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "Edit" }),
+              let find = menu.items.first(where: { $0.representedObject as? String == "findPDF" })
+        else { throw CosetError("Missing Find in PDF menu") }
+        let source = editor.string
+        let caret = editor.selectedRange()
+        let zoom = pdf.scaleFactor
+        let project = CosetApp.shared
+        try require(project.validateMenuItem(find), "PDF search unavailable on rendered paper")
+        project.menuAction(find)
+        let search = p.searchPDF
+        try await wait("PDF search field", timeout: 3) {
+            search.field?.window === window && p.findingPDF && search.hasFocus
+        }
+        func key(_ code: UInt16) throws {
+            let text = code == 53 ? "\u{1B}" : "\r"
+            guard let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: text, charactersIgnoringModifiers: text,
+                isARepeat: false, keyCode: code)
+            else { throw CosetError("Missing PDF search key event") }
+            window.sendEvent(event)
+        }
+        func type(_ text: String) throws {
+            guard let input = search.field?.currentEditor() as? NSTextView, input !== editor else {
+                throw CosetError("Find in PDF lost keyboard focus")
+            }
+            input.insertText(text, replacementRange: NSRange(location: 0, length: input.string.utf16.count))
+        }
+        func seek(_ text: String, on page: Int, backward: Bool = false) async throws {
+            try type(text)
+            if backward { search.step(backward: true) } else { try key(36) }
+            try await wait("PDF search match for \(text)", timeout: 3) {
+                guard let selection = pdf.currentSelection, let first = selection.pages.first,
+                      let selected = selection.string?.lowercased()
+                else { return false }
+                let visible = pdf.convert(selection.bounds(for: first), from: first).intersects(pdf.visibleRect)
+                return visible && pdf.document?.index(for: first) == page - 1 && selected.contains(text.lowercased())
+            }
+        }
+        try await seek("LAGRANGE", on: 2)
+        try await seek("integers", on: 1)
+        try await seek("Lagrange", on: 2, backward: true)
+        try await Task.sleep(for: .milliseconds(300))
+        capture(window, "FindInPDF")
+        try type("no such passage qqq")
+        try key(36)
+        try key(53)
+        try await wait("closed PDF find bar", timeout: 3) { search.field?.window == nil && !p.findingPDF }
+        try require(pdf.currentSelection?.string?.isEmpty != false && source == editor.string && editor.selectedRange() == caret,
+                    "Closing PDF Find moved or edited the source")
+        try require(abs(pdf.scaleFactor - zoom) < 0.001, "PDF Find reset the zoom")
+        pdf.turn(to: 1)
+        output("PASS  PDF Find, forward and backward wrap, cancellation, unchanged source and zoom")
     }
 
     @MainActor static func checkReading(_ p: Project, _ window: NSWindow) async throws {
@@ -97,10 +170,11 @@ extension QA {
         guard let sample = p.lastPDF else { throw CosetError("Missing complete paper") }
         try require(pdf.spot(at: 0.1)?.page == 1, "Launched at the end of the paper")
         try await checkLateLayout(sample)
+        try await checkPDFFind(p, window, pdf)
         p.select(chapter)
         window.makeFirstResponder(editor)
         try await Task.sleep(nanoseconds: 350_000_000)
-        try require(!p.linkScrolling && !p.holdingPDF, "Fresh paper should have independent panes")
+        try require(!p.linkScrolling, "Fresh paper should have independent panes")
         let line = (editor.string as NSString).range(of: "For each").location
         guard let rect = editor.position(line) else { throw CosetError("Missing proof") }
         let reference = (editor.string as NSString).range(of: "cor:partition")
@@ -164,7 +238,7 @@ extension QA {
         p.references.definitionInPDF()
         try await Task.sleep(nanoseconds: 450_000_000)
         try require(
-            p.holdingPDF && pdf.fraction(corollary) != nil && p.linkScrolling,
+            !p.linkScrolling && pdf.fraction(corollary) != nil && p.defaults.bool(forKey: p.linkScrollingKey),
             "Show Definition did not hold the corollary")
         try require(
             editor.fileID == chapter && editor.selectedRange() == selection && editor.visibleRect == origin
@@ -177,18 +251,21 @@ extension QA {
         pdf.fit()
         try await Task.sleep(nanoseconds: 160_000_000)
         try require(abs((pdf.fraction(corollary) ?? -1) - held) < 0.025, "Fit lost the held passage")
-        p.suggestionPanel = .list
+        p.openSuggestions()
         try await Task.sleep(nanoseconds: 280_000_000)
         try require(
             abs((editor.passage(at: selection.location)?.fraction ?? -1) - 0.66) < 0.04
-                && editor.visibleRect.height < origin.height - 100, "Discussion drawer moved the reference")
+                && p.pane == .discussions && p.sidebar && editor.visibleRect.width < origin.width - 50
+                && abs(editor.visibleRect.height - origin.height) < 3 && p.preview === pdf,
+            "The discussion sidebar moved the held reference or replaced the PDF")
         p.jumpToPDF()
         try await Task.sleep(nanoseconds: 180_000_000)
         let printed = map.index.forward(path, line: 39)!
         try require(
-            abs((pdf.fraction(printed) ?? -1) - 0.66) < 0.04 && p.holdingPDF,
-            "Jump on a reference followed its definition or ignored the discussion drawer")
+            abs((pdf.fraction(printed) ?? -1) - 0.66) < 0.04 && !p.linkScrolling,
+            "Jump on a reference followed its definition or ignored the discussion sidebar")
         p.closeReview()
+        p.sidebar = false
         try await Task.sleep(nanoseconds: 240_000_000)
         try await wait("index before consulting a theorem") { p.references.index != nil }
         p.references.definitionInPDF()
@@ -202,7 +279,7 @@ extension QA {
             "Window resize or rewrapping moved a reading position")
         window.setFrame(frame, display: true)
         try await Task.sleep(nanoseconds: 260_000_000)
-        output("PASS  Drawer, unequal content areas, narrow split and printed reference while held")
+        output("PASS  Discussion sidebar, unequal content areas, narrow split and printed reference while held")
         let version = p.pageVersion
         let change = (editor.string as NSString).range(of: "For each")
         editor.replace(change, with: "For every")
@@ -219,6 +296,11 @@ extension QA {
             with: "\\newpage\n\\vspace*{120pt}\n\\begin{corollary}\\label{cor:partition}")
         try text.write(to: main, atomically: true, encoding: .utf8)
         p.saveNow()
+        try await wait("the page break is private") { p.externalChanges.count == 1 }
+        try require(p.pageVersion == beforeReflow && p.sources[p.masterID] == prior
+                    && abs((p.preview?.fraction(corollary) ?? -1) - held) < 0.025,
+                    "Unreviewed source changed the preview or moved its reading position")
+        try await approveOutside(p)
         try await completeBuild(p, after: beforeReflow)
         guard let next = p.preview, let index = next.map?.index,
             let reflowed = index.forward("main.tex", line: 49), let moved = next.fraction(reflowed)
@@ -227,15 +309,15 @@ extension QA {
         try require(
             reflowed.page > corollary.page && abs(moved - held) < 0.025,
             "Held statement moved after a page break")
-        p.reading.toggleHold()
+        p.reading.toggleLink()
         try await Task.sleep(nanoseconds: 180_000_000)
         guard let updated = index.forward(path, line: 37),
             let at = editor.passage(at: editor.selectedRange().location)
         else { throw CosetError("Updated proof not found") }
         try require(
-            !p.holdingPDF && p.linkScrolling && abs((next.fraction(updated) ?? -1) - at.fraction) < 0.03,
-            "Back to Writing lost the updated argument or the link choice")
-        output("PASS  Definition, source Back, typing, fit, zoom, live held reflow and Back to Writing")
+            p.linkScrolling && abs((next.fraction(updated) ?? -1) - at.fraction) < 0.03,
+            "Relinking lost the updated argument or the link choice")
+        output("PASS  Definition, source Back, typing, fit, zoom, reflow and relinking")
         let reversals = try await checkLongReading(p, window, chapter: chapter)
         try require((missing + reversals).isEmpty, (missing + reversals).joined(separator: "\n"))
     }
@@ -351,6 +433,7 @@ extension QA {
             let b = pdf.coordinate(page: pair.1.page, y: pair.1.y)
         else { throw CosetError("No page gap to test") }
         let step = (paper.isFlipped ? 2 : -2) * paper.bounds.height / paper.frame.height
+        let paperOffset = Viewport(paper).coordinate(p.reading.followFraction) - paper.bounds.minY
         let steps = Int((b - a) / step)
         try require(steps > 200, "Zoomed page break should span hundreds of points")
         var previous: CGFloat?
@@ -359,7 +442,7 @@ extension QA {
         var longest = 0
         for i in -10...steps + 10 {
             p.reading.input(.pdf)
-            paper.scroll(to: .init(x: paper.bounds.minX, y: a - paper.bounds.height / 2 + CGFloat(i) * step))
+            paper.scroll(to: .init(x: paper.bounds.minX, y: a - paperOffset + CGFloat(i) * step))
             p.reading.moved(.pdf)
             p.reading.drainFollowFrame()
             let now = source.bounds.minY * (source.isFlipped ? 1 : -1)
@@ -407,7 +490,7 @@ extension QA {
             let argument = (editor.string as NSString).range(of: label, options: .backwards)
             p.references.definitionInPDF(at: argument.location + 3)
             try require(
-                !p.holdingPDF && pdf.reading == viewBefore && p.notice.contains(label),
+                p.linkScrolling && pdf.reading == viewBefore && p.notice.contains(label),
                 "Guessed a location for \(label)")
         }
         p.notice = ""
@@ -470,14 +553,24 @@ extension QA {
             let pageFrom = clip.bounds.minY
             let pageSign = clip.isFlipped ? sign : -sign
             let count = p.reading.followCount
+            let inputs = p.reading.inputCount
             let event = NSEvent.keyEvent(
                 with: .keyDown, location: .zero, modifierFlags: .function,
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
                 characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)!
             NSApp.postEvent(event, atStart: false)
-            try await wait("keyboard paging in both panes") {
-                (source.bounds.minY - from) * sign > 120 && (clip.bounds.minY - pageFrom) * pageSign > 10
-                    && p.reading.followCount > count && p.reading.leader == .source
+            do {
+                try await wait("keyboard paging in both panes") {
+                    (source.bounds.minY - from) * sign > 120 && (clip.bounds.minY - pageFrom) * pageSign > 10
+                        && p.reading.inputCount > inputs && p.reading.followCount > count && p.reading.leader == .source
+                }
+            } catch {
+                output("Page key \(code), window key \(window.isKeyWindow), editor focused \(window.firstResponder === editor), "
+                       + "link \(p.linkScrolling), vim \(editor.vim.enabled), "
+                       + "source \(source.bounds.minY - from) at \(from), height \(editor.frame.height), "
+                       + "PDF \(clip.bounds.minY - pageFrom), inputs \(p.reading.inputCount - inputs), "
+                       + "follows \(p.reading.followCount - count), source leads \(p.reading.leader == .source)")
+                throw error
             }
             try await Task.sleep(nanoseconds: 420_000_000)
             try require(window.firstResponder === editor, "Keyboard paging moved focus out of the source")
@@ -517,9 +610,9 @@ extension QA {
         p.references.definitionInPDF()
         try await Task.sleep(nanoseconds: 240_000_000)
         try require(
-            p.holdingPDF && editor.vim.mode == priorMode && editor.selectedRange() == priorSelection,
+            !p.linkScrolling && editor.vim.mode == priorMode && editor.selectedRange() == priorSelection,
             "Consultation changed Vim mode or insertion point")
-        p.reading.toggleHold()
+        p.reading.toggleLink()
         settings.activate(prior)
         try await Task.sleep(nanoseconds: 250_000_000)
         output("PASS  Missing and ambiguous labels, Vim Ctrl-D/Ctrl-U, held definition preserves Normal mode")
@@ -585,6 +678,37 @@ extension QA {
         output("Delivered \(frames) linked frames for 64 events over \(duration)s")
         try require(frames > 0 && frames <= 64 && p.reading.leader == .source, "Frame loss or echo")
         try await checkScrollMotion(p, editor: editor, pdf: pdf, map: map, path: path, anchor: at)
+        // Use the short, evenly spaced paragraphs well beyond the clicked
+        // page. Recentring instead of following the clicked height puts the
+        // opposite pane several lines away at this source/PDF scale.
+        for height: CGFloat in [0.2, 0.8] {
+            if height < 0.5 {
+                editor.place(.init(offset: at, fraction: height))
+                click(editor, CGPoint(x: box.midX, y: box.midY))
+            } else {
+                pdf.reveal(hit, at: height)
+                clickPDF(pdf, hit)
+            }
+            try await wait("use the clicked height for following") { abs(p.reading.followFraction - height) < 0.02 }
+            let chosen = p.reading.followFraction
+            let originalSelection = editor.selectedRange()
+            scroll(.source, to: box.midY - source.bounds.height * height + source.bounds.height)
+            try await Task.sleep(nanoseconds: 200_000_000)
+            guard let target = editor.position(otherOffset), let point = pdf.coordinate(page: hit.page, y: hit.y)
+            else { throw CosetError("Lost target for linked scrolling") }
+            scroll(.source, to: target.midY - source.bounds.height * chosen)
+            p.reading.drainFollowFrame()
+            let forward = pdf.fraction(other) ?? -1
+            let goal = Viewport(clip).origin(point, at: chosen)
+            scroll(.pdf, to: goal.y)
+            p.reading.drainFollowFrame()
+            let reverse = editor.passage(at: at)?.fraction ?? -1
+            output("Linked at \(chosen) beyond clicked page, forward \(forward), reverse \(reverse)")
+            try require(
+                abs(forward - chosen) < 0.05 && abs(reverse - chosen) < 0.05
+                    && editor.selectedRange() == originalSelection,
+                "Scrolling lost the chosen height or moved the caret")
+        }
         let unchanged = editor.visibleRect
         let top =
             clip.constrainBoundsRect(
@@ -594,20 +718,23 @@ extension QA {
         scroll(.pdf, to: top)
         try await Task.sleep(nanoseconds: 160_000_000)
         try require(editor.fileID == chapter && editor.visibleRect == unchanged, "Following crossed into main.tex")
-        p.reading.toggleHold()
+        p.reading.toggleLink()
         scroll(.source, to: box.midY - source.bounds.height * 0.5)
         try await Task.sleep(nanoseconds: 100_000_000)
-        try require(abs(pdf.reading.origin.y - top) < 2 && p.holdingPDF, "Held PDF followed source")
+        try require(
+            abs(pdf.reading.origin.y - top) < 2 && !p.linkScrolling && p.reading.followFraction == 0.5
+                && !p.defaults.bool(forKey: p.linkScrollingKey),
+            "Unlinking moved the PDF or kept an old follow height")
         click(editor, CGPoint(x: box.midX, y: box.midY))
         try await Task.sleep(nanoseconds: 150_000_000)
-        try require(p.holdingPDF && pdf.fraction(hit) != nil, "Explicit jump ignored while held")
+        try require(!p.linkScrolling && pdf.fraction(hit) != nil, "Explicit jump ignored while held")
         editor.setSelectedRange(.init(location: 0, length: 0))
         editor.place(.init(offset: otherOffset, fraction: 0.5))
-        p.reading.toggleHold()
+        p.reading.toggleLink()
         try await Task.sleep(nanoseconds: 150_000_000)
         try require(
-            !p.holdingPDF && p.linkScrolling && abs((pdf.fraction(other) ?? -1) - 0.5) < 0.06,
-            "Back to Writing followed an invisible caret")
+            p.linkScrolling && abs((pdf.fraction(other) ?? -1) - 0.5) < 0.06,
+            "Relinking followed an invisible caret")
         var delayed: (() -> Void)?
         p.reading.deferJump = { delayed = $0 }
         let stable = pdf.reading

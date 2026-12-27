@@ -1,5 +1,8 @@
 import Foundation
 import zlib
+#if os(Windows)
+import CWindowsTeX
+#endif
 
 /// Immutable, owned by the bytes of one completed PDF. All lines and pages
 /// are one based. Coordinates are PDF points down from the media box top.
@@ -279,22 +282,31 @@ public final class SyncTeXIndex: Sendable {
     /// A queued map can outlive its work directory. Capture the bytes and
     /// input aliases before the next pass can reuse that directory.
     struct Snapshot: Sendable {
-        let roots: [String]
+        let names: RecordedNames
         let input: BuildInput
         let bytes: Data
 
-        init?(pdf: URL, input: BuildInput, previousRoots: [URL] = []) {
+        init?(pdf: URL, input: BuildInput, previousRoots: [URL] = [], recorder: URL? = nil) {
             let folder = pdf.deletingLastPathComponent()
-            roots = ([folder] + previousRoots).map { String(SyncTeXIndex.scratchPath($0.path)) + "/" }
+            let roots = ([folder] + previousRoots).map { String(SyncTeXIndex.scratchPath($0.path)) + "/" }
             self.input = input
             let sidecar = folder.appendingPathComponent(input.job + (input.full ? ".synctex.gz" : ".synctex"))
             guard let bytes = SyncTeXIndex.read(sidecar) else { return nil }
             self.bytes = bytes
+            #if os(Windows)
+            names = RecordedNames(
+                roots: roots, source: input.source, recorder: recorder, spelling: WindowsTeX.spelling)
+            #else
+            names = RecordedNames(roots: roots, source: input.source)
+            #endif
         }
     }
 
     convenience init?(pdf: URL, input: BuildInput) {
-        guard let snapshot = Snapshot(pdf: pdf, input: input) else { return nil }
+        // The regular job always runs with -recorder. Fast previews supply a
+        // recorder separately, only when that pass produced a fresh one.
+        let recorder = pdf.deletingLastPathComponent().appendingPathComponent(input.job + ".fls")
+        guard let snapshot = Snapshot(pdf: pdf, input: input, recorder: recorder) else { return nil }
         self.init(snapshot)
     }
 
@@ -302,7 +314,7 @@ public final class SyncTeXIndex: Sendable {
         let input = snapshot.input
         guard
             let decoded = snapshot.bytes.withUnsafeBytes({ raw in
-                Self.decode(raw.bindMemory(to: UInt8.self), roots: snapshot.roots, input: input)
+                Self.decode(raw.bindMemory(to: UInt8.self), names: snapshot.names)
             })
         else { return nil }
         var files = [String: Source]()
@@ -328,6 +340,11 @@ public final class SyncTeXIndex: Sendable {
     // Missing, malformed, truncated or oversized data disables navigation,
     // never the preview. Do not follow links or open paths from the file.
     private static func read(_ url: URL) -> Data? {
+        #if os(Windows)
+        let fd = coset_tex_fd(url.path)
+        guard fd >= 0 else { return nil }
+        guard let file = gzdopen(fd, "rb") else { coset_tex_close(fd); return nil }
+        #else
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         var info = stat()
@@ -336,6 +353,7 @@ public final class SyncTeXIndex: Sendable {
             close(fd)
             return nil
         }
+        #endif
         defer { gzclose(file) }
         var bytes = Data()
         var block = [UInt8](repeating: 0, count: 65536)
@@ -344,7 +362,11 @@ public final class SyncTeXIndex: Sendable {
             if size == 0 {
                 var code: Int32 = 0
                 _ = gzerror(file, &code)
-                return code == Z_OK && gzeof(file) != 0 ? bytes : nil
+                guard code == Z_OK, gzeof(file) != 0 else { return nil }
+                #if os(Windows)
+                if bytes.contains(13) { bytes.removeAll(where: { $0 == 13 }) }
+                #endif
+                return bytes
             }
             if size < 0 { break }
             bytes.append(block, count: Int(size))
@@ -367,14 +389,25 @@ public final class SyncTeXIndex: Sendable {
     // Foundation's file URL standardization can change its answer when a
     // job directory disappears. Resolve these names entirely in memory.
     private static func scratchPath(_ text: String) -> Substring {
+        #if os(Windows)
+        return WindowsTeX.path(text)[...]
+        #else
         if text.hasPrefix("/private/var/") || text.hasPrefix("/private/tmp/") {
             return text.dropFirst("/private".count)
         }
         return text[...]
+        #endif
     }
 
     private static func sourcePath(_ recorded: String, roots: [String]) -> String? {
         var name = scratchPath(recorded)
+        #if os(Windows)
+        if name.dropFirst().hasPrefix(":/") {
+            guard let root = roots.first(where: { name.prefix($0.count).lowercased() == $0.lowercased() })
+            else { return nil }
+            name = name.dropFirst(root.count)
+        }
+        #endif
         if name.first == "/" {
             guard let root = roots.first(where: { name.hasPrefix($0) }) else { return nil }
             name = name.dropFirst(root.count)
@@ -391,10 +424,76 @@ public final class SyncTeXIndex: Sendable {
         return parts.joined(separator: "/")
     }
 
+    /// The recorder uses the real UTF-8 filenames. Windows pdfTeX can write a
+    /// lossy spelling to SyncTeX instead. Recover only a unique project file,
+    /// never read a path supplied by either sidecar.
+    struct RecordedNames: Sendable {
+        private let roots: [String]
+        private let source: [String: Data]
+        private var aliases = [String: String]()
+        private var ambiguous = Set<String>()
+        var hasAmbiguousNames: Bool { !ambiguous.isEmpty }
+
+        init(
+            roots: [String], source: [String: Data], recorder: URL? = nil,
+            spelling: ((String) -> String?)? = nil
+        ) {
+            self.source = source
+            self.roots = roots + (spelling.map { roots.compactMap($0) } ?? [])
+            guard let spelling else { return }
+            var candidates = [String: Set<String>]()
+            for name in source.keys {
+                guard let alias = spelling(name), alias != name else { continue }
+                candidates[alias, default: []].insert(name)
+                if source[alias] != nil { candidates[alias]?.insert(alias) }
+            }
+            guard !candidates.isEmpty else { return }
+            // Accelerated jobs can have no recorder. In that case consider
+            // every source in the snapshot, including unreferenced files.
+            var used = Set<String>()
+            if let recorder, let trace = PreviewFiles.recorderData(recorder) {
+                for line in trace.split(separator: 10) where line.starts(with: "INPUT ".utf8) {
+                    let bytes = line.dropFirst(6).prefix(while: { $0 != 13 })
+                    if let origin = String(bytes: bytes, encoding: .utf8),
+                        let path = sourcePath(origin, roots: roots), source[path] != nil
+                    {
+                        used.insert(path)
+                    }
+                }
+            }
+            for (key, files) in candidates {
+                let present = files.intersection(used)
+                let choices = present.isEmpty ? files : present
+                if choices.count == 1, let file = choices.first {
+                    aliases[key] = file
+                } else {
+                    ambiguous.insert(key)
+                }
+            }
+        }
+
+        func resolve(_ recorded: String) -> String? {
+            guard let path = sourcePath(recorded, roots: roots), !ambiguous.contains(path) else { return nil }
+            return aliases[path] ?? (source[path] == nil ? nil : path)
+        }
+
+        func resolve(_ bytes: Slice<UnsafeBufferPointer<UInt8>>) -> String? {
+            guard !bytes.contains(0) else { return nil }
+            let direct = String(bytes: bytes, encoding: .utf8).flatMap(resolve)
+            #if os(Windows)
+            if let decoded = WindowsTeX.inputName(bytes), let fallback = resolve(decoded) {
+                if let direct, direct != fallback { return nil }
+                return fallback
+            }
+            #endif
+            return direct
+        }
+    }
+
     /// Read pdfTeX v1 glyph runs. Keep single-baseline layout records
     /// separate, since a nested box can cover a whole paragraph.
     private static func decode(
-        _ bytes: UnsafeBufferPointer<UInt8>, roots: [String], input: BuildInput
+        _ bytes: UnsafeBufferPointer<UInt8>, names: RecordedNames
     ) -> Decoded? {
         guard bytes.starts(with: "SyncTeX Version:1\n".utf8) else { return nil }
         var result = Decoded()
@@ -513,11 +612,7 @@ public final class SyncTeXIndex: Sendable {
                 guard bytes[start..<end].starts(with: "Input:".utf8) else { continue }
                 i = start + 6
                 guard let tag = number(), consume(58), end - i < 8192 else { continue }
-                guard let recorded = String(bytes: bytes[i..<end], encoding: .utf8),
-                    !recorded.contains("\0")
-                else { continue }
-                guard let path = sourcePath(recorded, roots: roots), input.source[path] != nil else { continue }
-                tags[tag] = path
+                tags[tag] = names.resolve(bytes[i..<end])
             case 80 where inContent:
                 if page == 0 && bytes[start..<end].elementsEqual("Postamble:".utf8) {
                     // A truncated plain sidecar may have a complete page

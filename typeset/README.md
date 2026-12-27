@@ -1,10 +1,39 @@
 # CosetTypeset
 
-A local Swift package for interactive pdfLaTeX projects on macOS 14 and later. It builds independently of the Coset editor, account service, Git and sync engine. Each session accepts source snapshots, runs MacTeX in private working directories and returns PDF bytes, diagnostics and a temporary location for SyncTeX.
+A Swift package for interactive pdfLaTeX projects on macOS, Linux and Windows. It accepts snapshots of a paper, runs TeX in a private working directory and returns PDF bytes, diagnostics and an index for jumping between source and PDF. You can use it without the Coset editor, account service, Git, Qt or Rust.
 
-## Try it
+## Try it on Linux
 
-Use a Mac with Swift 6, the Command Line Tools or Xcode, and MacTeX installed at `/Library/TeX/texbin`. Run these commands from this directory.
+On Ubuntu 24.04 or 26.04, install Swift 6.3, a C/C++ toolchain, `pkg-config`, `libseccomp-dev`, `zlib1g-dev`, `texlive-latex-base` and `texlive-latex-recommended`. A kernel supporting Landlock ABI 3 and seccomp is required. SwiftPM resolves Swift Crypto on the first build.
+
+```sh
+swift build -c release
+./test.sh
+```
+
+The tests use the package's own launcher to compile a multi-file paper with BibTeX and verify its source mapping. Install `coset-tex-run` from the directory printed by `swift build -c release --show-bin-path` beside your host executable. Every Linux build goes through this launcher. A missing launcher or unavailable confinement stops compilation.
+
+Regular builds work without a PDF renderer in the host. For verified fast previews, install your page comparison callbacks with `DesktopPDF.install(open:compare:close:)` (also available as `LinuxPDF`) before opening sessions. To add [incremental pages](Native/README.md#linux-preview-worker), place `coset-tex` beside the launcher and pass `Typesetter.installedPageEngine` as `pageEngine`. The process prepares the worker's own LaTeX format while system pdfLaTeX builds the first paper. Call `Typesetter.stopPageFormat()` only at process exit.
+
+## Windows x64
+
+The Windows target uses Swift, Swift Crypto, zlib and the Windows SDK. The desktop cross-build compiles the package's Swift sources and the C++20 adapter in `Sources/CWindowsTeX`. No Unix launcher is required. Install TeX Live for Windows under `C:\texlive\<year>` or the current user's `AppData\Local\Programs\texlive\<year>`. A host can also supply a trusted installation in a `TeXLive` directory beside its executable.
+
+The adapter copies the runtime and package files into a local cache on first use. It runs pdfLaTeX and BibTeX in an AppContainer with a private document copy, shell escape disabled and a process deadline. A failure to create that environment stops the job. The compiler never needs to modify the original TeX installation.
+
+On Windows, a regular PDF pass has 18 seconds to produce more output and a maximum of 90 seconds per pass. The draft, preview and page jobs use shorter limits. A page worker can wait for an edit on a separate timer with a CPU limit. Continued output never resets the absolute limit. BibTeX and font warming keep fixed deadlines. Canceled jobs stop without waiting for the deadline. The editor retains the partial build log on timeout. The test build uses these same limits.
+
+Windows pdfTeX can give distinct source files the same name in SyncTeX. For such projects, complete fast previews also record which files TeX actually read. The navigation map only uses a name that identifies a single input for that pass. If both files were used, the ambiguous spelling is left unmapped.
+
+On Windows, the runtime and preview workers share a native copying routine. Each preview uses a new temporary directory. Files retain their contents and modification times, with permissions inherited from the new directory. A linked file or a failed copy cancels preparation of that preview. The regular compiler can continue in its own directory.
+
+To enable verified previews, register the host's PDF callbacks with `DesktopPDF.install(open:compare:close:)` before opening sessions and provide `Typesetter.installedPageEngine`. The [Windows worker](Sources/CosetTypeset/WindowsPages.swift) uses a verified preamble and can stop after the last requested page. At an eligible cursor position it can read through earlier figures in advance. It tests the split with the unchanged input, comparing every rendered page to the complete document. For each edit it checks the preceding bytes, other sources and assets again. The launcher reserves a private file before starting TeX, writes the updated suffix through that handle and sends only a newline through standard input. The source folder stays untouched.
+
+This preparation lasts for one edit. It is disabled under Windows Energy Saver. When the paper cannot be split safely, the page pass can start again from the document body. A user file named `CosetPageTail.tex` also selects that fallback. Only a complete build supplies the document's navigation map or export. Use `PagePreview.usedPreparedInput` to tell which path produced a temporary rendering.
+
+## Try it on macOS
+
+Use macOS 14 or later with Swift 6, the Command Line Tools or Xcode, and MacTeX installed at `/Library/TeX/texbin`. Run these commands from this directory.
 
 ```sh
 swift build -c release
@@ -59,7 +88,7 @@ session.submit(input, focus: cursor) { result in
 
 - Paths are project-relative and cursor lines start at one. Text comes from the snapshot, including unsaved edits. The optional `assets` dictionary maps relative paths to digests. The backend reads new assets from `root` and checks their contents. The default digest is SHA-256. Coset supplies its existing BLAKE3 function through `Typesetter(assetDigest:)`.
 - Call `session.anticipate(cursor)` when the cursor moves. A nil hint cancels read-ahead. An inaccurate hint costs time but cannot authorize reusing changed input.
-- Callbacks arrive on the main queue. A superseded request can be skipped. During continuous typing an intermediate successful PDF can be delivered to keep the reader moving. The latest request gets a regular result, or a fast preview followed by regular verification after 750 ms of quiet. When `previewDuration` is set, the two renders matched and the host can leave the displayed PDF in place.
+- Callbacks arrive on the main queue by default. A superseded request can be skipped. During continuous typing an intermediate successful PDF can be delivered to keep the reader moving. The latest request gets a regular result, or a fast preview followed by regular verification after 750 ms of quiet. When `previewDuration` is set, the two renders matched and the host can leave the displayed PDF in place.
 - Use `result.pdf` as the immutable output. `pdfFile` is temporary. For forward and inverse navigation pass the current output directory and SyncTeX arguments to `session.synctex(_:in:completion:)`.
 - For export, create a separate session and call `build` with `full: true` off the UI thread. That path starts with an empty directory and uses regular pdfLaTeX and BibTeX. Call `session.close { ... }` when the editor closes or switches live branches.
 
@@ -86,8 +115,8 @@ The page output is temporary. Keep the complete PDF for scrolling and selection 
 ## How a live edit works
 
 1. [Compiler](Sources/CosetTypeset/Compiler.swift) creates a private copy and builds a reference. It can skip generating discarded PDFs while resolving the first bibliography. Citation order, included auxiliary files, bibliography contents and styles all participate in the [BibTeX signature](Sources/CosetTypeset/Bibliography.swift).
-2. [FastPreview](Sources/CosetTypeset/FastPreview.swift) uses the TeX recorder to index dependencies. It tries a preamble dump with MacTeX’s `mylatexformat.ltx`, then falls back to the installation’s normal format if needed. In parallel, [FontSample](Sources/CosetTypeset/FontSample.swift) typesets a few characters with the paper’s preamble in a disposable copy. This lets [PreviewFiles](Sources/CosetTypeset/PreviewFiles.swift) include common bold, italic and monospace fonts in the small font map even when the first PDF contains only regular text. The sample contributes only system font files. If it fails or times out, the index uses the reference alone. A new cache must pass an [all-page visual comparison](Sources/CosetTypeset/PageCheck.swift) against the reference.
-3. [LivePages](Sources/CosetTypeset/LivePages.swift) asks the separate worker to stop before the likely edit. For a conventional master, it also keeps the loaded packages at the start of the document body. Moving between locations can reuse that state after checking all earlier inputs. It first renders unmodified pages and compares them with the reference. Each edit must match the root, master, asset digests, every other source and all bytes before that position. Each eligible edit gets a copy of the same memory state and files. If the helper is unavailable, [ReadAhead](Sources/CosetTypeset/ReadAhead.swift) can instead start a single-use pdfLaTeX process with a named pipe in place of the focused file **inside the preview copy only**. It feeds the prefix, waits for the edit, checks the same inputs and supplies the current suffix.
+2. [FastPreview](Sources/CosetTypeset/FastPreview.swift) uses the TeX recorder to index dependencies. It tries a preamble dump with the distribution’s `mylatexformat.ltx`, then falls back to the installation’s normal format if needed. In parallel, [FontSample](Sources/CosetTypeset/FontSample.swift) typesets a few characters with the paper’s preamble in a disposable copy. This lets [PreviewFiles](Sources/CosetTypeset/PreviewFiles.swift) include common bold, italic and monospace fonts in the small font map even when the first PDF contains only regular text. The sample contributes only system font files. If it fails or times out, the index uses the reference alone. A new cache must pass an [all-page visual comparison](Sources/CosetTypeset/PageCheck.swift) against the reference.
+3. On macOS and Linux, [LivePages](Sources/CosetTypeset/LivePages.swift) asks the separate worker to stop before the likely edit. For a conventional master, it also keeps the loaded packages at the start of the document body. Moving between locations can reuse that state after checking all earlier inputs. It first renders unmodified pages and compares them with the reference. Each edit must match the root, master, asset digests, every other source and all bytes before that position. Each eligible edit gets a copy of the same memory state and files. If the helper is unavailable, [ReadAhead](Sources/CosetTypeset/ReadAhead.swift) can instead start a single-use pdfLaTeX process with a named pipe in place of the focused file **inside the preview copy only**. It feeds the prefix, waits for the edit, checks the same inputs and supplies the current suffix.
 4. [Typesetter](Sources/CosetTypeset/Typesetter.swift) keeps only the newest queued request. Preview, regular verification and preparation use independent queues. During rapid typing, one more process can read the prefix while the first finishes rendering. Low Power Mode disables that overlap. [Tool](Sources/CosetTypeset/Tool.swift) and the [macOS profile](Sources/CosetTypeset/Typeset.sb) manage temporary jobs, time limits and shell-escape restrictions. The pipe expires after eight seconds. An idle native session retires after a minute.
 5. The host keeps the last successful pages visible on error. Changed preambles, dependencies, citations or failed fast passes can require a normal build. A verification mismatch disables the offending preview until the cache key changes or a clean build is requested.
 

@@ -7,4 +7,13 @@ CosetReplica * _Nonnull coset_create(void);
 void coset_destroy(CosetReplica * _Nullable);
 char * _Nonnull coset_call(CosetReplica * _Nonnull, const char * _Nonnull);
 void coset_release(char * _Nullable);
+#ifdef __APPLE__
+#include <stdbool.h>
+typedef struct CosetQueue CosetQueue;
+bool coset_reviewer_action(const char * _Nonnull);
+CosetQueue * _Nonnull coset_queue_create(void);
+void coset_queue_destroy(CosetQueue * _Nullable);
+char * _Nonnull coset_queue_call(CosetQueue * _Nonnull, const char * _Nonnull);
+void coset_session_release(char * _Nullable);
+#endif
 #endif

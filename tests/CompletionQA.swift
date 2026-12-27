@@ -176,6 +176,7 @@ extension QA {
         try clean()
         output("PASS  Command to environment handoff, preamble, paired block, caret, sync and undo")
 
+        alice.highlightPairs = false
         put(#"\begin{proof}x\end{proof}"#)
         let opening = NSRange(location: at + 7, length: 5)
         writer.setSelectedRange(opening)
@@ -183,6 +184,7 @@ extension QA {
         try await select("equation")
         try require(
             writer.string == with(#"\begin{eq}x\end{eq}"#), "Replacement as you type missed the closing name")
+        alice.highlightPairs = true
         shot("RenameEnvironment")
         press("<Tab>")
         let equation = #"\begin{equation}x\end{equation}"#

@@ -23,8 +23,10 @@ struct RecoverySheet: View {
             case .intro: intro
             case .keep: keep
             case .enter: enter
-            case .confirm: confirm
-            case .finished: finished
+            case .confirm:
+                if session.usingDevices { DeviceConfirmation(session: session) } else { confirm }
+            case .finished:
+                if session.completedChange.isEmpty { finished } else { deviceFinished }
             }
             if !session.issue.isEmpty {
                 Label(session.issue, systemImage: "exclamationmark.circle")
@@ -54,9 +56,12 @@ struct RecoverySheet: View {
 
     private var intro: some View {
         Group {
-            PanelHeading(icon: "lock.shield", title: "Create a recovery file", detail: "For @" + session.username)
+            PanelHeading(icon: "lock.shield", title: session.mode == .setup ? "Protect your account" :
+                         "Create a recovery file", detail: "For @" + session.username)
             Text(
-                "Use this file and a separate code to regain access to your shared papers and their history on a new Mac."
+                session.mode == .setup
+                    ? "Create a new recovery file to add and remove computers. You’ll verify it and get approval from the Coset operator before anything changes."
+                    : "Use this file and a separate code to regain access to your shared papers and their history on a new Mac."
             )
             .fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 11) {
@@ -128,7 +133,8 @@ struct RecoverySheet: View {
         return VStack(alignment: .leading, spacing: 15) {
             PanelHeading(
                 icon: restoring ? "person.badge.key" : "checkmark.shield",
-                title: restoring ? "Restore your account" : "Verify your recovery file",
+                title: restoring ? "Restore your account" : session.removing != nil ? "Verify before removal" :
+                    session.mode == .resume ? "Finish device setup" : "Verify your recovery file",
                 detail: restoring
                     ? "Use the file and code from your previous Mac." : "Check access for @" + session.username)
             if session.file != nil {
@@ -173,8 +179,13 @@ struct RecoverySheet: View {
                     "Coset unlocks the file here, then checks your username and public key with the server. You’ll confirm the account before saving it."
                 )
                 .fixedSize(horizontal: false, vertical: true)
-                Text("Restoring leaves other Macs signed in. You’ll need an internet connection.")
+                Text("You’ll need an internet connection.")
                     .font(.callout).foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
+            } else if let device = session.removing {
+                Text("Use the file and code for @\(session.username). You’ll confirm before \(device.name) loses access.")
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if session.mode == .resume {
+                Text("Choose the same file you used to set up this computer.").fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(
                     "Coset reopens the file on this Mac and checks it against your account. You can do this offline."
@@ -241,12 +252,27 @@ struct RecoverySheet: View {
         }
     }
 
+    private var deviceFinished: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            PanelHeading(icon: "checkmark.shield.fill", title: session.completedChange, detail: "@" + session.username)
+            if let device = session.removing {
+                Text("\(device.name) can no longer connect to your account. Local copies stay on that computer.")
+            } else if session.library.account?.device?.first == true {
+                Text("Use the new recovery file and code to add or remove a computer. Keep them in separate safe places.")
+            } else {
+                Text("Choose a shared paper in Projects and open it in a new folder. Unsent changes on other computers stay there.")
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
     private var controls: some View {
         HStack(spacing: 8) {
             if session.busy {
                 ProgressView().controlSize(.small)
                 Text(session.working).foregroundStyle(Paint.faint).lineLimit(1)
-            } else if (session.step == .enter && session.mode == .create) || session.step == .confirm {
+            } else if (session.step == .enter && session.hasUnverifiedFile) ||
+                        (session.step == .confirm && !session.resuming && !session.migrating) {
                 Button("Back", action: session.back).buttonStyle(.plain).foregroundStyle(Paint.accent)
             }
             Spacer(minLength: 2)
@@ -269,7 +295,14 @@ struct RecoverySheet: View {
                     Button(session.mode == .restore ? "Check Account" : "Verify File", action: session.check)
                         .buttonStyle(MainButton()).disabled(!session.ready).keyboardShortcut(.defaultAction)
                 case .confirm:
-                    Button("Restore Account", action: session.install).buttonStyle(MainButton())
+                    if session.removing != nil || !session.replacing.isEmpty {
+                        Button(session.confirmationTitle, role: .destructive, action: session.install)
+                            .buttonStyle(.borderedProminent).tint(.red)
+                            .disabled(session.removing == nil && !DeviceEnrollment.valid(session.computerName))
+                    } else {
+                        Button(session.confirmationTitle, action: session.install).buttonStyle(MainButton())
+                            .disabled(session.usingDevices && !DeviceEnrollment.valid(session.computerName))
+                    }
                 case .finished:
                     Button("Done", action: dismiss).buttonStyle(MainButton()).keyboardShortcut(.defaultAction)
                 }
@@ -280,7 +313,12 @@ struct RecoverySheet: View {
 
     private func dismiss() {
         session.close()
-        session.library.sheet = nil
+        if session.mode == .removeDevice {
+            session.library.deviceToRemove = nil
+            session.library.sheet = .devices
+        } else {
+            session.library.sheet = nil
+        }
     }
     private func choose() {
         let panel = RecoveryPanels.open()

@@ -2,6 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+if [[ "$(uname -s)" == Linux ]]; then
+    exec swift test -c release --disable-xctest "$@"
+fi
+
 # The standalone Command Line Tools install Swift Testing as a framework,
 # while some versions of SwiftPM only supply its header and library paths.
 dev="$(xcode-select -p)/Library/Developer"

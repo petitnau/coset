@@ -100,6 +100,7 @@ struct AccountRecoverySmoke {
             same.matches(account) && same.token == account.token && same.ticket("test") == account.ticket("test"),
             "Recovered credentials changed")
         try check(try same.publicKey == account.publicKey, "Recovered public key changed")
+        try check(try same.publicID == account.publicID, "Recovered public ID changed")
         try AccountRecovery.verify(kit.file, code: code, for: account)
         var wrong = Account()
         wrong.username = account.username

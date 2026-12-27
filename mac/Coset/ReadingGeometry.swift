@@ -2,29 +2,10 @@ import AppKit
 import CosetTypeset
 import PDFKit
 
-/// Both panes work in their own clip coordinates. PDFKit scales the
-/// document inside its scroll view, so a view height in window points is
-/// not interchangeable with a height in document points.
-struct Viewport {
-    let rect: CGRect
-    let flipped: Bool
+extension Viewport {
     init(_ clip: NSClipView) {
         rect = clip.bounds
         flipped = clip.isFlipped
-    }
-    init(_ rect: CGRect, flipped: Bool) {
-        self.rect = rect
-        self.flipped = flipped
-    }
-    func fraction(_ y: CGFloat) -> CGFloat {
-        guard rect.height > 0 else { return 0.5 }
-        return min(1, max(0, (flipped ? y - rect.minY : rect.maxY - y) / rect.height))
-    }
-    func coordinate(_ fraction: CGFloat) -> CGFloat {
-        rect.minY + (flipped ? fraction : 1 - fraction) * rect.height
-    }
-    func origin(_ y: CGFloat, at fraction: CGFloat) -> CGPoint {
-        CGPoint(x: rect.minX, y: rect.minY + y - coordinate(min(1, max(0, fraction))))
     }
 }
 
@@ -72,20 +53,7 @@ extension SourceView {
         guard let range = index.range(hit.path, line: hit.line), let storage = textStorage,
             NSMaxRange(range) <= storage.length
         else { return nil }
-        // For explicit clicks on a wrapped paragraph a unique printed word
-        // is a better insertion point than the middle of the matching row.
-        if let word, (2...128).contains(word.utf16.count), range.length <= 65536 {
-            let text = storage.mutableString
-            let first = text.range(of: word, options: .literal, range: range)
-            if first.location != NSNotFound
-                && first == text.range(of: word, options: [.backwards, .literal], range: range)
-            {
-                return first.location
-            }
-        }
-        let offset = range.location + min(max(0, range.length - 1), Int(Double(range.length) * hit.progress))
-        guard offset < storage.length else { return offset }
-        return storage.mutableString.rangeOfComposedCharacterSequence(at: offset).location
+        return ScrollMapping.offset(in: storage.string as NSString, range: range, progress: hit.progress, word: word)
     }
 }
 

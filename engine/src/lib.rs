@@ -6,7 +6,10 @@
 
 pub mod authorship;
 pub mod editor;
+mod external;
+pub use external::ReviewedEdit;
 pub mod history;
+pub mod merge;
 pub mod paths;
 pub mod records;
 mod suggestions;

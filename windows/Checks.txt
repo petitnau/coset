@@ -1,0 +1,21 @@
+Coset for Windows x64 · Private test kit
+
+Use the regular installer or portable package for writing. The app here
+uses a test service. Keep it separate from real accounts and projects.
+
+Extract the entire folder onto a local NTFS drive. From Command Prompt,
+open this folder and choose a check.
+
+  Check.cmd --quick          Editor, project, Windows and update checks
+  Check.cmd                  Full checks with TeX Live and Git for Windows
+  Check.cmd --illustrated    20 edits across a 15-page paper with TikZ
+
+The illustrated test needs TeX Live with LLNCS, NewTX, TikZ, algorithm2e,
+hyperref and BibTeX. It runs on a temporary copy and pauses for just over
+a minute to check the first edit after a break. Look for "First visible"
+near the end of the output. “Prepared inputs” counts visible previews that
+used work started before the edit. For timings, use an x64 PC on mains
+power with Energy Saver off.
+
+Add --batch to any command to exit without waiting for a keypress.
+For automated checks the exit code is zero on success.

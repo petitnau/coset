@@ -2,9 +2,59 @@ use anyhow::Result;
 use coset::disk::Workspace;
 use coset::store::CHANGE;
 use coset_core::{digest, Replica};
+use serde_json::{json, Value};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
-use tempfile::tempdir;
+
+fn tempdir() -> Result<coset_files::PrivateTempDir> {
+    coset_files::PrivateTempDir::new(&std::env::temp_dir(), "coset-test-")
+}
+
+#[cfg(windows)]
+fn symlink(dest: &std::path::Path, link: impl AsRef<std::path::Path>) -> Result<()> {
+    // Creating a normal directory junction doesn't require Developer Mode.
+    // Only the generated ASCII test folder names are passed to cmd.
+    let link = link.as_ref();
+    let parent = std::env::temp_dir().canonicalize()?;
+    let target = dest.canonicalize()?;
+    let link = link
+        .parent()
+        .unwrap()
+        .canonicalize()?
+        .join(link.file_name().unwrap());
+    if std::os::windows::fs::symlink_dir(dest, &link).is_ok()
+        && link
+            .symlink_metadata()
+            .is_ok_and(|m| !coset_files::plain(&m))
+    {
+        return Ok(());
+    }
+    let names = [link.strip_prefix(&parent)?, target.strip_prefix(&parent)?];
+    for name in names {
+        anyhow::ensure!(
+            name.to_str()
+                .unwrap()
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-.\\".contains(&c)),
+            "Unexpected test path."
+        );
+    }
+    // cmd interprets even a /c in its own command line as a command switch.
+    let exe =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+    let result = std::process::Command::new(exe)
+        .current_dir(coset_files::public_path(&parent)?.replace('/', "\\"))
+        .args(["/d", "/c", "mklink", "/J"])
+        .args(names)
+        .output()?;
+    anyhow::ensure!(
+        result.status.success() && !coset_files::plain(&link.symlink_metadata()?),
+        "Could not create a test junction. {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
 
 fn sync(a: &Workspace, b: &mut Workspace) -> Result<()> {
     let mut at = 0;
@@ -13,6 +63,45 @@ fn sync(a: &Workspace, b: &mut Workspace) -> Result<()> {
         at = record.seq;
     }
     b.reconcile()
+}
+fn decide(w: &mut Workspace, path: &str, decision: &str, edits: Value) -> Result<()> {
+    let rows = w.reviews()?;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["path"], path);
+    assert_eq!(row["external"], true);
+    let mut request =
+        json!({"id":row["id"],"review":row["token"],"decision":decision,"edits":edits});
+    let comparison = w.external_comparison(&request)?;
+    request["version"] = comparison["version"].clone();
+    w.resolve_external(&request)?;
+    w.reconcile()?;
+    assert!(w.reviews()?.is_empty());
+    Ok(())
+}
+#[test]
+fn recycled_directory_id_is_not_a_paper_move() -> Result<()> {
+    let root = tempdir()?;
+    let db = tempdir()?;
+    let paper = root.path().join("main.tex");
+    fs::write(&paper, "Keep this text.")?;
+    let mut w = Workspace::open(root.path(), db.path())?;
+    w.reconcile()?;
+    // Simulate a pre-upgrade folder record with only the device/inode pair.
+    w.store.delete("root_created")?;
+    drop(w);
+    let mut w = Workspace::open(root.path(), db.path())?;
+    fs::write(root.path().join("chapter.tex"), "New chapter.")?;
+    w.reconcile()?;
+    let birth = w.store.get::<(u64, u32)>("root_created")?;
+    // Keep the inode number unchanged but give the stored folder a different
+    // creation time. This also covers a missing timestamp on a later mount.
+    w.store
+        .set("root_created", &(birth.map_or(1, |b| b.0 + 1), 0u32))?;
+    drop(w);
+    assert!(Workspace::open(root.path(), db.path()).is_err());
+    assert_eq!(fs::read_to_string(paper)?, "Keep this text.");
+    Ok(())
 }
 #[test]
 fn crash_replay_and_external_save_on_stale_file() -> Result<()> {
@@ -31,6 +120,14 @@ fn crash_replay_and_external_save_on_stale_file() -> Result<()> {
     fs::write(&file, "A green field nearby.")?;
     let mut w = Workspace::open(root.path(), db.path())?;
     w.reconcile()?;
+    assert_eq!(fs::read_to_string(&file)?, "A green field nearby.");
+    assert_eq!(w.doc.text(&id)?, "A bright green field.");
+    decide(
+        &mut w,
+        "main.tex",
+        "apply",
+        json!([{"start":"A bright green field".len(),"delete":0,"text":" nearby"}]),
+    )?;
     assert_eq!(fs::read_to_string(&file)?, "A bright green field nearby.");
     w.store.checkpoint(&mut w.doc)?;
     let count = w.store.latest()?;
@@ -64,6 +161,14 @@ fn two_folders_binary_rename_delete_offline_and_recovery() -> Result<()> {
     fs::write(b.join("new.tex"), "Text Two")?;
     alice.reconcile()?;
     bob.reconcile()?;
+    assert_eq!(alice.doc.entries()?, bob.doc.entries()?);
+    decide(
+        &mut alice,
+        "main.tex",
+        "apply",
+        json!([{"start":0,"delete":0,"text":"One "}]),
+    )?;
+    decide(&mut bob, "new.tex", "file", json!([]))?;
     sync(&bob, &mut alice)?;
     sync(&alice, &mut bob)?;
     for folder in [a, b] {
@@ -72,6 +177,8 @@ fn two_folders_binary_rename_delete_offline_and_recovery() -> Result<()> {
     }
     fs::remove_file(b.join("plot.png"))?;
     bob.reconcile()?;
+    assert!(a.join("plot.png").is_file());
+    decide(&mut bob, "plot.png", "file", json!([]))?;
     sync(&bob, &mut alice)?;
     assert!(!a.join("plot.png").exists());
     assert_eq!(fs::read_dir(dirs[2].path().join("Recovered"))?.count(), 2);
@@ -109,6 +216,9 @@ fn asset_conflict_recovers_alternative() -> Result<()> {
     fs::write(b.root.join("plot.pdf"), "Right")?;
     a.reconcile()?;
     b.reconcile()?;
+    assert_eq!(a.doc.entries()?, b.doc.entries()?);
+    decide(&mut a, "plot.pdf", "file", json!([]))?;
+    decide(&mut b, "plot.pdf", "file", json!([]))?;
     sync(&a, &mut b)?;
     sync(&b, &mut a)?;
     let winner = fs::read(a.root.join("plot.pdf"))?;
@@ -207,6 +317,7 @@ fn changing_ignore_does_not_break_other_edits_or_send_private_changes() -> Resul
     fs::write(root.join("paper.tex"), "updated")?;
     w.reconcile()?;
     assert!(w.ensure_shareable().is_err());
+    decide(&mut w, "paper.tex", "file", json!([]))?;
     for f in w.doc.entries()? {
         let text = w.doc.text(&f.id)?;
         if f.path == "paper.tex" {
@@ -273,6 +384,18 @@ fn upgrade_with_two_queued_edits_external_save_and_peer_on_later_pages() -> Resu
     first.receive(CHANGE, &one, None)?;
     assert!(!first.doc.missing_dependencies());
     first.reconcile()?;
+    assert_eq!(fs::read_to_string(&path)?, edited);
+    assert_eq!(
+        first.doc.text(&id)?,
+        format!("I. {}", initial.replace("Proof.", "Proof of the theorem."))
+    );
+    decide(
+        &mut first,
+        "main.tex",
+        "apply",
+        json!([{"start":"I. Introduction.\nNotation".len(),
+        "delete":0,"text":" and conventions (α, β)"}]),
+    )?;
     let expected = format!("I. {}", edited.replace("Proof.", "Proof of the theorem."));
     assert!(fs::read_to_string(&path)? == expected);
     sync(&first, &mut second)?;
@@ -287,6 +410,52 @@ fn upgrade_with_two_queued_edits_external_save_and_peer_on_later_pages() -> Resu
     first.reconcile()?;
     assert_eq!(first.store.latest()?, seq);
     assert!(first.doc.text(&id)? == expected);
+    Ok(())
+}
+
+#[test]
+fn matching_live_bytes_end_review_without_events_and_never_erase_a_later_edit() -> Result<()> {
+    let dir = tempdir()?;
+    let db = tempdir()?;
+    let path = dir.path().join("proof.tex");
+    fs::write(&path, "Old proof")?;
+    let mut w = Workspace::open(dir.path(), db.path())?;
+    w.reconcile()?;
+    let id = w.doc.entries()?[0].id.clone();
+    let initial = w.store.latest()?;
+    fs::write(&path, "Outside")?;
+    w.reconcile()?;
+    assert_eq!(w.reviews()?.len(), 1);
+    fs::write(&path, "Old proof")?;
+    w.reconcile()?;
+    assert!(w.reviews()?.is_empty());
+    assert_eq!(w.store.latest()?, initial);
+    fs::write(&path, "Outside")?;
+    w.reconcile()?;
+    let mut other = Replica::load(&w.doc.snapshot())?;
+    let before = other.version();
+    other.update(&id, "A new proof")?;
+    w.receive(CHANGE, &other.delta(&before)?, Some("relay"))?;
+    w.reconcile()?;
+    fs::write(&path, "Old proof")?;
+    w.reconcile()?;
+    // Equal to the old disk projection is not equal to today's live paper.
+    assert_eq!(w.reviews()?.len(), 1);
+    assert_eq!(w.doc.text(&id)?, "A new proof");
+    fs::write(&path, "Outside")?;
+    w.reconcile()?;
+    let before = other.version();
+    other.update(&id, "Outside")?;
+    w.receive(CHANGE, &other.delta(&before)?, Some("relay"))?;
+    let after = w.store.latest()?;
+    w.reconcile()?;
+    assert!(w.reviews()?.is_empty());
+    drop(w);
+    let mut w = Workspace::open(dir.path(), db.path())?;
+    w.reconcile()?;
+    assert!(w.reviews()?.is_empty());
+    assert_eq!(w.store.latest()?, after);
+    assert_eq!(fs::read_to_string(path)?, "Outside");
     Ok(())
 }
 
@@ -324,8 +493,8 @@ fn external_review_is_private_durable_and_specific_to_the_affected_file() -> Res
     w.reconcile()?;
     assert_eq!(fs::read_to_string(&path)?, incoming);
 
-    // A truly unrelated save on another file must continue to work, including
-    // reverting a local edit made just after the coauthor's update.
+    // An ordinary outside save also needs a decision. A writer can
+    // explicitly revert an edit made just after the coauthor's update.
     let mut local = Replica::load(&w.doc.snapshot())?;
     let base = local.version();
     local.update(&intro, "Better introduction.")?;
@@ -333,6 +502,8 @@ fn external_review_is_private_durable_and_specific_to_the_affected_file() -> Res
     w.reconcile()?;
     fs::write(&other, "Introduction.")?;
     w.reconcile()?;
+    assert_eq!(w.doc.text(&intro)?, "Better introduction.");
+    decide(&mut w, "intro.tex", "file", json!([]))?;
     assert_eq!(w.doc.text(&intro)?, "Introduction.");
     assert!(w.reviews()?.is_empty());
 
@@ -340,37 +511,51 @@ fn external_review_is_private_durable_and_specific_to_the_affected_file() -> Res
     for _ in 0..3 {
         fs::write(&path, &outside)?;
         w.reconcile()?;
-        assert_eq!(fs::read_to_string(&path)?, incoming);
+        assert_eq!(fs::read_to_string(&path)?, outside);
+        assert_eq!(w.doc.text(&id)?, incoming);
         assert_eq!(w.reviews()?.len(), 1);
         assert_eq!(w.store.latest()?, seq);
     }
     let pending = w.reviews()?[0].clone();
     let token = pending["token"].as_str().unwrap();
-    assert!(w.review(&intro, token).is_err());
-    assert_eq!(w.review(&id, token)?["text"], outside);
+    assert!(w
+        .external_comparison(&json!({"id":intro,"review":token}))
+        .is_err());
+    let old = json!({"id":id,"review":token});
+    assert_eq!(w.external_comparison(&old)?["externalText"], outside);
     drop(w);
     let mut w = Workspace::open(dir.path(), db.path())?;
     w.reconcile()?;
     assert_eq!(w.reviews()?[0], pending);
-    assert_eq!(fs::read_dir(db.path().join("Recovered"))?.count(), 2);
+    assert_eq!(w.external_comparison(&old)?["live"], incoming);
     let refreshed = incoming
         .replace("First", "My first")
         .replace("Last", "My last");
     fs::write(&path, &refreshed)?;
     w.reconcile()?;
-    assert_eq!(w.doc.text(&id)?, refreshed);
+    assert!(w.external_comparison(&old).is_err());
+    assert_eq!(w.doc.text(&id)?, incoming);
     assert_eq!(w.reviews()?.len(), 1);
     // Repeated autosave of an already held draft cannot sneak onto the wire.
     let latest = w.store.latest()?;
     fs::write(&path, &outside)?;
     w.reconcile()?;
     assert_eq!(w.store.latest()?, latest);
-    assert_eq!(w.doc.text(&id)?, refreshed);
-    w.dismiss(&id, token)?;
+    assert_eq!(w.doc.text(&id)?, incoming);
+    assert!(w.external_comparison(&old).is_err());
+    decide(&mut w, "proof.tex", "keep", json!([]))?;
+    assert_eq!(fs::read_to_string(&path)?, incoming);
     assert!(w.reviews()?.is_empty());
     assert_eq!(w.store.latest()?, latest);
     assert!(w.dismiss(&id, token).is_err());
-    assert_eq!(fs::read_dir(db.path().join("Recovered"))?.count(), 3);
+    assert_eq!(
+        fs::read_to_string(
+            db.path()
+                .join("Recovered")
+                .join(format!("{}-proof.tex", &digest(outside.as_bytes())[..12]))
+        )?,
+        outside
+    );
     Ok(())
 }
 
@@ -388,7 +573,10 @@ fn linked_worktree_pins_its_own_head_and_skips_partial_checkouts() -> Result<()>
         tree.join(".git"),
         "gitdir: ../archive/.git/worktrees/writing\n",
     )?;
-    fs::write(meta.join("gitdir"), format!("{}/.git\n", tree.display()))?;
+    fs::write(
+        meta.join("gitdir"),
+        format!("{}/.git\n", coset_files::public_path(&tree)?),
+    )?;
     fs::write(meta.join("HEAD"), "ref: refs/heads/draft\n")?;
     fs::write(repo.join("archive/.git/HEAD"), "ref: refs/heads/main\n")?;
     let file = paper.join("main.tex");
@@ -418,7 +606,10 @@ fn linked_worktree_pins_its_own_head_and_skips_partial_checkouts() -> Result<()>
     );
     fs::write(
         meta.join("gitdir"),
-        format!("{}/.git\n", repo.join("archive").display()),
+        format!(
+            "{}/.git\n",
+            coset_files::public_path(&repo.join("archive"))?
+        ),
     )?;
     assert!(w.check_branch().unwrap_err().to_string().contains("verify"));
     fs::remove_file(tree.join(".git"))?;
@@ -432,5 +623,84 @@ fn linked_worktree_pins_its_own_head_and_skips_partial_checkouts() -> Result<()>
     fs::write(&file, "Shared proof")?;
     w.reconcile()?;
     assert_eq!(w.store.latest()?, first);
+    Ok(())
+}
+
+#[test]
+fn deletion_notice_cannot_remove_a_replacement_with_the_same_path() -> Result<()> {
+    let root = tempdir()?;
+    let db = tempdir()?;
+    let file = root.path().join("chapter.tex");
+    fs::write(&file, "Old proof")?;
+    let mut w = Workspace::open(root.path(), db.path())?;
+    w.reconcile()?;
+    let mut other = Replica::load(&w.doc.snapshot())?;
+    let old = other.entries()?[0].id.clone();
+    let base = other.version();
+    fs::remove_file(&file)?;
+    w.reconcile()?;
+    let row = &w.reviews()?[0];
+    let mut request = json!({"id":old,"review":row["token"],"decision":"file","confirmedFile":old});
+    let view = w.external_comparison(&request)?;
+    request["version"] = view["version"].clone();
+
+    other.remove(&old)?;
+    let new_id = other.new_text("chapter.tex", "A different proof")?;
+    w.receive(CHANGE, &other.delta(&base)?, None)?;
+    w.reconcile()?;
+    assert!(!file.exists());
+    assert!(w.resolve_external(&request).is_err());
+    let latest = w.external_comparison(&request)?;
+    assert_eq!(latest["file"]["id"], new_id);
+    assert_eq!(latest["live"], "A different proof");
+    request["version"] = latest["version"].clone();
+    assert!(w.resolve_external(&request).is_err());
+    assert_eq!(w.doc.text(&new_id)?, "A different proof");
+    request["confirmedFile"] = json!(new_id);
+    request["decision"] = json!("keep");
+    let seq = w.store.latest()?;
+    assert!(w.resolve_external(&request)?.is_empty());
+    w.reconcile()?;
+    assert_eq!(fs::read_to_string(&file)?, "A different proof");
+    assert_eq!(w.store.latest()?, seq);
+    assert!(w.reviews()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn agreeing_deletions_clear_after_restart_without_public_changes() -> Result<()> {
+    let root = tempdir()?;
+    let db = tempdir()?;
+    for name in ["chapter.tex", "notes.tex", "plot.pdf"] {
+        fs::write(root.path().join(name), name)?;
+    }
+    let mut w = Workspace::open(root.path(), db.path())?;
+    w.reconcile()?;
+    let mut other = Replica::load(&w.doc.snapshot())?;
+    let base = other.version();
+    for file in other.entries()? {
+        fs::remove_file(root.path().join(&file.path))?;
+        other.remove(&file.id)?;
+    }
+    w.reconcile()?;
+    assert_eq!(w.reviews()?.len(), 3);
+    w.receive(CHANGE, &other.delta(&base)?, None)?;
+    let count = w.store.latest()?;
+    drop(w);
+    let mut w = Workspace::open(root.path(), db.path())?;
+    w.reconcile()?;
+    assert!(w.reviews()?.is_empty());
+    assert_eq!(w.store.latest()?, count);
+    assert_eq!(fs::read_dir(root.path())?.count(), 0);
+    drop(w);
+    let mut w = Workspace::open(root.path(), db.path())?;
+    w.reconcile()?;
+    assert!(w.reviews()?.is_empty());
+    assert_eq!(w.store.latest()?, count);
+    fs::write(root.path().join("notes.tex"), "Private notes")?;
+    w.reconcile()?;
+    assert_eq!(w.reviews()?.len(), 1);
+    assert_eq!(w.reviews()?[0]["original"], Value::Null);
+    assert!(w.doc.entries()?.is_empty());
     Ok(())
 }

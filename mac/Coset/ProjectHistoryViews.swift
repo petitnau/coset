@@ -6,6 +6,7 @@ struct ProjectHistoryPanel: View {
     @ObservedObject var history: ProjectTimeline
     @State private var naming = false
     @State private var confirming = false
+    @State private var reverting = false
     @State private var whole = false
     @State private var name = ""
     @State private var current = false
@@ -63,6 +64,13 @@ struct ProjectHistoryPanel: View {
         } message: {
             Text(confirmation)
         }
+        .alert("Revert the merge from \(history.selected?.name ?? "")?", isPresented: $reverting) {
+            Button("Cancel", role: .cancel) {}
+            Button("Revert Merge", role: .destructive) { history.revertMerge() }
+                .disabled(!history.latestMerge || !history.canWrite)
+        } message: {
+            Text("Restore the files on \(p.liveName) to their state before the merge. This creates a new live version. Git commits stay unchanged.")
+        }
     }
 
     private var confirmation: String {
@@ -96,14 +104,20 @@ struct ProjectHistoryPanel: View {
                 }
                 .buttonStyle(OutlineButton())
             } else {
-                Button {
-                    history.export()
+                Menu {
+                    ForEach(HistoryUI.Export.allCases, id: \.self) { action in
+                        Button(action.title) {
+                            switch action {
+                            case .archive: history.exportPaper()
+                            case .folder: history.export()
+                            }
+                        }
+                    }
                 } label: {
-                    Label("Save Folder Copy", systemImage: "square.and.arrow.down")
+                    Label("Export", systemImage: "square.and.arrow.down")
                 }
-                .buttonStyle(OutlineButton())
-                .disabled(history.selected == nil || history.loading || history.applying)
-                .help("Save all included files from this version in a private folder on this Mac.")
+                .disabled(!history.canExport)
+                .help("Save this version as a ZIP or a private folder.")
             }
             Button("Done") { p.sheet = nil }.keyboardShortcut(.cancelAction)
                 .buttonStyle(OutlineButton()).disabled(history.applying)
@@ -167,7 +181,26 @@ struct ProjectHistoryPanel: View {
                         Button("Show New Versions") { history.load() }
                             .buttonStyle(HoverButton()).foregroundStyle(Paint.accent)
                     }
-                    ForEach(history.versions) { row in versionRow(row) }
+                    let rows = history.versions
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        if index == 0 || HistoryTime.day(rows[index - 1].received) != HistoryTime.day(row.received) {
+                            HistoryDay(row.received)
+                        }
+                        versionRow(row)
+                        if let members = history.details[row.id] {
+                            ForEach(members) { step in
+                                versionRow(step, nested: true)
+                                    .padding(.leading, 24)
+                                    .overlay(alignment: .leading) { Rule(vertical: true).padding(.leading, 12) }
+                            }
+                            if members.count < row.count {
+                                Button("Show Earlier Edits") { history.earlierSteps(row) }
+                                    .buttonStyle(HoverButton()).foregroundStyle(Color.accentColor)
+                                    .padding(.leading, 18)
+                                    .disabled(history.readingSteps.contains(row.id))
+                            }
+                        }
+                    }
                     if history.more {
                         Button("Show Older Versions") { history.load(older: true) }
                             .buttonStyle(HoverButton()).foregroundStyle(Paint.accent).disabled(history.loading)
@@ -177,47 +210,69 @@ struct ProjectHistoryPanel: View {
             }
             Rule()
             Toggle(
-                "Group typing", isOn: Binding(get: { !history.expanded }, set: { _ in history.toggleGrouping() })
+                "Group by session", isOn: Binding(get: { !history.expanded }, set: { _ in history.toggleGrouping() })
             )
             .toggleStyle(.switch).controlSize(.small).font(.system(size: 12))
             .padding(.horizontal, 16).padding(.vertical, 10)
             .disabled(history.loading || history.namedOnly)
-            .help("Combine consecutive edits by the same author. Turn off to inspect each saved change.")
+            .help(HistoryTime.help)
         }
         .disabled(history.applying)
     }
 
-    private func versionRow(_ row: ProjectVersion) -> some View {
-        let on = history.selected?.id == row.id
-        return Button {
-            history.select(row)
-        } label: {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: row.symbol).font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(on || !row.name.isEmpty ? Paint.accent : Paint.faint)
-                    .frame(width: 16, height: 16)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(row.title).font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(on ? Paint.accent : Paint.ink)
-                        .lineLimit(2).multilineTextAlignment(.leading)
-                    if !row.detail.isEmpty {
-                        Text(row.detail).lineLimit(1).truncationMode(.middle).foregroundStyle(Paint.body)
+    private func versionRow(_ row: ProjectVersion, nested: Bool = false) -> some View {
+        let on = history.selected?.id == row.id && history.selected?.first == row.first
+        let open = history.details[row.id] != nil
+        let time = HistoryTime.span(row.started, row.received, precise: nested || history.expanded)
+        return HStack(spacing: 0) {
+            if row.count > 1 {
+                ToolButton(
+                    open ? "chevron.down" : "chevron.right", "\(open ? "Hide" : "Show") \(row.count) edits", small: true
+                ) { history.toggleMembers(row) }
+            }
+            Button {
+                history.select(row)
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    if row.count <= 1 && !nested {
+                        Image(systemName: row.symbol).font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(on || !row.name.isEmpty ? Paint.accent : Paint.faint)
+                            .frame(width: 16, height: 16)
                     }
-                    Text(row.when).foregroundStyle(Paint.faint).lineLimit(1)
-                    Text(row.author.label).foregroundStyle(Color(nsColor: row.author.ink)).lineLimit(1)
-                        .help(row.author.help)
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !nested {
+                            Text(row.title).font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(on ? Paint.accent : Paint.ink)
+                                .lineLimit(2).multilineTextAlignment(.leading)
+                        }
+                        HStack(spacing: 4) {
+                            Text(row.author.historyLabel(shared: p.shared)).foregroundStyle(row.author.historyColor(shared: p.shared)).lineLimit(1)
+                                .help(row.author.help)
+                            Spacer(minLength: 0)
+                            if nested || history.expanded || time == nil {
+                                Text("#\(String(row.id))").monospacedDigit().foregroundStyle(.secondary)
+                            }
+                        }
+                        if let time {
+                            Text(time).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                        }
+                        if !row.detail.isEmpty {
+                            Text(row.detail).lineLimit(1).truncationMode(.middle).foregroundStyle(Paint.body)
+                        }
+                    }
+                    .font(.system(size: 11.5)).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .font(.system(size: 11.5)).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 3).padding(.vertical, nested ? 5 : 8)
             }
-            .padding(.horizontal, 3).padding(.vertical, 9)
-        }
-        .buttonStyle(HoverButton(selected: on, compact: true))
-        .help(row.label + "\n" + row.author.help)
-        .contextMenu {
-            if let before = row.previous {
-                Button("View Version Before This Change") { history.select(before) }
+            .buttonStyle(HoverButton(selected: on, compact: true))
+            .accessibilityAddTraits(on ? .isSelected : [])
+            .help(row.label + "\n" + row.author.help)
+            .contextMenu {
+                if let before = row.previous {
+                    Button("View Version Before This Change") { history.select(before) }
+                }
+                Button("Compare Against This Version") { history.compare(with: row) }.disabled(on)
             }
-            Button("Compare Against This Version") { history.compare(with: row) }.disabled(on)
         }
     }
 
@@ -225,20 +280,24 @@ struct ProjectHistoryPanel: View {
         HStack(spacing: 9) {
             Text("Compare with").foregroundStyle(Paint.faint)
             Menu {
+                if let version = history.selected, let prior = version.previous {
+                    Button(version.beforeLabel) { history.compare(with: prior) }
+                }
                 Button("Current project") { history.compare(with: nil) }
                 Divider()
                 ForEach(history.versions) { row in
                     Button(row.label) { history.compare(with: row) }.disabled(history.selected?.id == row.id)
                 }
             } label: {
-                Text(history.other?.shortLabel ?? "Current project").lineLimit(1).truncationMode(.middle)
+                Text(history.comparingPrevious ? history.selected?.beforeLabel ?? "Previous version" : history.other?.shortLabel ?? "Current project")
+                    .lineLimit(1).truncationMode(.middle)
             }
             .frame(maxWidth: 268, alignment: .leading)
             .help(history.other?.label ?? "Compare with an earlier version")
             .disabled(history.selected == nil || history.applying)
             Spacer(minLength: 0)
-            if let version = history.selected, let prior = version.previous, version.kind == "external" {
-                Button("Before This Save") { history.select(prior) }
+            if let version = history.selected, let prior = version.previous, ["external", "merge"].contains(version.kind) {
+                Button(version.kind == "merge" ? "Before This Merge" : "Before This Save") { history.select(prior) }
                     .buttonStyle(HoverButton()).foregroundStyle(Paint.accent)
                     .disabled(history.applying)
             } else if let selected = history.selected {
@@ -316,9 +375,14 @@ struct ProjectHistoryPanel: View {
                             if pair.entry.selected != nil && pair.entry.reference != nil {
                                 Text("Changes").tag(Display.changes)
                             }
-                            if pair.entry.selected != nil { Text("Version").tag(Display.version) }
-                            if pair.entry.reference != nil {
-                                Text(history.other == nil ? "Current" : "Other").tag(Display.current)
+                            if history.comparingPrevious {
+                                if pair.entry.reference != nil { Text("Before").tag(Display.current) }
+                                if pair.entry.selected != nil { Text("After").tag(Display.version) }
+                            } else {
+                                if pair.entry.selected != nil { Text("Version").tag(Display.version) }
+                                if pair.entry.reference != nil {
+                                    Text(history.other == nil ? "Current" : "Other").tag(Display.current)
+                                }
                             }
                             if history.canChoose && !pair.diff.tooLarge && !pair.diff.changes.isEmpty {
                                 Text("Result").tag(Display.result)
@@ -441,7 +505,12 @@ struct ProjectHistoryPanel: View {
     private var footer: some View {
         HStack(spacing: 12) {
             if history.other != nil {
-                Label("Comparing two past versions", systemImage: "lock")
+                if history.latestMerge {
+                    Button("Revert Merge…") { reverting = true }
+                        .buttonStyle(OutlineButton()).disabled(!history.canWrite || (p.shared && !p.synced))
+                } else {
+                    Label("Comparing two past versions", systemImage: "lock")
+                }
                 Spacer()
                 Button("Compare with Current Project") { history.compare(with: nil) }
                     .buttonStyle(OutlineButton()).disabled(history.applying)

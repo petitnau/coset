@@ -32,7 +32,7 @@ final class PaperView: PDFView {
     var reading: Reading {
         Reading(
             origin: documentView?.enclosingScrollView?.contentView.bounds.origin ?? .zero,
-            size: bounds.size, scale: scaleFactor, fit: fitWidth)
+            size: bounds.size, scale: scaleFactor, fit: usingFitWidth)
     }
     var tileDrawn: ((ObjectIdentifier, CGRect, CGFloat) -> Void)?
     // PDFKit draws page tiles concurrently. Only pass immutable geometry and
@@ -75,6 +75,15 @@ final class PaperView: PDFView {
         if restored.string == selected.string { currentSelection = restored }
     }
     private var fitWidth = true
+    private var fittedScale: CGFloat?
+    // PDFKit has native zoom commands and trackpad gestures that do not
+    // pass through the toolbar. A scale changed that way belongs to the
+    // reader even if a replacement is staged before the notification arrives.
+    private var usingFitWidth: Bool {
+        guard fitWidth else { return false }
+        guard !applying, !preserving, let fittedScale else { return true }
+        return abs(fittedScale - scaleFactor) < 0.001
+    }
     private var lastWidth: CGFloat = 0
     private var applying = false
     private var pendingUpdate = false
@@ -115,7 +124,7 @@ final class PaperView: PDFView {
     }
     override func layout() {
         super.layout()
-        if abs(bounds.width - lastWidth) > 0.5, fitWidth && bounds.width > 90 {
+        if abs(bounds.width - lastWidth) > 0.5, usingFitWidth && bounds.width > 90 {
             lastWidth = bounds.width
             fit()
         }
@@ -141,7 +150,8 @@ final class PaperView: PDFView {
         fitWidth = true
         let w = page.bounds(for: .mediaBox).width
         let next = max(minScaleFactor, min(maxScaleFactor, (bounds.width - 36) / max(1, w)))
-        if abs(next - scaleFactor) > 0.001 { zoomKeepingPlace { scaleFactor = next } }
+        fittedScale = next
+        if abs(next - scaleFactor) > 0.0001 { zoomKeepingPlace { scaleFactor = next } }
         else { report() }
     }
     func magnify(_ factor: Double) {
@@ -205,7 +215,10 @@ final class PaperView: PDFView {
         scroll.reflectScrolledClipView(clip)
         report()
     }
-    @objc private func changed(_ n: Notification) { report() }
+    @objc private func changed(_ n: Notification) {
+        if n.name == .PDFViewScaleChanged, !usingFitWidth { fitWidth = false }
+        report()
+    }
     func report() {
         guard !applying, !pendingUpdate, project != nil else { return }
         pendingUpdate = true
@@ -221,6 +234,13 @@ final class PaperView: PDFView {
             if n >= 0 && n < count && p.page != n + 1 { p.page = n + 1 }
             if p.zoom != z { p.zoom = z }
         }
+    }
+    func turn(to page: Int) {
+        guard let document, page > 0, page <= document.pageCount, let target = document.page(at: page-1)
+        else { return }
+        project?.reading.input(.pdf)
+        go(to: target)
+        project?.reading.moved(.pdf)
     }
     func stepPage(_ forward: Bool) {
         project?.reading.input(.pdf)

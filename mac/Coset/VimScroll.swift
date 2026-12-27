@@ -7,7 +7,7 @@ final class VimScroll: NSObject {
     private weak var view: SourceView?
     private var display: CADisplayLink?
     private var deadline: DispatchWorkItem?
-    private var began = 0.0
+    private var began: CFTimeInterval?
     private var duration = 0.0
     private var start: CGFloat = 0
     private(set) var destination: CGFloat?
@@ -76,12 +76,20 @@ final class VimScroll: NSObject {
         fromCaret = previous
         toCaret = new
         cursor = previous
-        began = CACurrentMediaTime()
+        began = nil
+        #if COSET_QA
+            firstFrameY = nil
+        #endif
         duration = min(0.24, 0.12 + 0.13 * Double(abs(goal - start) / max(1, clip.bounds.height)))
         let link = view.displayLink(target: self, selector: #selector(tick(_:)))
         display = link
         link.add(to: .main, forMode: .common)
-        // A minimized or occluded window can stop receiving display callbacks.
+        scheduleFinish()
+    }
+
+    // A window can stop getting display callbacks before or during a scroll.
+    private func scheduleFinish() {
+        deadline?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.stop(finish: true) }
         deadline = work
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.07, execute: work)
@@ -89,12 +97,24 @@ final class VimScroll: NSObject {
 
     @objc private func tick(_ link: CADisplayLink) {
         guard link === display else { return }
-        render(at: min(1, max(0, (CACurrentMediaTime() - began) / duration)))
+        advance(at: CACurrentMediaTime(), frameDuration: link.targetTimestamp - link.timestamp)
+    }
+
+    private func advance(at now: CFTimeInterval, frameDuration: CFTimeInterval) {
+        // Layout can delay the first callback by almost the entire animation.
+        // Give that frame one refresh interval, then use real elapsed time.
+        if began == nil {
+            began = now - min(1.0 / 60, max(1.0 / 240, frameDuration))
+            scheduleFinish()
+        }
+        guard let began else { return }
+        render(at: min(1, max(0, (now - began) / duration)))
     }
 
     #if COSET_QA
+        private(set) var firstFrameY: CGFloat?
         /// AppKit suspends CADisplayLink for occluded test windows.
-        func sampleOccludedFrame() { render(at: 0.35) }
+        func sampleOccludedFrame() { advance(at: CACurrentMediaTime(), frameDuration: 1.0 / 60) }
     #endif
 
     private func render(at t: Double) {
@@ -113,6 +133,9 @@ final class VimScroll: NSObject {
         caret.origin.y += (toCaret.minY - fromCaret.minY) * eased
         cursor = caret
         view.restore(CGPoint(x: view.visibleRect.minX, y: y))
+        #if COSET_QA
+            if firstFrameY == nil { firstFrameY = view.visibleRect.minY }
+        #endif
         view.project?.reading.moved(.source)
         view.needsDisplay = true
     }

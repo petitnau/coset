@@ -5,6 +5,8 @@ from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import zipfile
 
 from history import connect, edit, isolated, merged, utf16
 import replicas as r
@@ -34,6 +36,52 @@ def restore(client, key, version):
     client.request("restoreFile", seq=state["seq"], id=key, version=version,
                    stamp=target["revision"] if target else "")
     client.request("flush")
+
+
+def paper_archives(tmp):
+    """Export a saved version while a different disk save is awaiting review."""
+    r.ENV["COSET_HOME"] = str(tmp / "private")
+    root = tmp / "manuscript"
+    (root / "figures").mkdir(parents=True)
+    (root / "helpers").mkdir()
+    initial = b"% Do not strip this comment.\r\nA paper\r\n"
+    outside = b"% A pending external editor save\r\n"
+    unread = b"\x00\x80\x00\xff"
+    recipe = b"#!/bin/sh\nexit 1\n"
+    (root / "paper.tex").write_bytes(initial)
+    (root / "figures/spare.png").write_bytes(unread)
+    (root / "helpers/rebuild.sh").write_bytes(recipe)
+    (root / "helpers/rebuild.sh").chmod(0o700)
+    (root / ".cosetignore").write_text("private.tex\n")
+    (root / "private.tex").write_text("private")
+    c = r.Client(root)
+    key = current(c)["paper.tex"]["id"]
+    before = rows(c)[0]["version"]
+    edit(c, key, 0, "Live. ")
+    c.request("flush")
+    (root / "paper.tex").write_bytes(outside)
+    held = c.request("flush")
+    assert len(held["reviews"]) == 1
+    r.denied(c, "stagePaper", version=before, extras=["helpers/rebuild.sh"])
+    r.denied(c, "stagePaper", extras=["private.tex"])
+    for label, params, content in [
+            ("Earlier", dict(version=before), initial),
+            ("Current", dict(extras=["helpers/rebuild.sh"]), b"Live. " + initial)]:
+        snapshot = Path(c.request("stagePaper", **params)["folder"])
+        package, copy = tmp / (label + ".zip"), tmp / label
+        subprocess.run([r.EXE, "pack-paper", snapshot, package], check=True, env=r.ENV)
+        expected = {"paper.tex": content, "figures/spare.png": unread}
+        if label == "Current":
+            expected["helpers/rebuild.sh"] = recipe
+        with zipfile.ZipFile(package) as archive:
+            assert {file: archive.read(file) for file in archive.namelist()} == expected
+        subprocess.run([r.EXE, "import-paper", package, copy], check=True, env=r.ENV)
+        assert {file: (copy/file).read_bytes() for file in expected} == expected
+        if label == "Current":
+            assert os.access(copy / "helpers/rebuild.sh", os.X_OK)
+    assert (root / "paper.tex").read_bytes() == outside
+    assert c.request("flush")["reviews"] == held["reviews"]
+    print("ok  Current and earlier ZIPs preserve bytes, unused figures, local scripts and private outside saves", flush=True)
 
 
 def local(tmp):
@@ -77,8 +125,24 @@ def local(tmp):
     assert (paper / "chapter.tex").read_text() == "The first draft.\n"
     assert not (paper / "main.tex").exists()
     assert rows(c)[0]["kind"] == "restore"
+    marker = dict(version=v, generation="local")
+    overview = c.request("reviewPoint", **marker)
+    assert len(overview["files"]) == 1
+    change = overview["files"][0]
+    assert (change["before"]["path"], change["after"]["path"], change["content"]) == (
+        "main.tex", "chapter.tex", False)
+    r.denied(c, "reviewPoint", generation="prior", version=v)
+    r.denied(c, "reviewPoint", version=v)
+    r.denied(c, "reviewPoint", generation="local", version=["00"*32])
+    frozen = dict(version=overview["version"], generation=overview["generation"])
+    seq = c.request("files")["seq"]
+    c.request("edit", id=key, seq=seq, start=0, delete=0, text="aa")
+    c.request("edit", id=key, seq=c.request("files")["seq"], start=0, delete=2, text="")
+    assert c.request("reviewPoint", **frozen)["files"] == []
+    assert c.request("files")["seq"] == seq + 2
+    print("ok  Reviewed versions follow renames and cancel out transient typing without changing history")
     (paper / "figure.pdf").write_bytes(b"second")
-    c.request("flush")
+    r.import_reviewed(c, "figure.pdf")
     old_hash = c.request("versionFile", id=fig, version=v)["file"]["blob"]
     latest_hash = current(c)["figure.pdf"]["blob"]
     assert base64.urlsafe_b64decode(c.request("versionAsset", version=v, id=fig, hash=old_hash)["data"] + "==") == b"first"
@@ -142,6 +206,8 @@ def shared(tmp, old_server=False):
     r.wait_for(lambda: not a.request("status")["sync"]["online"])
     edit(a, key, 0, "Intro. ")
     assert rows(a, expanded=True) == initial, "private offline edit appeared as confirmed"
+    point = a.request("reviewPoint")
+    assert text(a, point["version"], key) == first
     proof = "\nA coauthor's proof.\n"
     edit(b, key, utf16(first), proof)
     merged([b], first + proof)
@@ -164,6 +230,11 @@ def shared(tmp, old_server=False):
     a.request("nameVersion", name=label, version=after[1]["version"])
     r.wait_for(lambda: a.synced() and len(rows(a, named=True)) == 1)
     assert r.public_file(b_path) == full and b.synced()
+    overview = a.request("reviewPoint", version=point["version"], generation=point["generation"])
+    assert text(a, overview["version"], key) == full
+    assert overview["version"] != rows(a, named=True)[0]["version"]
+    assert len(overview["files"]) == 1 and overview["files"][0]["content"]
+    print("ok  Offline edits wait for confirmation and naming an older version never rewinds the reviewed text")
     # If B is still running 0.4, it should carry metadata through a checkpoint
     # without creating a source file. Upgrade it on the very same Mac.
     b.close()
@@ -182,7 +253,7 @@ def shared(tmp, old_server=False):
     (a_path / "art").mkdir()
     (a_path / "art" / "plot.png").write_bytes(asset)
     (a_path / "bibliography.bib").write_text("@book{test}\n")
-    a.request("flush")
+    r.import_reviewed(a, "bibliography.bib", "art/plot.png")
     r.wait_for(lambda: (b_path / "art" / "plot.png").read_bytes() == asset and a.synced() and b.synced())
     a.request("nameVersion", name="Complete paper")
     r.wait_for(lambda: len(rows(b, named=True)) == 2)
@@ -192,7 +263,7 @@ def shared(tmp, old_server=False):
         "main.tex", "art/plot.png", "bibliography.bib"}
     (b_path / "art" / "plot.png").write_bytes(b"new")
     (b_path / "bibliography.bib").write_text("@book{second}\n")
-    b.request("flush")
+    r.import_reviewed(b, "bibliography.bib", "art/plot.png")
     r.wait_for(lambda: (a_path / "art" / "plot.png").read_bytes() == b"new" and b.synced())
     stale = a.request("text", id=key)
     edit(b, key, 0, "Note. ")
@@ -234,6 +305,7 @@ def shared(tmp, old_server=False):
 
 
 if __name__ == "__main__":
+    isolated(paper_archives)
     isolated(local)
     isolated(shared)
     if os.environ.get("COSET_TEST_OLD_HELPER"):

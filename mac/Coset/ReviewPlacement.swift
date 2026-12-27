@@ -60,7 +60,9 @@ extension Project {
             throw CosetError("The original passage is available again.")
         }
         let anchor = try selectedCommentTarget(file: draft.anchor.file)
-        let updated = CommentDraft(anchor: anchor, project: self, prior: reviewNotebook.find(draft.id, liveID))
+        let saved = reviewNotebook.find(draft.id, liveID)
+        let updated = CommentDraft(anchor: anchor, project: self, prior: saved)
+        if saved == nil { dismissDiscussion(.comment(draft), returnToEditor: false) }
         updated.text = draft.text
         suggestionPanel = .comment(updated)
         editor?.needsDisplay = true

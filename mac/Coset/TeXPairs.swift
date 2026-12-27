@@ -204,6 +204,12 @@ struct TeXPairs {
         return Pair(
             open: tokens[min(index, other)].range, close: tokens[max(index, other)].range, kind: tokens[index].kind)
     }
+    func unmatchedDisplay(at offset: Int) -> Bool {
+        let i = index(at: offset)
+        return tokens.indices.contains(i) && tokens[i].range.location == offset && tokens[i].kind == .displayMath
+            && tokens[i].mate < 0
+    }
+
     func match(at offset: Int) -> Pair? {
         let i = index(at: offset)
         return i < tokens.count && NSLocationInRange(offset, tokens[i].range) ? pair(i) : nil

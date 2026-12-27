@@ -6,14 +6,16 @@ struct VimControls: View {
     @State private var configure = false
     var body: some View {
         HStack {
-            Toggle("Vim mode", isOn: Binding(get: { settings.enabled }, set: settings.activate))
-                .help("Use Normal, Insert and Visual modes in source editors on this Mac.")
+            Text("Vim mode")
             Spacer()
             if !settings.issues.isEmpty {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Paint.orange)
                     .help("Some configuration lines could not be applied.")
             }
             Button("Configure Vim…") { configure = true }
+            Toggle("Vim mode", isOn: Binding(get: { settings.enabled }, set: settings.activate))
+                .labelsHidden()
+                .help("Use Normal, Insert and Visual modes in source editors on this Mac.")
         }
         .sheet(isPresented: $configure) { VimConfigurationSheet() }
     }

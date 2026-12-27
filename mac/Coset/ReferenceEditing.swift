@@ -35,19 +35,21 @@ extension SourceView {
         guard let p = project, p.activeID == fileID, p.canEdit, isEditable, !hasMarkedText(),
             target.needsLabel, !target.proposed || p.suggesting, matchesSource(p.activeText)
         else { throw CosetError("The paper changed. Choose the reference again.") }
-        let (use, after) = argument.completion(key)
-        let label = SourceEdit(at: NSMaxRange(target.label.range), "\\label{\(key)}")
-        let sameFile = target.file == fileID
-        let caret = after + (sameFile && label.range.location <= use.range.location ? label.text.utf16.count : 0)
-        var groups = [(file: String, changes: [SourceEdit])]()
-        if sameFile {
-            guard NSMaxRange(use.range) <= target.label.range.location || use.range.location >= label.range.location
-            else { throw CosetError("Choose a reference outside the heading being labelled.") }
-            groups.append((fileID, [use, label].sorted { $0.range.location < $1.range.location }))
-        } else {
-            groups.append((fileID, [use]))
-            groups.append((target.file, [label]))
-        }
+        let (groups, caret, use) = try argument.insertingLabel(key, for: target, from: fileID)
+        let tracking = p.suggesting
+        try applyLinked(groups, action: "Add Label and Reference", caret: caret)
+        let position = NSRange(location: min(caret, p.activeText.utf16.count), length: 0)
+        setSelectedRange(position)
+        scrollRangeToVisible(position)
+        if vim.enabled { vim.completedReference(argument, at: at, key: key, proposed: tracking, edit: use) }
+        p.cursorChanged(position)
+    }
+
+    /// Apply a reviewed set in one journal entry. The inverse remains
+    /// anchored to the affected characters even after other writers type.
+    func applyLinked(_ groups: [(file: String, changes: [SourceEdit])], action: String, caret: Int? = nil) throws {
+        guard let p = project, fileID == p.activeID, p.canEdit, !hasMarkedText(),
+            matchesSource(p.activeText), !groups.isEmpty else { throw CosetError("Reopen the source and try again.") }
         var files: [String] = []
         var commands: [JSON] = []
         var approved: [SourceEdit] = []
@@ -58,9 +60,9 @@ extension SourceView {
             guard let source = p.sources[file], let visible = p.visibleSource(file),
                 let plan = SourceEdit.plan(changes, in: visible as NSString)
             else {
-                throw CosetError("The file changed or is too large to add this label.")
+                throw CosetError("A file changed or would exceed the 4 MiB limit.")
             }
-            if file == fileID, caret > plan.result.utf16.count { throw CosetError("Check the reference position.") }
+            if file == fileID, let caret, caret > plan.result.utf16.count { throw CosetError("Check the reference position.") }
             if plan.changes.isEmpty { continue }
             let view = p.projection(file)
             if p.suggesting {
@@ -75,7 +77,7 @@ extension SourceView {
             } else {
                 let edits = try view?.approvedEdits(plan.changes) ?? plan.changes
                 guard let result = SourceEdit.plan(edits, in: source as NSString), result.changes == edits else {
-                    throw CosetError("Review the original passage before adding this label.")
+                    throw CosetError("Review the original passage before replacing this text.")
                 }
                 for edit in edits {
                     approved.append(edit)
@@ -94,12 +96,7 @@ extension SourceView {
             rememberTracked(threads: ids, from: previous, to: next, linked: link)
         } else {
             rememberApproved(
-                approved, removed: removed, displaced: displaced, action: "Add Label and Reference", linked: link)
+                approved, removed: removed, displaced: displaced, action: action, linked: link)
         }
-        let position = NSRange(location: min(caret, p.activeText.utf16.count), length: 0)
-        setSelectedRange(position)
-        scrollRangeToVisible(position)
-        if vim.enabled { vim.completedReference(argument, at: at, key: key, proposed: tracking, edit: use) }
-        p.cursorChanged(position)
     }
 }

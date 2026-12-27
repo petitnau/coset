@@ -11,6 +11,7 @@ struct LinkedScroll {
     let pdf: PaperView
     let source: NSClipView
     let paper: NSClipView
+    let fraction: CGFloat
 
     init?(_ project: Project) {
         guard let pdf = project.preview, let map = pdf.map, map.build.matches(project),
@@ -24,22 +25,10 @@ struct LinkedScroll {
         self.pdf = pdf
         self.source = source
         self.paper = paper
+        self.fraction = project.reading.followFraction
     }
 
-    /// Just after a jump, matching text may be near the bottom of both
-    /// panes. Recentring on the first wheel tick would undo the jump. Keep
-    /// the initial offset, reducing it with distance travelled. The rate is
-    /// at most 1/2, so the correction can never reverse the user's motion.
-    struct Alignment {
-        let index: ObjectIdentifier
-        let origin: CGFloat
-        let offset: CGFloat
-
-        func adjusted(_ y: CGFloat) -> CGFloat {
-            let remaining = max(0, abs(offset) - abs(y - origin) / 2)
-            return y + (offset < 0 ? -remaining : remaining)
-        }
-    }
+    typealias Alignment = ScrollAlignment
 
     func alignment(from side: ReadingCoordinator.Side) -> Alignment? {
         let follower = side == .source ? paper : source
@@ -71,13 +60,14 @@ struct LinkedScroll {
         var inMargin = false
         switch side {
         case .source:
-            let point = editor.convert(CGPoint(x: source.bounds.midX, y: source.bounds.midY), from: source)
+            let focus = Viewport(source).coordinate(fraction)
+            let point = editor.convert(CGPoint(x: source.bounds.midX, y: focus), from: source)
             let line = editor.row(containing: editor.characterIndexForInsertion(at: point)) + 1
             guard let box = extent(line), box.height > 0 else { return nil }
-            let progress = Viewport(box, flipped: source.isFlipped).fraction(source.bounds.midY)
+            let progress = Viewport(box, flipped: source.isFlipped).fraction(focus)
             before = { ($0.line, $0.progress) < (line, progress) }
         case .pdf:
-            guard let spot = pdf.spot(at: 0.5) else { return nil }
+            guard let spot = pdf.spot(at: fraction) else { return nil }
             if let hit = index.reverse(page: spot.page, x: nil, y: spot.y, within: paper.bounds.height * 0.48) {
                 guard hit.path == path else { return nil }
             } else {
@@ -85,30 +75,13 @@ struct LinkedScroll {
             }
             before = { ($0.page, $0.y) < (spot.page, spot.y) }
         }
-        var low = 0
-        var high = rows.count
-        while low < high {
-            let mid = (low + high) / 2
-            if before(rows[mid]) { low = mid + 1 } else { high = mid }
-        }
-        // At high zoom a page break can fill the entire viewport. Continue
-        // between this file's rows on either side, but never project across
-        // intervening pages or beyond the start or end of the file.
-        if inMargin {
-            guard low > 0, low < rows.count, rows[low].page - rows[low - 1].page <= 1 else { return nil }
-        }
-
-        // A centred mean over adjacent baselines spreads page margins and
-        // source-only lines over several steps. A moving average of ordered
-        // points stays ordered on both axes. Include twice the radius so
-        // switching the nearest row never changes either bracketing point.
-        let radius = 3
-        let start = max(0, low - 2 * radius - 1)
-        let end = min(rows.count, low + 2 * radius + 1)
-        var points = [(CGFloat, CGFloat)]()
         var line = 0
         var box = CGRect.zero
-        for row in rows[start..<end] {
+        return ScrollMapping.origin(
+            rows: rows, before: before, inMargin: inMargin,
+            leader: Viewport(side == .source ? source : paper), follower: Viewport(side == .source ? paper : source),
+            at: fraction
+        ) { row in
             if row.line != line {
                 guard let extent = extent(row.line) else { return nil }
                 box = extent
@@ -116,27 +89,7 @@ struct LinkedScroll {
             }
             guard let y = pdf.coordinate(page: row.page, y: row.y) else { return nil }
             let x = Viewport(box, flipped: source.isFlipped).coordinate(row.progress)
-            points.append(side == .source ? (x, y) : (y, x))
+            return side == .source ? (x, y) : (y, x)
         }
-        let first = max(0, low - radius - 1)
-        let last = min(rows.count - 1, low + radius)
-        var curve = [(CGFloat, CGFloat)]()
-        for i in first...last {
-            let span = min(radius, i, rows.count - i - 1)
-            var x: CGFloat = 0
-            var y: CGFloat = 0
-            for point in points[(i - start - span)...(i - start + span)] {
-                x += point.0
-                y += point.1
-            }
-            let count = CGFloat(2 * span + 1)
-            curve.append((x / count, y / count))
-        }
-        let follower = Viewport(side == .source ? paper : source)
-        guard
-            let (coordinate, fraction) = ReadingCoordinator.interpolate(
-                curve, in: Viewport(side == .source ? source : paper), other: follower)
-        else { return nil }
-        return follower.origin(coordinate, at: fraction)
     }
 }

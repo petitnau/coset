@@ -152,7 +152,10 @@ impl Store {
             .iter()
             .find(|b| b.id == self.1)
             .context("The active branch is unavailable.")?;
-        Ok(json!({"id":current.id,"name":current.name,"branches":branches}))
+        let names = self
+            .get::<std::collections::BTreeMap<String, String>>("live_git_names")?
+            .unwrap_or_default();
+        Ok(json!({"id":current.id,"name":current.name,"branches":branches,"gitNames":names}))
     }
 
     pub(crate) fn fork_for(&self, name: &str, author: Option<&str>) -> Result<Fork> {
@@ -212,7 +215,7 @@ impl Store {
         if through <= after {
             return Ok(());
         }
-        let tx = self.0.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         {
             let mut query = tx.prepare(
                 "SELECT seq,data FROM events WHERE kind=2 AND seq>? AND seq<=?
@@ -227,6 +230,67 @@ impl Store {
         }
         self.set("live_indexed", &through)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Publishing always gets a fresh room. Only branch transport envelopes
+    /// and inherited packet references depend on its key. Leave Automerge
+    /// changes, file IDs, authorship, assets and local sequence numbers alone.
+    /// The caller sets membership in the same SQLite transaction.
+    pub(crate) fn prepare_room(&self, key: &RecordKey) -> Result<()> {
+        ensure!(
+            !self.0.is_autocommit(),
+            "Sharing requires an atomic journal transition."
+        );
+        let branches = self.branches()?;
+        for b in &branches {
+            self.verify_branch(&b.id)?;
+        }
+        let secret = blake3::derive_key("Coset live branch records v1", &key.key);
+        self.set(MAC_KEY, &secret)?;
+        self.0.execute_batch(
+            "CREATE TEMP TABLE packet_moves(before TEXT PRIMARY KEY,after TEXT NOT NULL);",
+        )?;
+        {
+            let mut rows = self
+                .0
+                .prepare("SELECT seq,branch,data FROM live_edits ORDER BY seq")?;
+            let mut edits = rows.query([])?;
+            while let Some(row) = edits.next()? {
+                let seq: i64 = row.get(0)?;
+                let packet =
+                    self.wrap_edit_for(row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_blob()?)?;
+                let hash = digest(&packet);
+                self.0.execute(
+                    "INSERT INTO packet_moves SELECT hash,? FROM events WHERE seq=?",
+                    params![hash, seq],
+                )?;
+                self.0.execute(
+                    "UPDATE events SET data=?,hash=? WHERE seq=?",
+                    params![packet, hash, seq],
+                )?;
+            }
+        }
+        self.0.execute_batch(
+            "UPDATE live_inherited SET packet=(SELECT after FROM packet_moves WHERE before=packet)
+            WHERE packet IN (SELECT before FROM packet_moves); DROP TABLE packet_moves;",
+        )?;
+        for b in branches.into_iter().skip(1) {
+            self.verify_branch(&b.id)?;
+            let base=self.0.prepare("SELECT i.packet FROM live_inherited i JOIN events e ON i.packet=e.hash WHERE i.branch=? ORDER BY e.seq")?
+                .query_map([&b.id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let fork = Fork { branch: b, base };
+            let packet = self.wrap(FORK, "", &serde_json::to_vec(&fork)?)?;
+            let hash = digest(&packet);
+            self.0.execute(
+                "UPDATE events SET data=?,hash=? WHERE seq=(SELECT seq FROM live_forks WHERE id=?)",
+                params![packet, hash, fork.branch.id],
+            )?;
+        }
+        self.0
+            .execute("UPDATE events SET source=NULL WHERE source IS NOT NULL", [])?;
+        self.set("live_indexed", &self.latest()?)?;
+        self.reset_order("")?;
         Ok(())
     }
 
@@ -250,8 +314,12 @@ impl Store {
     }
 
     pub(crate) fn wrap_edit(&self, delta: &[u8]) -> Result<Vec<u8>> {
-        ensure!(valid_id(&self.1), "Choose an alternate branch.");
-        self.wrap(EDIT, &self.1, delta)
+        self.wrap_edit_for(&self.1, delta)
+    }
+
+    pub(crate) fn wrap_edit_for(&self, id: &str, delta: &[u8]) -> Result<Vec<u8>> {
+        ensure!(valid_id(id), "Choose an alternate branch.");
+        self.wrap(EDIT, id, delta)
     }
 
     pub(crate) fn publish_fork(&self, fork: &Fork) -> Result<()> {
@@ -446,6 +514,57 @@ mod tests {
         assert!(b.fork_heads(&nested.branch.id).is_err());
         assert!(!b.contains(CHANGE, &digest(&edit))?);
         assert_eq!(b.load()?.text(&id)?, "Base");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use crate::store::CHANGE;
+    use coset_core::Replica;
+
+    #[test]
+    fn publish_and_republish_preserve_nested_branches_and_journal() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let mut a = Store::open(source.path())?;
+        let mut doc = Replica::new();
+        let id = doc.new_text("main.tex", "Base")?;
+        a.append(CHANGE, &doc.snapshot(), Some("previous-room"))?;
+        let mut paths = Vec::new();
+        for name in ["proof", "nested"] {
+            let fork = a.fork_for(name, None)?;
+            a.publish_fork(&fork)?;
+            a.select_branch(&fork.branch.id)?;
+            let before = doc.version();
+            doc.update(&id, name)?;
+            a.append(CHANGE, &doc.delta(&before)?, None)?;
+            paths.push(fork.branch.id.clone());
+        }
+        let count = a.latest()?;
+        for _ in 0..2 {
+            let key = RecordKey::fresh();
+            let tx = a.write_transaction()?;
+            a.prepare_room(&key)?;
+            tx.commit()?;
+            assert_eq!(a.latest()?, count);
+            assert_eq!(a.load()?.text(&id)?, "nested");
+            let destination = tempfile::tempdir()?;
+            let mut b = Store::open(destination.path())?;
+            b.enable_branches(&key)?;
+            let mut at = 0;
+            while let Some(record) = a.next(at, "previous-room")? {
+                b.append(record.kind, &record.bytes, Some("new-room"))?;
+                at = record.seq;
+            }
+            assert_eq!(b.latest()?, count);
+            assert_eq!(b.load()?.text(&id)?, "Base");
+            b.select_branch(&paths[0])?;
+            assert_eq!(b.load()?.text(&id)?, "proof");
+            b.select_branch(&paths[1])?;
+            assert_eq!(b.load()?.text(&id)?, "nested");
+            assert_eq!(b.load()?.version(), doc.version());
+        }
         Ok(())
     }
 }

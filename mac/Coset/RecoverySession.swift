@@ -2,7 +2,7 @@ import AppKit
 import LocalAuthentication
 import SwiftUI
 
-enum RecoveryMode: String { case create, verify, restore }
+enum RecoveryMode: String { case create, verify, restore, setup, resume, removeDevice }
 
 /// One sheet owns the recovery code and the unconfirmed account. Neither
 /// object is put in preferences, project state, a URL or the shared log.
@@ -24,6 +24,13 @@ final class RecoverySession: ObservableObject {
     private var code: RecoveryCode?
     private var createdDigest: String?
     private var candidate: Account?
+    private var kit: DeviceKit?
+    private var setup: DeviceEnrollment?
+    let removing: AccountDevice?
+    @Published var computerName = String((Host.current().localizedName ?? "My Mac").prefix(48))
+    @Published var replacing = ""
+    @Published private(set) var computers: [AccountDevice] = []
+    @Published private(set) var completedChange = ""
     private var work: Task<Void, Never>?
     private var context: LAContext?
     private var copyNumber: Int?
@@ -40,13 +47,27 @@ final class RecoverySession: ObservableObject {
     init(_ mode: RecoveryMode, library: ProjectLibrary) {
         self.mode = mode
         self.library = library
-        self.step = mode == .create ? .intro : .enter
+        self.removing = mode == .removeDevice ? library.deviceToRemove : nil
+        self.step = (mode == .create || mode == .setup) ? .intro : .enter
     }
 
     var busy: Bool { !working.isEmpty }
     var hasUnverifiedFile: Bool { code != nil }
     var ready: Bool { file != nil && RecoveryCode(typed) != nil && !busy }
-    var username: String { candidate?.username ?? library.username }
+    var username: String { candidate?.username ?? kit?.account.username ?? library.username }
+    var usingDevices: Bool { setup != nil || mode == .removeDevice }
+    var migrating: Bool { setup?.credential.first == true }
+    var setupCode: String? {
+        guard let setup, setup.credential.first else { return nil }
+        return kit?.setupCode(for: setup)
+    }
+    var resuming: Bool { library.account?.pendingDevice != nil }
+    var confirmationTitle: String {
+        if removing != nil { return "Remove Computer" }
+        if migrating { return resuming ? "Finish Setup" : "Turn On Device Access" }
+        if setup != nil { return replacing.isEmpty ? "Add This Mac" : "Replace Computer" }
+        return "Restore Account"
+    }
     var displayed: String {
         if revealed, let code { return code.formatted }
         return Array(repeating: "••••", count: 8).joined(separator: "-")
@@ -102,7 +123,9 @@ final class RecoverySession: ObservableObject {
     }
 
     func create(at destination: URL) {
-        guard mode == .create, step == .intro, let account = library.account, account.activated else { return }
+        guard mode == .create || mode == .setup, step == .intro, let account = library.account,
+            account.activated, account.device == nil, account.pendingDevice == nil,
+            mode != .setup || (library.deviceSupport && !library.accessRemoved) else { return }
         run("Creating recovery file…") { [self] in
             try await verifyOwner(account.username)
             try Task.checkCancellation()
@@ -110,7 +133,7 @@ final class RecoverySession: ObservableObject {
                 throw CosetError("The account on this Mac changed.")
             }
             let exclusions = library.recoveryExclusions()
-            let kit = try account.recovery()
+            let kit = try mode == .setup ? DeviceKit.make(for: account) : account.recovery()
             try await Task.detached(priority: .userInitiated) {
                 try RecoveryFile.write(kit.file, to: destination, excluding: exclusions)
             }
@@ -143,8 +166,13 @@ final class RecoverySession: ObservableObject {
             if let createdDigest, data.cosetHash != createdDigest {
                 throw CosetError("Choose the recovery file you just saved.")
             }
-            let recovered = try Account(recovering: data, code: input)
-            if mode == .restore {
+            if mode == .verify || mode == .create {
+                guard let current = library.account else { throw AccountRecovery.invalid }
+                try AccountRecovery.verify(data, code: input, for: current)
+                library.markRecoveryVerified(current)
+                finish()
+            } else if mode == .restore && data.count == AccountRecovery.size {
+                let recovered = try Account(recovering: data, code: input)
                 guard library.canRestore else {
                     throw CosetError("This Mac already has an account or a pending activation.")
                 }
@@ -157,15 +185,68 @@ final class RecoverySession: ObservableObject {
                 typed = ""
                 step = .confirm
             } else {
-                guard library.account?.matches(recovered) == true else {
-                    throw CosetError("This recovery file belongs to a different Coset account.")
-                }
-                library.markRecoveryVerified(recovered)
-                finish()
+                let verified = try DeviceKit(file: data, code: input)
+                try await prepareDevice(verified)
+                try Task.checkCancellation()
+                kit = verified
+                typed = ""
+                code = nil
+                clearCopy()
+                step = .confirm
             }
         }
     }
+    private func prepareDevice(_ verified: DeviceKit) async throws {
+        if let current = library.account, !current.matches(verified.account) {
+            throw CosetError("This recovery file belongs to a different Coset account.")
+        }
+        switch mode {
+        case .setup:
+            guard library.account != nil, createdDigest != nil else { throw AccountRecovery.invalid }
+            setup = DeviceEnrollment(kit: verified, first: true, name: computerName)
+        case .resume:
+            guard let prior = library.account, let pending = prior.pendingDevice else { throw AccountRecovery.invalid }
+            try verified.check(prior, credential: pending.credential)
+            setup = pending
+            computerName = pending.name
+            replacing = pending.target ?? ""
+            if !pending.credential.first { computers = try await verified.devices() }
+        case .restore:
+            guard library.canRestore || library.accessRemoved else {
+                throw CosetError("This Mac already has an account or a pending activation.")
+            }
+            computers = try await verified.devices()
+            setup = DeviceEnrollment(kit: verified, first: false, name: computerName)
+        case .removeDevice:
+            guard let current = library.account, let device = current.device, let removing,
+                device.id != removing.id else { throw AccountRecovery.invalid }
+            try verified.check(current, credential: device)
+        default: throw AccountRecovery.invalid
+        }
+    }
     func install() {
+        if let kit, step == .confirm {
+            if let removing {
+                run("Removing computer…") { [self] in
+                    try await library.removeComputer(removing, kit: kit)
+                    completedChange = "Computer removed"
+                    finish()
+                }
+            } else if var request = setup {
+                if !resuming {
+                    request.name = computerName
+                    request.target = replacing.isEmpty ? nil : replacing
+                }
+                run("Checking device access…") { [self, request] in
+                    try await library.installDevice(request, kit: kit)
+                    completedChange = request.credential.first ? "Device access is on" :
+                        (request.target == nil ? "This Mac is connected" : "Computer replaced")
+                    finish()
+                    library.refresh()
+                }
+            }
+            return
+        }
         guard mode == .restore, step == .confirm, let candidate else { return }
         run("Restoring account…") { [self] in
             try await library.restoreAccount(candidate)
@@ -179,6 +260,10 @@ final class RecoverySession: ObservableObject {
         issue = ""
         typed = ""
         candidate = nil
+        kit = nil
+        setup = nil
+        replacing = ""
+        computers = []
         if step == .confirm {
             step = .enter
         } else if step == .enter && code != nil {
@@ -214,6 +299,9 @@ final class RecoverySession: ObservableObject {
         typed = ""
         code = nil
         candidate = nil
+        kit = nil
+        setup = nil
+        computers = []
         createdDigest = nil
         savedCode = false
     }

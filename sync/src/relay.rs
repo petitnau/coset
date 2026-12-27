@@ -5,12 +5,16 @@ use crate::directory;
 use crate::store::PRESENCE;
 use crate::wire::{websocket_config, Control, Hello, Receipt};
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use coset_core::records::{BRANCH_REVIEW, REVIEW};
 use coset_core::{encode, records::validate_packet};
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -35,19 +39,37 @@ type Frame = (i64, Vec<u8>, Option<Receipt>);
 pub struct Relay {
     db: Arc<Mutex<Connection>>,
     events: broadcast::Sender<Notice>,
+    project_limit: Arc<AtomicU64>,
+    last_refusal: Arc<AtomicU64>,
+    last_pressure: Arc<AtomicU64>,
 }
 impl Relay {
     pub fn open(path: &Path) -> Result<Self> {
         let c = Connection::open(path)?;
         c.busy_timeout(Duration::from_secs(8))?;
-        c.execute_batch("PRAGMA journal_mode=WAL;
+        c.execute_batch("PRAGMA trusted_schema=OFF;
+            PRAGMA journal_mode=WAL;
             PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS rooms(room TEXT PRIMARY KEY,epoch TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS frames(seq INTEGER PRIMARY KEY,room TEXT NOT NULL,tag BLOB NOT NULL,data BLOB NOT NULL,UNIQUE(room,tag));
             CREATE INDEX IF NOT EXISTS byroom ON frames(room,seq);")?;
         directory::initialize(&c)?;
+        // Rebuild on startup as an older relay can have written new
+        // records while this version was offline. The backup format has
+        // no triggers or executable schema objects.
+        c.execute_batch(
+            "BEGIN IMMEDIATE;
+            INSERT INTO project_usage
+                SELECT p.room,coalesce(sum(length(f.data)),0),count(f.seq) FROM projects p
+                LEFT JOIN frames f USING(room) GROUP BY p.room
+                ON CONFLICT(room) DO UPDATE SET bytes=excluded.bytes, entries=excluded.entries;
+            COMMIT;",
+        )?;
         Ok(Self {
             db: Arc::new(Mutex::new(c)),
+            project_limit: Arc::new(AtomicU64::new(512 * 1024 * 1024)),
+            last_refusal: Arc::default(),
+            last_pressure: Arc::default(),
             events: broadcast::channel(256).0,
         })
     }
@@ -68,20 +90,34 @@ impl Relay {
         db.execute_batch("PRAGMA wal_autocheckpoint=512; PRAGMA journal_size_limit=8388608;")?;
         Ok(())
     }
+    pub fn limit_project_mib(&self, size: u32) -> Result<()> {
+        ensure!(size > 0, "Project budget must be positive");
+        self.project_limit
+            .store(u64::from(size) * 1024 * 1024, Ordering::Relaxed);
+        Ok(())
+    }
     fn check(&self, h: &Hello) -> Result<()> {
         ensure!(
             h.version == 2 && h.after >= 0,
             "Open this project from the latest Coset project list."
         );
+        let db = self.db.lock().unwrap();
         ensure!(
-            directory::permitted(&self.db.lock().unwrap(), &h.room, &h.member)?,
+            directory::permitted(&db, &h.room, &h.member)?,
             "This account no longer has access to the project."
+        );
+        ensure!(
+            h.reviews || !directory::needs_review_client(&db, &h.room)?,
+            "Update Coset to open this project with reviewers."
         );
         Ok(())
     }
     fn join(&self, h: &Hello) -> Result<(String, i64)> {
         self.check(h)?;
         let db = self.db.lock().unwrap();
+        if let Some(device) = &h.member.device {
+            directory::touch(&db, &h.member.username, device)?;
+        }
         let epoch = db.query_row("SELECT epoch FROM rooms WHERE room=?", [&h.room], |r| {
             r.get(0)
         })?;
@@ -93,6 +129,7 @@ impl Relay {
         Ok((epoch, latest))
     }
     fn store(&self, h: &Hello, packet: &[u8]) -> Result<()> {
+        ensure!(packet.len() >= 33, "Incomplete record.");
         let room = h.room.as_str();
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
@@ -100,12 +137,36 @@ impl Relay {
             directory::permitted(&tx, room, &h.member)?,
             "Project access has ended."
         );
+        ensure!(
+            h.reviews || !directory::needs_review_client(&tx, room)?,
+            "Update Coset to open this project with reviewers."
+        );
+        ensure!(
+            !directory::reviewer(&tx, room, &h.member.username)?
+                || matches!(packet.first(), Some(&REVIEW | &BRANCH_REVIEW)),
+            "Reviewers can only suggest changes and comment."
+        );
+        if matches!(packet.first(), Some(&REVIEW | &BRANCH_REVIEW)) {
+            ensure!(
+                h.reviews && directory::needs_review_client(&tx, room)?,
+                "This project does not use review records."
+            );
+        }
         let changed = tx.execute(
             "INSERT OR IGNORE INTO frames(room,tag,data) VALUES(?,?,?)",
             params![room, &packet[1..33], packet],
         )?;
         if changed > 0 {
             directory::record_receipt(&tx, &h.member.username)?;
+            let bytes: u64 = tx.query_row(
+                "SELECT bytes FROM project_usage WHERE room=?",
+                [room],
+                |r| r.get(0),
+            )?;
+            if bytes > self.project_limit.load(Ordering::Relaxed) {
+                self.refused();
+                bail!("Project storage is full. New edits remain on this computer.");
+            }
             tx.execute(
                 "UPDATE projects SET updated=unixepoch() WHERE room=?",
                 [room],
@@ -122,6 +183,10 @@ impl Relay {
         ensure!(
             directory::permitted(&db, &h.room, &h.member)?,
             "Project access has ended."
+        );
+        ensure!(
+            h.reviews || !directory::needs_review_client(&db, &h.room)?,
+            "Update Coset to open this project with reviewers."
         );
         Ok(db
             .query_row(
@@ -142,29 +207,130 @@ impl Relay {
         let result = directory::handle(&mut self.db.lock().unwrap(), request);
         match result {
             Ok(data) => {
-                if request["op"] == "remove" {
+                if matches!(
+                    request["op"].as_str(),
+                    Some(
+                        "remove"
+                            | "enableDevices"
+                            | "removeDevice"
+                            | "enrollDevice"
+                            | "accept"
+                            | "leave"
+                            | "acceptOwnership"
+                            | "deleteProject"
+                    )
+                ) {
                     let _ = self.events.send(Notice::Dirty);
                 }
                 json!({"ok":true,"result":data})
             }
             Err(error) => {
                 let reason = if error.is::<rusqlite::Error>() {
+                    self.refused();
                     "The server could not save this request. Try again.".to_string()
                 } else {
                     error.to_string()
                 };
-                json!({"ok":false,"error":reason})
+                json!({"ok":false,"error":reason,"accessRemoved":reason.starts_with("Access removed.") || reason.starts_with("Account suspended.")})
             }
         }
     }
+    fn rejection(&self, h: &Hello, message: String) -> Control {
+        if directory::removed(&self.db.lock().unwrap(), &h.member).unwrap_or(false) {
+            Control::AccessRemoved
+        } else {
+            Control::Error { message }
+        }
+    }
+
     pub async fn run(self, listener: TcpListener) -> Result<()> {
+        self.run_with_health(listener, None).await
+    }
+
+    fn refused(&self) {
+        self.last_refusal.store(unix_time(), Ordering::Relaxed);
+    }
+
+    // Public probes disclose only one bit. Exercise both directory and
+    // history tables on the same connection the actual client uses.
+    fn ready(&self) -> bool {
+        self.db.lock().is_ok_and(|db| {
+            db.query_row(
+                "SELECT (SELECT 1 FROM accounts LIMIT 1),
+                   (SELECT 1 FROM projects LIMIT 1),(SELECT 1 FROM frames LIMIT 1)",
+                [],
+                |_| Ok(()),
+            )
+            .is_ok()
+        })
+    }
+
+    fn report(&self, path: &Path, sessions: usize) -> Result<()> {
+        let dest = path.parent().context("Missing health directory")?;
+        let (bytes, limit, largest): (u64, u64, u64) = {
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| anyhow!("Unavailable relay store"))?;
+            let page: u64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            let pages: u64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let capacity: u64 = db.query_row("PRAGMA max_page_count", [], |r| r.get(0))?;
+            let largest: u64 = db.query_row(
+                "SELECT coalesce(max(bytes),0) FROM project_usage",
+                [],
+                |r| r.get(0),
+            )?;
+            (page * pages, capacity * page, largest)
+        };
+        let report = json!({
+            "format":1, "checked":unix_time(), "connections":sessions,
+            "databaseBytes":bytes, "databaseLimit":limit, "largestProjectBytes":largest,
+            "projectLimit":self.project_limit.load(Ordering::Relaxed),
+            "lastRefusal":self.last_refusal.load(Ordering::Relaxed),
+            "lastConnectionLimit":self.last_pressure.load(Ordering::Relaxed)
+        });
+        let mut next = tempfile::NamedTempFile::new_in(dest)?;
+        serde_json::to_writer(&mut next, &report)?;
+        next.persist(path)?;
+        Ok(())
+    }
+
+    pub async fn run_with_health(
+        self,
+        listener: TcpListener,
+        health: Option<PathBuf>,
+    ) -> Result<()> {
+        // Only local operators can request aggregate telemetry. No request
+        // details, document IDs, addresses, tokens or identities go to logs.
+        if let Some(path) = &health {
+            self.report(path, 0)?;
+        }
+        let mut reports = interval(Duration::from_secs(30));
+        reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Bound total sessions, including short-lived directory requests.
         let mut clients = tokio::task::JoinSet::new();
+        // The operator can suspend an account from a separate process.
+        // data_version changes only for commits by another connection.
+        let mut external = interval(Duration::from_secs(1));
+        let mut last_version = 0i64;
         loop {
             tokio::select! {
+                _=external.tick()=>{
+                    if let Ok(value)=self.db.lock().unwrap().query_row("PRAGMA data_version",[],|row|row.get::<_,i64>(0)) {
+                        if value!=last_version {
+                            last_version=value;
+                            let _=self.events.send(Notice::Dirty);
+                        }
+                    }
+                }
+                _=reports.tick(), if health.is_some()=>{
+                    if self.report(health.as_ref().unwrap(),clients.len()).is_err() {
+                        eprintln!("Coset could not refresh its private health report.");
+                    }
+                }
                 accept=listener.accept()=>{
                     let (socket,_)=accept?;
-                    if clients.len()>=64{continue}
+                    if clients.len()>=64{self.last_pressure.store(unix_time(),Ordering::Relaxed);continue}
                     let relay=self.clone();
                     clients.spawn(async move{let _=relay.serve(socket).await;});
                 }
@@ -194,6 +360,16 @@ impl Relay {
             "Expected a small request"
         );
         let request: Value = serde_json::from_str(msg.to_text()?)?;
+        if request == json!({"type":"health","version":1}) {
+            let reply = json!({"ready":self.ready()});
+            timeout(
+                Duration::from_secs(3),
+                ws.send(Message::Text(reply.to_string().into())),
+            )
+            .await??;
+            let _ = timeout(Duration::from_secs(3), ws.close(None)).await;
+            return Ok(());
+        }
         if request["type"] == "directory" {
             let response = self.directory(&request);
             timeout(
@@ -201,7 +377,7 @@ impl Relay {
                 ws.send(Message::Text(response.to_string().into())),
             )
             .await??;
-            let _ = ws.close(None).await;
+            let _ = timeout(Duration::from_secs(3), ws.close(None)).await;
             return Ok(());
         }
         let Ok(h) = serde_json::from_value::<Hello>(request) else {
@@ -217,10 +393,7 @@ impl Relay {
         let (epoch, through) = match self.join(&h) {
             Ok(ok) => ok,
             Err(e) => {
-                ws.send(control(Control::Error {
-                    message: e.to_string(),
-                })?)
-                .await?;
+                ws.send(control(self.rejection(&h, e.to_string()))?).await?;
                 return Err(e);
             }
         };
@@ -237,7 +410,9 @@ impl Relay {
         } else {
             0
         };
+        let reviewer = directory::reviewer(&self.db.lock().unwrap(), &h.room, &h.member.username)?;
         ws.send(control(Control::Welcome {
+            reviewer,
             epoch,
             through,
             timeline: h.timeline,
@@ -250,17 +425,20 @@ impl Relay {
         loop {
             tokio::select! {
                 _=heart.tick()=>{
-                    if self.check(&h).is_err(){
-                        ws.send(control(Control::Error{message:"Project access has ended.".into()})?).await?;
+                    if let Err(error)=self.check(&h){
+                        ws.send(control(self.rejection(&h,error.to_string()))?).await?;
                         return Ok(());
+                    }
+                    if let Some(device)=&h.member.device {
+                        directory::touch(&self.db.lock().unwrap(),&h.member.username,device)?;
                     }
                     ensure!(last.elapsed()<Duration::from_secs(50),"Connection expired");
                     ws.send(Message::Ping(Bytes::new())).await?;
                     pending=true;
                 }
                 event=events.recv()=>{
-                    if self.check(&h).is_err(){
-                        ws.send(control(Control::Error{message:"Project access has ended.".into()})?).await?;
+                    if let Err(error)=self.check(&h){
+                        ws.send(control(self.rejection(&h,error.to_string()))?).await?;
                         return Ok(());
                     }
                     match event{
@@ -271,7 +449,11 @@ impl Relay {
                     }
                 }
                 _=std::future::ready(()), if pending=>{
-                    if let Some((next,data,receipt))=self.next(&h,seq)?{
+                    let frame=match self.next(&h,seq) {
+                        Ok(frame)=>frame,
+                        Err(e)=>{ws.send(control(self.rejection(&h,"Project access has ended.".into()))?).await?; return Err(e);}
+                    };
+                    if let Some((next,data,receipt))=frame{
                         let mut out=Vec::with_capacity(data.len()+41);
                         out.extend_from_slice(&next.to_be_bytes());
                         if h.timeline { Receipt::write(receipt.as_ref(), &mut out); }
@@ -287,7 +469,10 @@ impl Relay {
                         Some(Message::Ping(_))=>ws.flush().await?,
                         Some(Message::Pong(_))=>{},
                         Some(Message::Binary(bytes))=>{
-                            self.check(&h)?;
+                            if let Err(error)=self.check(&h){
+                                ws.send(control(self.rejection(&h,error.to_string()))?).await?;
+                                return Ok(());
+                            }
                             validate_packet(&bytes)?;
                             if bytes[0]==PRESENCE {
                                 // Stamp the authenticated identity outside the private cursor payload.
@@ -298,7 +483,8 @@ impl Relay {
                                 let _=self.events.send(Notice::Live{origin:origin.clone(),room:h.room.clone(),bytes:out.into()});
                             }else{
                                 if let Err(e)=self.store(&h,&bytes){
-                                    ws.send(control(Control::Error{message:"Relay storage unavailable. Your changes remain saved locally.".into()})?).await?;
+                                    let reason=if e.is::<rusqlite::Error>() {self.refused();"Relay storage unavailable. Your changes remain saved locally.".into()} else {e.to_string()};
+                                    ws.send(control(self.rejection(&h,reason))?).await?;
                                     return Err(e);
                                 }
                                 ws.send(control(Control::Ack{tag:encode(&bytes[1..33])})?).await?;
@@ -311,6 +497,38 @@ impl Relay {
         }
     }
 }
+fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// A bounded, read-only WebSocket trip through the normal relay path.
+pub async fn probe(url: &str) -> Result<()> {
+    timeout(Duration::from_secs(8), async {
+        let config = websocket_config()
+            .max_frame_size(Some(4096))
+            .max_message_size(Some(4096));
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async_with_config(url, Some(config), true).await?;
+        socket
+            .send(Message::Text(
+                json!({"type":"health","version":1}).to_string().into(),
+            ))
+            .await?;
+        let reply = socket.next().await.context("Missing health response")??;
+        ensure!(
+            reply.is_text()
+                && serde_json::from_str::<Value>(reply.to_text()?)? == json!({"ready":true}),
+            "Coset relay unavailable"
+        );
+        Ok(())
+    })
+    .await
+    .context("Coset relay did not respond")?
+}
+
 pub fn control(value: Control) -> Result<Message> {
     Ok(Message::Text(
         serde_json::to_string(&value)
@@ -322,6 +540,36 @@ pub fn control(value: Control) -> Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn health_checks_the_live_store_without_personal_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("health.json");
+        let relay = Relay::open(&dir.path().join("health.sqlite"))?;
+        relay.limit_mib(16)?;
+        relay.limit_project_mib(3)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}/sync", listener.local_addr()?);
+        let task = tokio::spawn(relay.clone().run_with_health(listener, Some(path.clone())));
+        probe(&url).await?;
+        let read = || -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(&path)?)?) };
+        let report = read()?;
+        assert_eq!(report["databaseLimit"], 16 * 1024 * 1024);
+        assert_eq!(report["projectLimit"], 3 * 1024 * 1024);
+        assert_eq!(report["lastRefusal"], 0);
+        assert!(report.as_object().unwrap().values().all(Value::is_u64));
+        relay.refused();
+        relay.report(&path, 1)?;
+        assert!(read()?["lastRefusal"].as_u64().unwrap() > 0);
+        relay
+            .db
+            .lock()
+            .unwrap()
+            .execute("ALTER TABLE accounts RENAME TO offline", [])?;
+        assert!(probe(&url).await.is_err());
+        task.abort();
+        Ok(())
+    }
+
     fn fixture(relay: &Relay) -> Result<Hello> {
         use crate::wire::Member;
         let room = "a".repeat(64);
@@ -338,12 +586,14 @@ mod tests {
         Ok(Hello {
             version: 2,
             timeline: true,
+            reviews: true,
             room,
             epoch: String::new(),
             after: 0,
             member: Member {
                 username: "ada".into(),
                 ticket,
+                device: None,
             },
         })
     }
@@ -441,6 +691,65 @@ mod tests {
         assert!(relay.join(&h).is_err());
         assert!(relay.next(&h, 0).is_err());
         assert!(relay.store(&h, &[2; 128]).is_err());
+        Ok(())
+    }
+    #[test]
+    fn reviewer_records_require_room_support_and_recheck_permissions() -> Result<()> {
+        let relay = Relay::open(Path::new(":memory:"))?;
+        let mut h = fixture(&relay)?;
+        h.reviews = false;
+        relay.join(&h)?;
+        relay.store(&h, &[1; 128])?;
+        assert!(relay.store(&h, &[REVIEW; 128]).is_err());
+        {
+            let db = relay.db.lock().unwrap();
+            db.execute("INSERT INTO review_rooms VALUES(?)", [&h.room])?;
+            db.execute(
+                "INSERT INTO member_options(room,username,reviewer) VALUES(?,'ada',1)",
+                [&h.room],
+            )?;
+        }
+        assert!(relay.join(&h).is_err());
+        assert!(relay.next(&h, 0).is_err());
+        assert!(relay.store(&h, &[1; 128]).is_err());
+        h.reviews = true;
+        relay.join(&h)?;
+        assert!(relay.store(&h, &[1; 128]).is_err());
+        assert!(relay.store(&h, &[2; 128]).is_err());
+        relay.store(&h, &[REVIEW; 128])?;
+        relay.store(&h, &[BRANCH_REVIEW; 128])?;
+        assert_eq!(relay.next(&h, 1)?.unwrap().1[0], REVIEW);
+        assert_eq!(relay.next(&h, 2)?.unwrap().1[0], BRANCH_REVIEW);
+        Ok(())
+    }
+
+    #[test]
+    fn project_limit_rolls_back_receipts_and_preserves_upload_barrier() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("relay.sqlite");
+        let relay = Relay::open(&file)?;
+        relay.limit_project_mib(1)?;
+        let h = fixture(&relay)?;
+        relay
+            .db
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO initial_upload VALUES(?,2)", [&h.room])?;
+        let packet = vec![1; 650_000];
+        relay.store(&h, &packet)?;
+        relay.store(&h, &packet)?;
+        assert!(relay.store(&h, &vec![2; 600_000]).is_err());
+        let inspect = |relay: &Relay| -> Result<(i64, i64, i64, i64)> {
+            let db = relay.db.lock().unwrap();
+            Ok(db.query_row("SELECT bytes,entries,(SELECT count(*) FROM frame_info),(SELECT count(*) FROM initial_upload) FROM project_usage WHERE room=?",
+                [&h.room],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?)
+        };
+        assert_eq!(inspect(&relay)?, (650_000, 1, 1, 1));
+        drop(relay);
+        let relay = Relay::open(&file)?;
+        assert_eq!(inspect(&relay)?, (650_000, 1, 1, 1));
+        relay.store(&h, &[2; 200])?;
+        assert_eq!(inspect(&relay)?, (650_200, 2, 2, 0));
         Ok(())
     }
     #[test]

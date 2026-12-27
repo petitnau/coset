@@ -1,0 +1,14 @@
+[package]
+name = "coset-swift-cab"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "coset-swift-cab"
+path = "extract.rs"
+
+[dependencies]
+lzxd = "=0.2.7"
+
+[workspace]

@@ -1,30 +1,5 @@
 import AppKit
 
-/// One link per contributor to the text still present on a line. Clicks
-/// always point to a single immutable file revision, even inside a group.
-struct LineContribution {
-    let revision: Int
-    let author: ChangeAuthor
-    let recorded: Date?
-    let operation: String
-
-    init(_ row: JSON) {
-        revision = row.int("seq")
-        author = ChangeAuthor(row)
-        operation = row.str("operation")
-        recorded = (row["recorded"] as? Int).map { Date(timeIntervalSince1970: Double($0) / 1000) }
-    }
-
-    var title: String {
-        var text = "\(author.label) · #\(revision)"
-        if operation == "external" { text += " · External save" }
-        if operation == "restore" { text += " · Restored content" }
-        if operation == "accept" { text += " · Accepted suggestion" }
-        if let recorded { text += " · " + recorded.formatted(date: .abbreviated, time: .shortened) }
-        return text
-    }
-}
-
 /// Clipped to the viewport, independent of horizontal scrolling and soft
 /// wraps. Nothing is attached to NSTextStorage or the user's undo stack.
 final class LineAuthorRuler: NSRulerView, NSViewToolTipOwner {

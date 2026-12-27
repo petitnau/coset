@@ -114,7 +114,7 @@ def authors(tmp):
     # Whole-file imports and restores must be attributed to their initiator.
     external = "External save.\n"
     (a.path / "main.tex").write_text(expected + external)
-    a.request("flush")
+    r.import_reviewed(a, "main.tex")
     merged([a, b, c], expected + external)
     row = b.request("history", id=key)["revisions"][0]
     assert row["author"] == "ada" and row["operation"] == "external" and row["origin"] == "remote"
@@ -147,7 +147,7 @@ def save_cases(tmp, case):
     revised = original.replace("a group", "a finite group")
     paper = a.path / "main.tex"
     paper.write_text(original)
-    a.request("flush")
+    r.import_reviewed(a, "main.tex")
     merged([a, b], original)
     assert a.request("status")["sync"]["lastUpload"] is not None
     key = next(x["id"] for x in a.request("files")["files"] if x["path"] == "main.tex")
@@ -160,6 +160,9 @@ def save_cases(tmp, case):
     saved.write_text(revised + proof if case == "reloaded" else revised)
     saved.replace(paper)
     a.request("flush")
+    if case != "stale":
+        assert a.request("status")["sync"]["pending"] == 0
+        r.import_reviewed(a, "main.tex")
     if case == "offline":
         queued = a.request("status")["sync"]
         assert queued["pending"] == 1 and not queued["synced"]
@@ -176,12 +179,12 @@ def save_cases(tmp, case):
     assert len(status["reviews"]) == 1, "an older buffer removed a coauthor's proof"
     token = status["reviews"][0]["token"]
     assert status["reviews"][0]["id"] == key
-    merged([a, b], original + proof)
+    assert paper.read_text() == revised and r.public_file(b.path) == original + proof
     a.close()
     a = connect(paths[0])
     assert a.request("status")["reviews"][0]["token"] == token
-    candidate = a.request("review", id=key, review=token)
-    assert candidate["text"] == revised
+    candidate = a.request("compareExternal", id=key, review=token)
+    assert candidate["externalText"] == revised and candidate["live"] == original + proof
     reviewed = a.request("text", id=key)
     before = reviewed["seq"]
     rows = versions(a, key)
@@ -192,19 +195,20 @@ def save_cases(tmp, case):
     # Another writer keeps typing while A compares. No blind retry on a new basis.
     further = "A new observation.\n"
     edit(b, key, 0, further)
-    merged([a, b], further + original + proof)
+    r.wait_for(lambda: a.request("text", id=key)["text"] == further + original + proof)
+    assert paper.read_text() == revised
     start = original.index("group")
     proposal = dict(op="restore", id=key, seq=before, review=token, stamp=reviewed["stamp"],
                     edits=[dict(start=start, delete=0, text="finite ")])
     r.denied(a, **proposal)
-    assert a.request("review", id=key, review=token)["text"] == revised
+    assert a.request("compareExternal", id=key, review=token)["externalText"] == revised
     refreshed = a.request("text", id=key)
-    proposal.update(seq=refreshed["seq"], stamp=refreshed["stamp"])
+    proposal = dict(op="resolveExternal", id=key, review=token, version=candidate["version"],
+                    decision="apply", edits=proposal["edits"])
     edit_other = b.request("create", path="chapter.tex", text="Chapter two.",
                            seq=b.request("files")["seq"])
     r.wait_for(lambda: (a.path / "chapter.tex").exists(), msg="different file changed")
     assert a.request("files")["seq"] > refreshed["seq"]
-    proposal["edits"][0]["start"] += utf16(further)
     a.request(**proposal)
     a.request("flush")
     r.denied(a, **proposal)
@@ -213,7 +217,7 @@ def save_cases(tmp, case):
     merged([a, b, c], further + revised + proof)
     r.wait_for(lambda: (c.path / "chapter.tex").read_text() == "Chapter two.")
     assert c.request("text", id=edit_other["id"])["text"] == "Chapter two."
-    assert versions(a, key)[0][0]["origin"] == "restore"
+    assert versions(a, key)[0][0]["origin"] == "external"
     assert not c.request("status")["reviews"]
     assert not any(body == revised for _, body in versions(c, key))
     print("ok  Stale buffer held privately, restart, peer race, selective restore and late join", flush=True)
@@ -317,6 +321,10 @@ def grouped_edits(tmp):
     assert all(v["origin"] == "legacy" and v["recorded"] is None for v in rows)
     flat = [v["seq"] for group in rows for v in group.get("members", [group])]
     assert flat == list(reversed(states))
+    sessions = client.request("history", id=key, members=True, sessions=True)["revisions"]
+    assert [v["count"] for v in sessions] == [18, 1]
+    assert [v["seq"] for v in sessions[0]["members"]] == flat[:-1]
+    assert sessions[0]["started"] is None and "unchangedSince" not in sessions[0]
     for group in rows:
         preceding = client.request("history", id=key, before=group["first"], expanded=True)["revisions"]
         expected = [n for n in reversed(states) if n < group["first"]]
@@ -326,6 +334,75 @@ def grouped_edits(tmp):
         assert "members" not in row and "unchangedSince" not in row
     assert client.request("text", id=key)["seq"] == seq and paper.read_text() == states[seq]
     print("ok  Timed and undated undo cycles, equal-size replacements, 16 exact intermediate drafts", flush=True)
+
+
+def editing_sessions(tmp):
+    """Idle gaps, named checkpoints and expanded pages on the same saved bytes."""
+    r.ENV["COSET_HOME"] = str(tmp / "private")
+    folder = tmp / "draft"
+    folder.mkdir()
+    original = "A lemma.\n"
+    (folder / "main.tex").write_text(original)
+    c = r.Client(folder)
+    key = c.request("files")["files"][0]["id"]
+    db = Path(c.hello["state"]) / "replica.sqlite"
+    first = seq = c.request("text", id=key)["seq"]
+    ids = []
+    for i in range(232):
+        seq = c.request("edit", id=key, seq=seq, start=0, delete=0, text="x")["seq"]
+        ids.append(seq)
+        if i == 6:
+            version = c.request("timeline", expanded=True)["versions"][0]["version"]
+            c.request("nameVersion", version=version, name="Before a rewrite")
+            seq = c.request("text", id=key)["seq"]
+    c.request("flush")
+    c.close()
+    # Control the observation times in this disposable journal only.
+    epoch = 1_700_000_000_000
+    with closing(sqlite3.connect(db)) as conn, conn:
+        stamps = []
+        when = epoch
+        for i, index in enumerate(ids):
+            when += {2: 600_000, 4: 600_001, 12: 45_000, 109: 120_000}.get(i, 2000)
+            stamps.append((when, index))
+        conn.executemany("UPDATE event_info SET recorded=? WHERE seq=?", stamps)
+    c = r.Client(folder)
+    query = dict(id=key, sessions=True)
+    file = c.request("history", members=True, **query)["revisions"]
+    assert [v["count"] for v in file] == [225, 3, 4, 1], [(v["seq"], v["count"]) for v in file]
+    assert file[0]["started"] == stamps[7][0] and file[0]["recorded"] == stamps[-1][0]
+    assert file[0]["first"] == ids[7] and file[1]["seq"] == ids[6] and file[-1]["seq"] == first
+    members = file[0]["members"]
+    assert len(members) == 100
+    while len(members) < file[0]["count"]:
+        step = c.request("history", expanded=True, before=members[-1]["seq"], **query)
+        older = [v for v in step["revisions"] if v["seq"] >= file[0]["first"]]
+        assert older
+        members += older
+    assert [m["seq"] for m in members] == list(reversed(ids[7:]))
+    for i in (0, 98, 99, 100, 177, 224):
+        text = c.request("revision", id=key, revision=members[i]["seq"])["text"]
+        assert text == "x" * (232-i) + original
+    project = c.request("timeline", sessions=True)["versions"]
+    assert [v["count"] for v in project] == [225, 1, 3, 4, 1]
+    assert project[1]["kind"] == "named" and project[0]["started"] == stamps[7][0]
+    # The named milestone has its own metadata event. Its target and the
+    # following session's baseline must reconstruct the same paper.
+    for version in (project[0]["prior"], project[1]["version"]):
+        assert c.request("versionFile", id=key, version=version)["text"] == "x" * 7 + original
+    assert c.request("versionFile", id=key, version=project[0]["version"])["text"] == "x" * 232 + original
+    assert c.request("history", id=key)["revisions"][0]["count"] <= 100
+    assert c.request("history", **query)["revisions"][0]["count"] == 225
+    c.close()
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("DELETE FROM event_info")
+    c = r.Client(folder)
+    undated = c.request("history", **query)["revisions"]
+    assert [v["count"] for v in undated] == [225, 7, 1]
+    assert all(v["recorded"] is None and v["started"] is None for v in undated)
+    assert c.request("history", id=key)["revisions"][0]["count"] <= 100
+    c.close()
+    print("ok  Editing sessions, ten-minute boundary, named versions, cumulative comparison and 225 exact steps", flush=True)
 
 
 def history_during_typing(tmp):
@@ -460,6 +537,7 @@ if __name__ == "__main__":
     isolated(authors)
     isolated(local_history)
     isolated(grouped_edits)
+    isolated(editing_sessions)
     isolated(history_during_typing)
     isolated(damaged_history)
     if os.environ.get("COSET_TEST_OLD_HELPER"):

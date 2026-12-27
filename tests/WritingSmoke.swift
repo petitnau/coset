@@ -5,6 +5,7 @@ import Foundation
         lists()
         parameters()
         report()
+        passages()
         dependencies()
     }
 
@@ -171,6 +172,52 @@ import Foundation
         print(
             "PASS  All uses, duplicate and unresolved labels and citations, UTF-16 ranges, scope, editions and literal TeX"
         )
+    }
+
+    static func passages() {
+        let main = #"""
+        \newtheorem{result}{Claim}
+        \section{Finiteness}
+        \begin{result}[Compactness]\label{r}a\end{result}% boundary
+        \begin{proof}See \ref{r}.\end{proof} Also \ref{r}.
+        \begin{proof}[A separate proof]\ref{r}\end{proof}
+        \ref{unknown}\cite{key}\bibliography{articles}
+        """#
+        let files = ["main.tex", "articles.bib"].map { ProjectFile(["id": $0, "path": $0]) }
+        let cache = ReferenceIndex.Cache(useInstalled: false)
+        let index = cache.build(.init(master: "main.tex", files: files, sources: [
+            "main.tex": main, "articles.bib": "@book{key,title={A great book},author={Noether},year={1918}}",
+        ], proposals: [:]))
+        let report = ReferenceReport(index)
+        let numbers = ["r": "1.3"]
+        let key = ReferenceKey("r", citation: false)
+        let row = report.entries[key]!
+        precondition(row.title(key, numbers) == "Claim 1.3 (Compactness)")
+        precondition(row.uses.compactMap { $0.passage(numbers) } == [
+            "Proof of Claim 1.3 (Compactness)", "Finiteness", "Proof (A separate proof)",
+        ])
+        precondition(report.matching("compact 1.3", numbers: numbers) == [key])
+        precondition(report.matching("Noether 1918", numbers: numbers) == [ReferenceKey("key", citation: true)])
+        let tag = ReferenceKey("standalone", citation: false)
+        let article = ReferenceKey("article", citation: true)
+        func browse(_ extra: String) -> ReferenceReport {
+            ReferenceReport(cache.build(.init(master: "main.tex", files: files, sources: [
+                "main.tex": main + "\n\\label{standalone}\n" + extra,
+                "articles.bib": "@book{key,title={A great book}}\n@article{article,title={Untitled Article}}",
+            ], proposals: [:])))
+        }
+        let either = browse("% \\nocite{*}\n\\nocite{")
+        precondition(Set(either.matching("", numbers: [:], scope: .unused)) == [tag, article])
+        precondition(either.matching("article", numbers: [:], scope: .unused) == [article])
+        precondition(either.matching("", numbers: [:], scope: .issues) == [ReferenceKey("unknown", citation: false)])
+        let all = browse("\\nocite{*}")
+        precondition(all.matching("", numbers: [:], scope: .unused) == [tag])
+        precondition(all.bibliographyUses.count == 1 && all.bibliographyUses.first?.detail == "\\nocite{*}")
+        precondition(all.entries[ReferenceKey("*", citation: true)] == nil)
+        precondition(report.coversWarning("Reference 'unknown' on page 2 undefined on input line 8."))
+        precondition(!report.coversWarning("Citation 'unknown' on page 2 undefined on input line 8."))
+        precondition(!report.coversWarning("Reference 'generated' on page 2 undefined on input line 8."))
+        print("PASS  Printed theorem names, adjacent proofs, title and author lookup, scoped warning deduplication")
     }
 
     static func lists() {

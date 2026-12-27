@@ -1,5 +1,7 @@
 # Recover a Coset account
 
+This page describes the original v1 file. If you have enabled individual computers, follow [Device access](Devices.md) for v2 setup, removal and replacement. Your previous v1 files no longer authorize connections after setup.
+
 Coset 0.7 adds an optional recovery file. Create one **while you still have access** to your account. Earlier public releases cannot create or open these files.
 
 ## On the Mac you use now

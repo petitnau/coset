@@ -11,21 +11,22 @@ use coset_core::{
     paths::{file_type, Policy},
     File, Replica, Version,
 };
+use coset_files::{create_new, public_path, PrivateTempDir};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub enum Query {
     List {
         expanded: bool,
         named: bool,
+        sessions: bool,
         before: i64,
     },
     Files(Version),
+    ReviewPoint(Option<Version>),
     File(Version, String),
     Asset {
         version: Option<Version>,
@@ -33,6 +34,12 @@ pub enum Query {
         hash: String,
     },
     Export(Version),
+    ExportLocal,
+    Stage {
+        version: Option<Version>,
+        root: std::path::PathBuf,
+        extra: Vec<String>,
+    },
 }
 pub struct Request {
     shared: bool,
@@ -58,13 +65,25 @@ pub fn version(v: &Value) -> Result<Version> {
 
 impl Request {
     pub fn parse(folder: &Workspace, shared: bool, v: &Value) -> Result<Self> {
+        let current = v["op"] == "stagePaper" && v.get("version").is_none();
+        let shared = shared && v["op"] != "exportLocalCopy" && !current;
         let query = match v["op"].as_str() {
             Some("timeline") => Query::List {
                 expanded: v["expanded"].as_bool().unwrap_or(false),
                 named: v["named"].as_bool().unwrap_or(false),
+                sessions: v["sessions"].as_bool().unwrap_or(false),
                 before: v["before"].as_i64().unwrap_or(i64::MAX),
             },
             Some("versionFiles") => Query::Files(version(v)?),
+            Some("reviewPoint") => Query::ReviewPoint(if v.get("version").is_some() {
+                ensure!(
+                    v["generation"].is_string(),
+                    "Choose a review point from this history."
+                );
+                Some(version(v)?)
+            } else {
+                None
+            }),
             Some("versionFile") => Query::File(
                 version(v)?,
                 v["id"].as_str().context("Missing file ID")?.to_owned(),
@@ -92,6 +111,24 @@ impl Request {
                 }
             }
             Some("exportVersion") => Query::Export(version(v)?),
+            Some("exportLocalCopy") => Query::ExportLocal,
+            Some("stagePaper") => {
+                let extra: Vec<String> = v
+                    .get("extras")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?
+                    .unwrap_or_default();
+                ensure!(
+                    current || extra.is_empty(),
+                    "This version has no local extras."
+                );
+                Query::Stage {
+                    version: if current { None } else { Some(version(v)?) },
+                    root: folder.root.clone(),
+                    extra,
+                }
+            }
             _ => anyhow::bail!("Unknown history operation"),
         };
         let db = &folder.store;
@@ -142,7 +179,7 @@ impl Step {
     fn named(&self) -> bool {
         matches!(self.activity, Activity::Named(_))
     }
-    fn group(&self, next: &Self) -> bool {
+    fn group(&self, next: &Self, sessions: bool) -> bool {
         let Some((a, b)) = self.writer.as_ref().zip(next.writer.as_ref()) else {
             return false;
         };
@@ -150,10 +187,16 @@ impl Step {
             && next.activity == self.activity
             && self.uploader == next.uploader
             && (a.session == b.session || (a.username.is_some() && a.username == b.username))
-            && self
-                .received
-                .zip(next.received)
-                .is_some_and(|(a, b)| (0..=60_000).contains(&b.saturating_sub(a)))
+            && if sessions {
+                crate::history::same_session_time(self.received, next.received)
+                    || (self.received.is_none()
+                        && next.received.is_none()
+                        && a.session == b.session)
+            } else {
+                self.received
+                    .zip(next.received)
+                    .is_some_and(|(a, b)| (0..=60_000).contains(&b.saturating_sub(a)))
+            }
     }
     fn target(&self) -> &Version {
         match &self.activity {
@@ -278,6 +321,7 @@ impl Index {
         before: i64,
         expanded: bool,
         named: bool,
+        sessions: bool,
     ) -> Result<(Vec<Value>, bool)> {
         let mut end = self.steps.partition_point(|s| s.position < before);
         let mut list = Vec::new();
@@ -298,8 +342,8 @@ impl Index {
             // Keep the first project version and named versions separate.
             while !expanded
                 && start > 1
-                && end - start < 100
-                && self.steps[start - 1].group(&self.steps[start])
+                && (sessions || end - start < 100)
+                && self.steps[start - 1].group(&self.steps[start], sessions)
             {
                 start -= 1;
             }
@@ -330,9 +374,14 @@ impl Index {
                         Activity::Accepted => "accept",
                         Activity::Closed => "close",
                         Activity::Reopened => "reopen",
+                        Activity::Merge(_) => "merge",
                         _ => operation,
                     };
-                    (kind, None, paths)
+                    let name = match event {
+                        Activity::Merge(source) => Some(source),
+                        _ => None,
+                    };
+                    (kind, name, paths)
                 }
             };
             let mut row = json!({"seq":item.position,"first":self.steps[start].position, "count":end-start,
@@ -341,6 +390,9 @@ impl Index {
                 "session":item.writer.as_ref().and_then(Authorship::session_label),
                 "uploader":item.uploader,"paths":paths.iter().take(3).collect::<Vec<_>>(),
                 "fileCount":paths.len()});
+            if sessions {
+                row["started"] = json!(self.steps[start].received);
+            }
             if !item.named() && has_prior {
                 row["prior"] = json!(self.steps[start - 1].version);
             }
@@ -358,13 +410,15 @@ impl Index {
             Query::List {
                 expanded,
                 named,
+                sessions,
                 before,
             } => {
-                let (items, more) = self.list(policy, *before, *expanded, *named)?;
+                let (items, more) = self.list(policy, *before, *expanded, *named, *sessions)?;
                 json!({"versions":items,"more":more,"through":self.through,
                     "generation":self.generation,"shared":req.shared})
             }
             Query::Files(version) => json!({"files":self.manifest(version,policy)?}),
+            Query::ReviewPoint(previous) => self.review_point(previous.as_ref(), policy)?,
             Query::File(version, id) => {
                 let item = self
                     .manifest(version, policy)?
@@ -395,7 +449,33 @@ impl Index {
                     json!({"oversize":true})
                 }
             }
-            Query::Export(version) => {
+            Query::Stage {
+                version,
+                root,
+                extra,
+            } => {
+                let version = version.clone().unwrap_or_else(|| self.doc.version());
+                let files = self.manifest(&version, policy)?;
+                let dest = path
+                    .parent()
+                    .context("Missing private storage")?
+                    .join("Exports");
+                let info = export(&db, &dest, &files, &version, &mut self.doc)?;
+                let snapshot = Path::new(info["folder"].as_str().context("Missing snapshot.")?);
+                if let Err(e) = crate::paper::supplement(root, snapshot, extra, policy) {
+                    let _ = std::fs::remove_dir_all(snapshot);
+                    return Err(e);
+                }
+                info
+            }
+            Query::Export(_) | Query::ExportLocal => {
+                let local;
+                let version = if let Query::Export(version) = &req.query {
+                    version
+                } else {
+                    local = self.doc.version();
+                    &local
+                };
                 let files = self.manifest(version, policy)?;
                 let dest = path
                     .parent()
@@ -404,6 +484,59 @@ impl Index {
                 export(&db, &dest, &files, version, &mut self.doc)?
             }
         };
+        Ok(result)
+    }
+
+    // A named step can refer to an older version. The review boundary is the
+    // actual merged state at the receipt, never the named step's target.
+    fn review_point(&mut self, previous: Option<&Version>, policy: &Policy) -> Result<Value> {
+        let last = self
+            .steps
+            .iter()
+            .rev()
+            .find(|step| !step.version.is_empty())
+            .context("No confirmed version of this branch is available yet.")?;
+        let latest = last.version.clone();
+        let mut result = json!({"generation":self.generation, "through":self.through,
+            "seq":last.position, "version":latest, "received":last.received, "files":[]});
+        let Some(previous) = previous else {
+            return Ok(result);
+        };
+        let mut before = self
+            .manifest(previous, policy)?
+            .into_iter()
+            .map(|file| (file.id.clone(), file))
+            .collect::<BTreeMap<_, _>>();
+        let mut rows = vec![];
+        for file in self.manifest(&latest, policy)? {
+            let old = before.remove(&file.id);
+            if old.as_ref() == Some(&file) {
+                continue;
+            }
+            // Content identity outlives the event stamp. Typing followed
+            // by deleting the same sentence must disappear from this view.
+            let content = match &old {
+                Some(earlier) if earlier.is_text() && file.is_text() => {
+                    self.doc.text_at(&file.id, previous)? != self.doc.text_at(&file.id, &latest)?
+                }
+                Some(earlier) => {
+                    earlier.blob != file.blob || earlier.alternatives != file.alternatives
+                }
+                None => true,
+            };
+            if !content
+                && old.as_ref().is_some_and(|earlier| {
+                    earlier.path == file.path && earlier.conflicted == file.conflicted
+                })
+            {
+                continue;
+            }
+            rows.push(json!({"before":old, "after":file, "content":content}));
+        }
+        for file in before.values() {
+            rows.push(json!({"before":file, "after":null,"content":true}));
+        }
+        result["files"] = Value::Array(rows);
         Ok(result)
     }
 }
@@ -467,10 +600,7 @@ fn export(
     mkdir_private(destination)?;
     // A brand new folder every time. Never target a user-supplied path, open
     // an existing file for writing, or expose a partial export as a success.
-    let folder = tempfile::Builder::new()
-        .prefix("Coset version ")
-        .tempdir_in(destination)?;
-    mkdir_private(folder.path())?;
+    let folder = PrivateTempDir::new(destination, "Coset version ")?;
     for f in files {
         let data = if let Some(hash) = &f.blob {
             asset(db, hash).with_context(|| format!("Cannot save {}", f.path))?
@@ -483,16 +613,13 @@ fn export(
             text.into_bytes()
         };
         let path = target(folder.path(), &f.path, true)?;
-        let mut writer = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
+        let mut writer = create_new(&path, false)?;
         writer.write_all(&data)?;
         writer.sync_all()?;
     }
-    Ok(json!({"folder":folder.keep(),"count":files.len()}))
+    let path = public_path(folder.path())?;
+    folder.keep();
+    Ok(json!({"folder":path,"count":files.len()}))
 }
 
 #[cfg(test)]
@@ -520,6 +647,7 @@ mod tests {
             query: Query::List {
                 expanded: false,
                 named: false,
+                sessions: true,
                 before: i64::MAX,
             },
         };

@@ -2,7 +2,7 @@ import Foundation
 
 /// One session per open document. The preview, authoritative build, and
 /// cache preparation have separate serial queues and private workspaces.
-/// Submissions supersede older pending snapshots. UI callbacks use main.
+/// Submissions supersede older pending snapshots. UI callbacks default to the main queue.
 public final class Typesetter {
     private struct Request {
         let id: Int
@@ -17,6 +17,8 @@ public final class Typesetter {
     private let warming = DispatchQueue(label: "studio.coset.warm", qos: .utility)
     private let intermediateMap = DispatchSemaphore(value: 1)
     private let compiler: Compiler
+    private let delivery: DispatchQueue
+    private let warmPreviews: Bool
     private let pages: LivePages?
     public var folder: URL { compiler.folder }
 
@@ -47,11 +49,14 @@ public final class Typesetter {
     private var focus: TypesetFocus?
     private var pendingFocus: DispatchWorkItem?
 
-    // Main-queue only.
+    // Owned by the serial delivery queue (the main queue on macOS).
     private var lastPublished = -Double.infinity
     private var lastID = 0
 
-    public init(pageEngine: URL? = nil, assetDigest: @escaping (Data) -> String = BuildInput.digest) {
+    public init(pageEngine: URL? = nil, delivery: DispatchQueue = .main, warmPreviews: Bool = true,
+                assetDigest: @escaping (Data) -> String = BuildInput.digest) {
+        self.delivery = delivery
+        self.warmPreviews = warmPreviews
         compiler = Compiler(digest: assetDigest)
         pages = LivePages(pageEngine)
     }
@@ -78,7 +83,7 @@ public final class Typesetter {
         // Use the time before the host submits its settled snapshot to
         // prepare the full, navigable PDF. Start only after a real edit.
         // A whole-document pass still checks all input bytes before reuse.
-        if pages.available != nil && !pages.canFinishDocument && !ProcessInfo.processInfo.isLowPowerModeEnabled {
+        if pages.available != nil && !pages.canFinishDocument && !Tool.savingPower {
             let ticket = lock.withLock { () -> Int? in
                 guard !closed, prefetchedFor != wanted else { return nil }
                 prefetchedFor = wanted
@@ -206,7 +211,7 @@ public final class Typesetter {
     }
 
     private func deliver(_ result: TypesetResult, for request: Request, verified: Bool = false) {
-        DispatchQueue.main.async { [weak self] in
+        delivery.async { [weak self] in
             guard let self, self.sameProject(request), request.id >= self.lastID else { return }
             // Avoid starvation during continuous typing. Outdated diagnostics
             // and verification results must never replace a newer snapshot.
@@ -236,7 +241,7 @@ public final class Typesetter {
             self.cache = nil
             pages?.reset()
         }
-        let next = request.burst && !ProcessInfo.processInfo.isLowPowerModeEnabled
+        let next = request.burst && !Tool.savingPower
             && pages?.preparingOrReady != true ? focus : nil
         var deferred: SyncTeXIndex.Snapshot?
         if let cache,
@@ -293,7 +298,7 @@ public final class Typesetter {
             let input = request.input
             let result = self.compiler.build(input) { self.canFinish(request) }
             self.deliver(result, for: request)
-            guard self.sameProject(request), let pdf = result.pdf,
+            guard self.warmPreviews, self.sameProject(request), let pdf = result.pdf,
                 let warnings = FastPreview.allowedWarnings(result.problems),
                 FastPreview.canAttempt(input)
             else { return }
@@ -413,7 +418,7 @@ public final class Typesetter {
             if info[name] == nil { info[name] = String(line[line.index(after: colon)...]) }
         }
         let result = info
-        DispatchQueue.main.async { completion(result) }
+        delivery.async { completion(result) }
     }
 
     public func close(_ completion: @escaping () -> Void = {}) {
@@ -436,7 +441,7 @@ public final class Typesetter {
                 try? FileManager.default.removeItem(at: self.folder)
                 self.warming.async {
                     self.preview.async {
-                        let done = { DispatchQueue.main.async { completion() } }
+                        let done = { self.delivery.async { completion() } }
                         if let pages = self.pages { pages.drain(done) } else { done() }
                     }
                 }

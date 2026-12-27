@@ -294,8 +294,33 @@ final class ReviewDrawing {
 }
 
 extension SourceView {
+    // The marker is part of the existing number gutter, even for an
+    // insertion at EOF or an empty selection with nothing to underline.
+    func reviewMarker(for index: Int) -> NSRect? {
+        guard starts.indices.contains(index), let line = position(starts[index]) else { return nil }
+        return NSRect(x: textContainerOrigin.x - 14, y: line.midY - 8, width: 14, height: 16)
+    }
+
+    func openReviewMarker(at point: NSPoint) -> Bool {
+        guard let p = project, p.activeID == fileID, point.x < textContainerOrigin.x else { return false }
+        let visible = visibleLines()
+        let hits = p.suggestions.filter { row in
+            guard p.showsMarker(row), row.anchor.file == fileID, let range = p.displayedRange(row) else { return false }
+            let index = self.row(containing: range.location)
+            return visible.contains(index) && reviewMarker(for: index)?.contains(point) == true
+        }
+        guard let first = hits.first else { return false }
+        if let unopened = hits.first(where: { !p.discussionOpen($0.id) }) {
+            p.showSuggestion(unopened)
+        } else {
+            let item = hits.first { $0.id == p.currentSuggestion?.id } ?? first
+            p.dismissDiscussion(.thread(item.id))
+        }
+        return true
+    }
+
     func reviewHit(at point: NSPoint) -> Suggestion? {
-        guard let p = project, p.reviewView == .suggestions, p.activeID == fileID else { return nil }
+        guard let p = project, p.activeID == fileID else { return nil }
         if let id = reviewDrawing.hitDeletion(point) { return p.suggestions.first { $0.id == id } }
         guard let lm = layoutManager, let tc = textContainer, lm.numberOfGlyphs > 0 else { return nil }
         let local = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
@@ -305,13 +330,13 @@ extension SourceView {
         else { return nil }
         let at = lm.characterIndexForGlyph(at: i)
         return p.suggestions.first { row in
-            guard row.pending, row.anchor.file == fileID, let r = p.displayedRange(row) else { return false }
+            guard p.showsMarker(row), row.anchor.file == fileID, let r = p.displayedRange(row) else { return false }
             return NSLocationInRange(at, r) || (r.length == 0 && r.location == at)
         }
     }
 
     func drawSuggestions(in rect: NSRect, layout lm: NSLayoutManager, container: NSTextContainer) {
-        guard let p = project, p.activeID == fileID, p.reviewView == .suggestions else { return }
+        guard let p = project, p.activeID == fileID else { return }
         var focus: String?
         if case .thread(let id) = p.suggestionPanel { focus = id }
         let offset = textContainerOrigin
@@ -340,17 +365,32 @@ extension SourceView {
                 }
             }
         }
-        for row in p.suggestions where row.pending && row.anchor.file == fileID {
+        var icons = [Int: (active: Bool, count: Int)]()
+        let lines = visibleLines()
+        for row in p.suggestions where p.showsMarker(row) && row.anchor.file == fileID {
             guard let area = p.displayedRange(row) else { continue }
+            let line = self.row(containing: area.location)
+            if lines.contains(line) {
+                let prior = icons[line] ?? (false, 0)
+                icons[line] = (prior.0 || p.discussionOpen(row.id), prior.1 + 1)
+            }
             if row.isComment || p.isContested(row) {
                 paint(area, .systemOrange, row.id == focus, true)
             } else if !row.diverged, area.length > 0 {
                 paint(area, row.note.ink, row.id == focus, false)
             }
         }
-        if case .comment(let draft) = p.suggestionPanel, draft.anchor.file == fileID,
-            let range = draft.anchor.range(in: p)
-        {
+        for (index, item) in icons {
+            guard let box = reviewMarker(for: index), box.intersects(rect) else { continue }
+            let glyph = item.count > 1 ? "bubble.left.and.bubble.right" : "bubble.left"
+            let symbol = NSImage(systemSymbolName: glyph + (item.active ? ".fill" : ""), accessibilityDescription: nil)
+            symbol?.withSymbolConfiguration(.init(paletteColors: [.controlAccentColor]))?.draw(
+                in: box.insetBy(dx: 1.5, dy: 3), from: .zero, operation: .sourceOver, fraction: 1,
+                respectFlipped: true, hints: nil)
+        }
+        for panel in p.openDiscussions {
+            guard case .comment(let draft) = panel, draft.anchor.file == fileID,
+                let range = draft.anchor.range(in: p) else { continue }
             paint(p.activeReview?.range(range, toOriginal: false) ?? range, .systemOrange, true, true)
         }
         reviewDrawing.draw(rect, focus: focus)

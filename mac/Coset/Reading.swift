@@ -62,6 +62,8 @@ final class ReadingCoordinator {
     private var hiddenPDF: (PaperView.Reading, PaperView.Spot?, ReadingPin?)?
     private var hiddenSource: (String, AnchorPair, CGFloat)?
     private(set) var leader: Side?
+    // Relative to the pane, independent of the current file, page, zoom or scroll gesture.
+    private(set) var followFraction: CGFloat = 0.5
     private var sourceObserver: ReadingObserver?
     private var paperObserver: ReadingObserver?
     private weak var queuedPaper: PaperView?
@@ -96,8 +98,9 @@ final class ReadingCoordinator {
         hiddenPDF = nil
         hiddenSource = nil
         leader = nil
+        followFraction = 0.5
         project?.preview?.pin = nil
-        if project?.holdingPDF == true { project?.holdingPDF = false }
+        if let p = project { p.linkScrolling = p.defaults.bool(forKey: p.linkScrollingKey) }
     }
     func close() {
         cancel()
@@ -109,26 +112,14 @@ final class ReadingCoordinator {
     func toggleLink() {
         guard let p = project else { return }
         cancel()
-        p.linkScrolling.toggle()
-        p.defaults.set(p.linkScrolling, forKey: p.projectKey + ".linkScrolling")
         leader = nil
-    }
-
-    func toggleHold() {
-        guard let p = project else { return }
-        cancel()
-        if p.holdingPDF {
-            p.holdingPDF = false
-            if p.layout == .paper {
-                p.layout = .split
-                whenReady(source: true) { coordinator, _ in coordinator.toPDF(writing: true) }
-            } else {
-                toPDF(writing: true)
-            }
-        } else {
-            if p.layout == .source { p.layout = .split }
+        p.linkScrolling.toggle()
+        p.defaults.set(p.linkScrolling, forKey: p.linkScrollingKey)
+        if !p.linkScrolling {
             if let pdf = p.preview { pdf.pin = bookmark(pdf) }
-            p.holdingPDF = true
+            followFraction = 0.5
+        } else if linked, p.lastPDF != nil {
+            toPDF(writing: true)
         }
     }
 
@@ -228,14 +219,14 @@ final class ReadingCoordinator {
                         file: file, offset: offset, fraction: fraction,
                         definition: definition, writing: writing)
                 }
-            } else {
+            } else if !writing {
                 p.notify("Typeset successfully to locate this passage in the PDF.")
             }
             return
         }
         let index = map.index
         guard let line = index.line(path, at: offset), let range = index.range(path, line: line) else {
-            p.notify("This file has no matching typeset location.")
+            if !writing { p.notify("This file has no matching typeset location.") }
             return
         }
         let progress = Double(offset - range.location) / Double(max(range.length, 1))
@@ -259,11 +250,18 @@ final class ReadingCoordinator {
             }
         }
         guard let hit else {
-            p.notify(
-                definition ? "No unique typeset statement for this label." : "No typeset location for this line.")
+            if !writing {
+                p.notify(definition ? "No unique typeset statement for this label." : "No typeset location for this line.")
+            }
             return
         }
-        if definition { p.holdingPDF = true }
+        // Consult a definition independently without changing the project's saved preference.
+        if definition && p.linkScrolling {
+            p.linkScrolling = false
+            followFraction = 0.5
+        } else if p.linkScrolling && !writing {
+            followFraction = height
+        }
         leader = definition ? .pdf : .source
         moving = true
         restoreHiddenPDF(pdf)
@@ -300,6 +298,7 @@ final class ReadingCoordinator {
             coordinator.moving = true
             editor.layoutManager?.ensureLayout(for: editor.textContainer!)
             editor.place(.init(offset: offset, fraction: fraction), select: true)
+            if p.linkScrolling { coordinator.followFraction = fraction }
             coordinator.moving = false
         }
     }
@@ -395,7 +394,7 @@ final class ReadingCoordinator {
         }
         // Use the actual visible line and its height, not a page number.
         // At a page gap the nearest printed line may be on either page.
-        for fraction in [0.5, 0.35, 0.65, 0.2, 0.8] {
+        for fraction in [followFraction, 0.5, 0.35, 0.65, 0.2, 0.8] {
             guard let spot = pdf.spot(at: fraction),
                 let hit = map.index.reverse(page: spot.page, x: nil, y: spot.y, within: clip.bounds.height * 0.24)
             else { continue }
@@ -425,7 +424,7 @@ final class ReadingCoordinator {
         guard let p = project, let map = next.map, map.build.context == ReadingBuild.Context(p),
             front.map?.build.context == map.build.context
         else { return }
-        if p.linkScrolling && !p.holdingPDF && leader == .source && p.layout == .split,
+        if linked && leader == .source,
             map.build.matches(p), let editor = p.editor, let path = p.active?.path,
             front.pin?.file == editor.fileID, let pin = front.pin,
             let range = p.resolve(editor.fileID, pin.mark), range.length > 0,
@@ -444,7 +443,7 @@ final class ReadingCoordinator {
 
     private var linked: Bool {
         guard let p = project else { return false }
-        return p.linkScrolling && !p.holdingPDF && p.layout == .split && p.active?.isSource == true
+        return p.linkScrolling && p.layout == .split && p.active?.isSource == true
     }
 
     /// Explicit wheel, scroller, page and Vim input are the only sources of
@@ -538,39 +537,7 @@ final class ReadingCoordinator {
         }
     }
 
-    // TextKit usually counts down the page. PDFKit can count up. Reflect
-    // each axis about its own centre before comparing the order of the
-    // passages, then reflect the destination back. Keep offscreen points
-    // intact so they can still bracket a gap.
-    static func interpolate(_ points: [(CGFloat, CGFloat)], in source: Viewport, other target: Viewport)
-        -> (CGFloat, CGFloat)?
-    {
-        func reflect(_ y: CGFloat, _ view: Viewport) -> CGFloat {
-            view.flipped ? y : view.rect.midY * 2 - y
-        }
-        let rows = points.map { (reflect($0.0, source), reflect($0.1, target)) }
-        guard let (y, fraction) = interpolate(rows, in: source.rect, other: target.rect) else { return nil }
-        return (reflect(y, target), fraction)
-    }
 
-    // Interpolate *between real adjacent correspondences* through a figure
-    // or comment. If ordering reverses (a float) use one visible match.
-    static func interpolate(_ points: [(CGFloat, CGFloat)], in rect: CGRect, other: CGRect)
-        -> (CGFloat, CGFloat)?
-    {
-        let sorted = points.sorted { $0.0 < $1.0 }
-        let mid = rect.midY
-        if let lower = sorted.last(where: { $0.0 <= mid }), let upper = sorted.first(where: { $0.0 > mid }),
-            upper.0 > lower.0, upper.1 >= lower.1, upper.1 - lower.1 < 3 * other.height
-        {
-            let weight = (mid - lower.0) / (upper.0 - lower.0)
-            return (lower.1 + weight * (upper.1 - lower.1), 0.5)
-        }
-        guard let pair = sorted.min(by: { abs($0.0 - mid) < abs($1.0 - mid) }),
-            rect.minY...rect.maxY ~= pair.0
-        else { return nil }
-        return (pair.1, Viewport(rect, flipped: true).fraction(pair.0))
-    }
 }
 
 /// NSScrollView can consume wheel and scrollbar events before either

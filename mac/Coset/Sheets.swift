@@ -10,11 +10,12 @@ struct SheetContent: View {
             case .addLabel:
                 if let draft = p.labelDraft { ReferenceLabelSheet(p: p, draft: draft) }
             case .share: SharePanel(p: p)
+            case .replaceProject: ReplacementPanel(project: p)
             case .log: BuildLog(p: p)
             case .git: GitReview(p: p, git: p.git)
             case .branches:
-                if let comparison = p.branchComparison {
-                    BranchComparisonPanel(p: p, review: comparison)
+                if let review = p.branchMerge {
+                    BranchMergePanel(p: p, review: review)
                 } else {
                     LiveBranchPanel(p: p, git: p.git)
                 }
@@ -25,6 +26,10 @@ struct SheetContent: View {
                 if let browser = p.historyBrowser { FileHistoryPanel(p: p, history: browser) }
             case .projectHistory:
                 if let timeline = p.timeline { ProjectHistoryPanel(p: p, history: timeline) }
+            case .catchUp:
+                if let browser = p.catchUp { CatchUpPanel(p: p, review: browser) }
+            case .external:
+                if let browser = p.externalReview { ExternalReviewPanel(p: p, review: browser) }
             }
             if !p.issue.isEmpty {
                 HStack {
@@ -166,57 +171,68 @@ struct BuildLog: View {
 
 struct SettingsSheet: View {
     @ObservedObject var p: Project
+    @State private var main: String
+    @State private var automatic: Bool
+    @State private var linked: Bool
+    @State private var bibliography: Bool
+    private let originalMain: String
+    private let originalBib: Bool
+    private let branch: String
+    init(p: Project) {
+        self.p = p
+        branch = p.liveID
+        _main = State(initialValue: p.masterID)
+        _automatic = State(initialValue: p.live)
+        _linked = State(initialValue: p.linkScrolling)
+        _bibliography = State(initialValue: p.automaticBibTeX)
+        originalMain = p.masterID
+        originalBib = p.automaticBibTeX
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PanelHeading(icon: "gearshape", title: "Settings", detail: p.name)
-            Rule()
-            Subheading("Editor")
+        VStack(spacing: 0) {
             HStack {
-                Text("Text size")
-                Spacer()
-                Text("\(Int(p.fontSize)) pt").monospacedDigit()
-                Stepper("", value: $p.fontSize, in: 10...26, step: 1).labelsHidden()
-                    .onChange(of: p.fontSize) { _, n in p.defaults.set(n, forKey: "editor.fontSize") }
-            }
-            Toggle("Show line numbers", isOn: $p.lineNumbers)
-                .onChange(of: p.lineNumbers) { _, v in p.defaults.set(v, forKey: "editor.lines") }
-            Toggle("Wrap long lines", isOn: $p.softWrap)
-                .onChange(of: p.softWrap) { _, v in p.defaults.set(v, forKey: "editor.wrap") }
-            Toggle("Suggest commands and environments as I type", isOn: $p.automaticCommands)
-                .help(
-                    "Use Edit → Complete (⌃⌥Space) any time. References and citations still appear automatically."
-                )
-                .onChange(of: p.automaticCommands) { _, v in p.defaults.set(v, forKey: "editor.automaticCommands") }
-            Toggle("Update the matching \\end when I rename \\begin", isOn: $p.linkEnvironments)
-                .help("Keep the ending in sync when you edit a matched environment name in this file.")
-                .onChange(of: p.linkEnvironments) { _, v in p.defaults.set(v, forKey: "editor.linkEnvironments") }
-            Toggle("Continue LaTeX lists on Return", isOn: $p.continueLists)
-                .help("Add an item in itemize, enumerate or description. Shift–Return starts a plain line.")
-                .onChange(of: p.continueLists) { _, v in p.defaults.set(v, forKey: "editor.continueLists") }
-            VimControls()
-            Rule()
-            Subheading("Typesetting")
-            if p.master != nil {
-                Picker(
-                    "Main document",
-                    selection: Binding(get: { p.masterID }, set: { if let f = p.file($0) { p.setMaster(f) } })
-                ) {
-                    ForEach(p.files.filter(\.isTeX)) { f in Text(f.path).tag(f.id) }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Project Settings").font(.title3.bold())
+                    Text(verbatim: p.name + (p.liveBranches.count > 1 ? " · " + p.liveName : ""))
+                        .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 }
-            }
-            Toggle("Live typesetting", isOn: Binding(get: { p.live }, set: { _ in p.toggleLive() }))
-            Text(
-                "⌘-click the source or PDF to jump between them. ⌘↩ runs a clean build with the MacTeX installation on this Mac."
-            )
-            .font(.callout).foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
-            UpdateOptions()
-            Rule()
+                Spacer()
+            }.padding(.horizontal, 22).padding(.top, 18)
+            Form {
+                if p.files.contains(where: \.isTeX) {
+                    Section(p.shared ? "Shared on this branch" : "This branch") {
+                    Picker("Main document", selection: $main) {
+                        if p.file(main) == nil { Text("Choose…").tag(main) }
+                        ForEach(p.files.filter(\.isTeX)) { file in Text(verbatim: file.path).tag(file.id) }
+                    }
+                    Toggle("Run BibTeX automatically", isOn: $bibliography)
+                    }.disabled(p.reviewer || p.checkoutBlocked)
+                }
+                Section("On This Mac") {
+                    Toggle("Typeset automatically", isOn: $automatic)
+                    Toggle(ReadingUI.linkSetting, isOn: $linked)
+                }
+            }.formStyle(.grouped).frame(height: 265)
             HStack {
                 Button("Show Recovered Files") { p.showRecovery() }
                 Spacer()
-                Button("Done") { p.sheet = nil }.keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(24).frame(width: 425)
+                Button("Cancel") { p.sheet = nil }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    p.sheet = nil
+                    if p.linkScrolling != linked { p.reading.toggleLink() }
+                    if p.live != automatic { p.toggleLive() }
+                    if main != originalMain || bibliography != originalBib, let file = p.file(main) {
+                        guard originalMain == p.masterID && originalBib == p.automaticBibTeX else {
+                            p.notify("Project settings changed. Open them again to review.")
+                            return
+                        }
+                        p.setMaster(file, automatic: bibliography)
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(branch != p.liveID || p.switchingBranch ||
+                    (p.files.contains(where: \.isTeX) && p.file(main)?.isTeX != true))
+            }.padding(.horizontal, 20).padding(.bottom, 18)
+        }.frame(width: 472)
     }
 }

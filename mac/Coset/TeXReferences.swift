@@ -111,9 +111,28 @@ struct TeXReferences {
         var header: NSRange
     }
     private(set) var sites: [Site] = []
-    private(set) var theorems: [String: String] = [:]
+    // An unnumbered statement still has a printed name in the outline.
+    // It must never offer a new label or inherit the preceding counter.
+    struct Theorem: Equatable {
+        let title: String
+        let numbered: Bool
+        var labelKind: String? { numbered && !title.isEmpty ? title : nil }
+    }
+    private(set) var theorems: [String: Theorem] = [:]
     private(set) var text: String
     private(set) var labels: [Label] = []
+    // Record structure during the normal TeX scan. Comments, command definitions
+    // and literal environments obey the same rules as reference completion.
+    enum OutlineItem {
+        case heading(String, String, Int)
+        case bibliography(Int)
+        case environment(String, String, Int, label: String?)
+        case input(String)
+    }
+    private(set) var structure = [OutlineItem]()
+    // UTF-16 starts for matching a use to a real enclosing statement, even
+    // when several environments occupy the same source line.
+    private(set) var structureOffsets = [Int: Int]()
     private(set) var includes: [String] = []
     private(set) var bibliographies: [String] = []
     private(set) var bibItems: [Label] = []
@@ -124,6 +143,7 @@ struct TeXReferences {
         let name: String
         let opening: Bool
         var start: Int
+        var length = 0
     }
     private(set) var environments = [Environment]()
     private(set) var ignored = [NSRange]()
@@ -286,6 +306,9 @@ struct TeXReferences {
             for j in environments.indices where environments[j].start > old.token.location {
                 result.environments[j].start += delta
             }
+            for (index, position) in structureOffsets where position > old.token.location {
+                result.structureOffsets[index] = position + delta
+            }
             for j in listItems.indices where listItems[j].start > old.token.location {
                 result.listItems[j].start += delta
             }
@@ -321,6 +344,7 @@ struct TeXReferences {
         var i = 0
         var frames: [Frame] = []
         var heading: (kind: String, title: String)?
+        var literalTitles = [String: String]()
         var pendingHeading: Site?
         var literal: String?
         var literalStart = 0
@@ -341,6 +365,11 @@ struct TeXReferences {
             var j = a
             while j < n && !Self.newline(u[j]) { j += 1 }
             return j
+        }
+        func afterComments(_ from: Int) -> Int {
+            var next = skip(from)
+            while next < n && u[next] == 37 { next = skip(throughLine(next)) }
+            return next
         }
         func advance(_ until: Int) {
             while i < until {
@@ -589,6 +618,15 @@ struct TeXReferences {
                 declarations.read(
                     name, after: j, line: line, units: u, nested: packageDepth != 0,
                     library: library, conditions: active.map(\.value))
+                // An entire heading may be a literal zero-argument command.
+                // Keep anything ambiguous or computed in its source spelling.
+                if !package && (name == "newcommand" || name == "renewcommand"),
+                    let command = group(j), command.value.hasPrefix("\\")
+                {
+                    if let body = group(command.next), !body.value.contains(where: { "\\{}%#$".contains($0) }) {
+                        literalTitles[command.value] = compact(body.value)
+                    } else { literalTitles[command.value] = nil }
+                }
                 if !package, let end = TeXDeclarations.templateEnd(name, after: j, units: u) {
                     ignored.append(NSRange(location: i, length: end - i))
                     advance(end)
@@ -616,8 +654,7 @@ struct TeXReferences {
                 if let env = group(j), plain(env.value),
                     let title = group(group(env.next, optional: true)?.next ?? env.next)
                 {
-                    // An empty name explicitly marks an unnumbered theorem.
-                    theorems[env.value] = starred ? "" : compact(title.value)
+                    theorems[env.value] = Theorem(title: compact(title.value), numbered: !starred)
                     j = title.next
                 }
             case "bibitem":
@@ -631,8 +668,11 @@ struct TeXReferences {
                             range: NSRange(location: g.next - 1 - length, length: length), citation: true))
                     j = g.next
                 }
+            case "printbibliography":
+                if !package { structure.append(.bibliography(line)) }
             case "bibliography", "nobibliography", "addbibresource", "addglobalbib", "addsectionbib":
                 if let g = group(group(j, optional: true)?.next ?? j) {
+                    if name == "bibliography" && !package { structure.append(.bibliography(line)) }
                     // Bibliographies often wrap long lists with TeX
                     // comments after each comma. Keep only literal paths.
                     let names = g.value.split(whereSeparator: \.isNewline)
@@ -649,13 +689,18 @@ struct TeXReferences {
             case "input", "include", "subfile":
                 guard packageDepth == 0 else { break }
                 if let g = group(j), plain(g.value) {
-                    includes.append(g.value.trimmingCharacters(in: .whitespaces))
+                    let path = g.value.trimmingCharacters(in: .whitespaces)
+                    includes.append(path)
+                    structure.append(.input(path))
                     j = g.next
                 } else if name == "input" {
                     let a = skip(j)
                     var b = a
                     while b < n && !Self.space(u[b]) && ![37, 92, 123, 125].contains(u[b]) { b += 1 }
-                    if b > a, plain(string(a, b)) { includes.append(string(a, b)) }
+                    if b > a, plain(string(a, b)) {
+                        includes.append(string(a, b))
+                        structure.append(.input(string(a, b)))
+                    }
                 }
             case "begin", "end":
                 guard let g = group(j), plain(g.value) else { break }
@@ -665,7 +710,7 @@ struct TeXReferences {
                     if name == "begin", TeXPairs.literal.contains(env) { literal = env }
                     break
                 }
-                environments.append(Environment(name: env, opening: name == "begin", start: i))
+                environments.append(Environment(name: env, opening: name == "begin", start: i, length: j - i))
                 if name == "end" {
                     if env == "document" {
                         if j < n { ignored.append(NSRange(location: j, length: n - j)) }
@@ -681,13 +726,28 @@ struct TeXReferences {
                     literal = env
                 } else {
                     let kind = Self.wrappers.contains(env) ? nil : Self.kind(env)
-                    let option = group(j, optional: true)
+                    let next = afterComments(j)
+                    let option = group(next, optional: true)
                     metadataEnd = max(metadataEnd, option?.next ?? 0)
                     let title =
                         ["Figure", "Table", "Equation", "Enumerate", "Itemize"].contains(kind ?? "")
                         ? "" : compact(option?.value ?? "")
                     let end = option?.next ?? j
-                    let next = skip(j)
+                    if env == "thebibliography" {
+                        structure.append(.bibliography(line))
+                    } else if env != "document" {
+                        // Only associate an immediate label. A label farther down
+                        // could belong to an equation or list item in the body.
+                        let at = option == nil ? next : afterComments(end)
+                        var label: String?
+                        if at + 6 < n && u[at] == 92 && string(at, at + 6) == "\\label",
+                            let key = group(at + 6), plain(key.value), key.value.utf16.count <= 512
+                        {
+                            label = key.value
+                        }
+                        structureOffsets[structure.count] = i
+                        structure.append(.environment(env, title, line, label: label))
+                    }
                     let malformed = next < n && u[next] == 91 && option == nil
                     frames.append(
                         Frame(
@@ -764,6 +824,10 @@ struct TeXReferences {
                     metadataEnd = max(metadataEnd, title.next)
                     if let pendingHeading { sites.append(pendingHeading) }
                     let value = compact(title.value.components(separatedBy: "\\label").first ?? "")
+                    if !value.isEmpty {
+                        structureOffsets[structure.count] = i
+                        structure.append(.heading(name, literalTitles[value] ?? value, line))
+                    }
                     heading = (Self.kind(name), value)
                     pendingHeading =
                         starred || value.isEmpty || name == "paragraph"

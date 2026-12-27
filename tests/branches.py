@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Live drafts share one encrypted project, never a working tree or HEAD."""
 import os
+import shutil
 import sqlite3
+import subprocess
 from base64 import urlsafe_b64decode
 from contextlib import closing
 from pathlib import Path
@@ -55,6 +57,62 @@ def repository(a, initial="main"):
     return git(a.path, "rev-parse", "HEAD")
 
 
+def moved_while_paused(tmp):
+    """Rebind only the actual directory, preserving both sides of an outside save."""
+    r.ENV["COSET_HOME"] = str(tmp / "private")
+    old, peer, moved, duplicate = (tmp / name for name in ("Old", "Peer", "Moved", "Copy"))
+    old.mkdir()
+    peer.mkdir()
+    db = tmp / "relay.sqlite"
+    r.relay(db)
+    _, access = r.fixture(db)
+    a = Writer(connect(old, access["a"]))
+    b = Writer(connect(peer, access["b"]))
+    original = "The field is quiet."
+    merged([a, b], original)
+    key = a.request("files")["files"][0]["id"]
+    a.request("createBranch", name="proof")
+    r.wait_for(lambda: "proof" in b.branches())
+    b.choose("proof")
+    merged([a, b], original)
+    a.request("pause")
+    edit(a, key, 0, "Offline. ")
+    assert a.request("status")["sync"]["pending"] > 0
+    outside = "A private replacement."
+    (old / "main.tex").write_text(outside)
+    pending = a.request("flush")["reviews"][0]
+    a.client.close()
+    old.rename(moved)
+    shutil.copytree(moved, duplicate)
+    edit(b, key, utf16(original), " Later.")
+    assert r.public_file(peer) == original + " Later."
+    def relink(to):
+        return subprocess.run([r.EXE, "relink", old, to], env=r.ENV, capture_output=True, timeout=10)
+    assert relink(duplicate).returncode != 0
+    for _ in range(2):  # Retrying after a lost response must be safe too.
+        completed = relink(moved)
+        assert completed.returncode == 0, completed.stderr
+    assert not old.exists()
+    fresh = Writer(r.Client(moved))
+    state = fresh.request("flush")
+    assert fresh.active == a.active and state["sync"]["paused"] and not state["sync"]["online"]
+    assert state["reviews"][0]["token"] == pending["token"]
+    assert fresh.request("text", id=key)["text"] == "Offline. " + original
+    assert r.public_file(moved) == outside
+    fresh.request("resume")
+    final = "Offline. " + original + " Later."
+    merged([b], final)
+    r.wait_for(lambda: fresh.request("text", id=key)["text"] == final)
+    assert r.public_file(moved) == r.public_file(duplicate) == outside
+    view = fresh.request("compareExternal", id=key, review=pending["token"])
+    assert view["live"] == final and view["externalText"] == outside
+    fresh.request("resolveExternal", id=key, review=pending["token"], version=view["version"], decision="keep")
+    merged([fresh, b], final)
+    fresh.choose("main")
+    assert r.public_file(moved) == original
+    print("ok  Moved, paused project retained its live draft, unsent work and private save while the coauthor continued", flush=True)
+
+
 def drafts(tmp):
     r.ENV["COSET_HOME"] = str(tmp / "private")
     paths = [tmp / letter for letter in "abc"]
@@ -95,6 +153,11 @@ def drafts(tmp):
     committed = git(a.path, "rev-parse", "HEAD")
     cursor = dict(file=key, session="proof-session", name="forged", a="abc", b="def", seq=3)
     a.request("presence", value=cursor)
+    roster = b.client.read(lambda m: m["type"] == "branchPresence")
+    assert roster == dict(type="branchPresence", branchID=a.active, session="proof-session",
+                          seq=3, name="ada", leave=False), roster
+    names = a.request("status")["live"]["gitNames"]
+    assert names == {"": "trunk", a.active: "proof"}, names
     edit(a, key, utf16(proof), "\nEnd.")
     proof += "\nEnd."
     merged([a], proof)
@@ -131,10 +194,12 @@ def drafts(tmp):
     held = a.request("flush")
     assert len(held["reviews"]) == 1 and held["seq"] == seq
     pending = held["reviews"][0]["token"]
-    assert a.request("review", id=key, review=pending)["text"] == proof
-    assert r.public_file(a.path) == r.public_file(c.path) == main
+    pair = a.request("compareExternal", id=key, review=pending)
+    assert pair["externalText"] == proof and pair["live"] == main
+    assert r.public_file(a.path) == proof and r.public_file(c.path) == main
     fail(a, "external saves", "switchBranch", to=b.active)
-    a.request("dismiss", id=key, review=pending, seq=seq)
+    a.request("resolveExternal", id=key, review=pending, version=pair["version"], decision="keep")
+    assert r.public_file(a.path) == main
     assert a.request("status")["seq"] == seq
     print("ok  A stale external save from the previous draft stays private on this Mac", flush=True)
     edit(b, key, 0, "A new argument.\n")
@@ -181,7 +246,7 @@ def drafts(tmp):
     extra = a.path / "details.tex"
     fig.write_bytes(image)
     extra.write_text("A second proof.")
-    a.request("flush")
+    r.import_reviewed(a, "figure.pdf", "details.tex")
     r.wait_for(lambda: (c.path / fig.name).read_bytes() == image and
                (c.path / extra.name).read_text() == extra.read_text(), msg="branch figure and section")
     assert not (b.path / fig.name).exists() and not (b.path / extra.name).exists()
@@ -191,7 +256,7 @@ def drafts(tmp):
     a.request("nameVersion", name="Nested example")
     extra.rename(a.path / "example.tex")
     fig.unlink()
-    a.request("flush")
+    r.import_reviewed(a, "figure.pdf", "example.tex")
     edit(a, key, 0, "Nested branch.\n")
     nested = "Nested branch.\n" + proof
     merged([a], nested)
@@ -339,7 +404,7 @@ def compare_passages(tmp):
     (a.path / path).write_text(original)
     (a.path / "notes.txt").write_text("A lemma.\n")
     (a.path / "plot.pdf").write_bytes(b"old figure")
-    a.request("flush")
+    r.import_reviewed(a, path, "notes.txt", "plot.pdf")
     r.wait_for(lambda: all((w.path / path).read_text() == original and (w.path / "plot.pdf").exists()
                            and w.synced() for w in writers))
     ids = {f["path"]: f["id"] for f in a.request("files")["files"]}
@@ -368,7 +433,7 @@ def compare_passages(tmp):
     edit(a, ids["notes.txt"], 0, "Compare this too.\n")
     (a.path / "plot.pdf").write_bytes(b"new figure")
     (a.path / "added.tex").write_text("Child only")
-    a.request("flush")
+    r.import_reviewed(a, "plot.pdf", "added.tex")
     b.request("resume")
 
     def compare(w):
@@ -434,6 +499,7 @@ def compare_passages(tmp):
 
 
 if __name__ == "__main__":
+    isolated(moved_while_paused)
     isolated(drafts)
     isolated(checkout_guards)
     isolated(offline_names)

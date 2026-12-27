@@ -5,6 +5,19 @@ cd "$(dirname "$0")/.."
 app=.build/Release/Coset.app
 info="$app/Contents/Info.plist"
 repo=https://github.com/petitnau/coset
+# Both the source and the actual app must be stable before accessing
+# the signing account. A leftover RC app must never enter a public feed.
+python3 - "$info" <<'PYINFO'
+from pathlib import Path
+import plistlib
+import sys
+source, built = (plistlib.loads(Path(p).read_bytes()) for p in ("mac/Info.plist", sys.argv[1]))
+if "CosetCandidate" in source or "CosetCandidate" in built:
+    raise SystemExit("Private candidate. The public Mac updater only accepts stable builds.")
+for key in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion", "SUPublicEDKey"):
+    if built[key] != source[key]:
+        raise SystemExit(f"Rebuild the release app before packaging. The app differs at {key}.")
+PYINFO
 source scripts/distribution.sh
 distribution_identity=$(coset_release_identity .build/Release)
 if [[ "$distribution_identity" != - ]]; then
@@ -18,7 +31,7 @@ account=studio.coset.editor
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info")" == "$account" ]]
 codesign --verify --deep --strict "$app"
-for exe in "$app"/Contents/{MacOS/Coset,Helpers/coset,Helpers/CosetStatus}; do
+for exe in "$app"/Contents/{MacOS/Coset,Helpers/coset}; do
     lipo "$exe" -verify_arch arm64 x86_64
 done
 stage=$(mktemp -d "$PWD/.build/packages-XXXXXX")

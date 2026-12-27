@@ -16,11 +16,12 @@ final class ReferenceNavigation: ObservableObject {
 
     private struct Jump {
         let file: String
-        let mark: AnchorPair
+        let mark: AnchorPair?
         let inset: CGFloat?
         let origin: CGPoint
     }
-    private var jumps: [Jump] = []
+    @Published private var jumps: [Jump] = []
+    @Published private var future: [Jump] = []
     private enum Action { case typing, manual, definition, uses }
     private struct Request: Equatable {
         let file: String
@@ -54,6 +55,7 @@ final class ReferenceNavigation: ObservableObject {
     private(set) var selected: Int?
     private(set) var picker: ReferencePicker?
     var hasBack: Bool { !jumps.isEmpty }
+    var hasForward: Bool { !future.isEmpty }
     @Published private(set) var report: ReferenceReport?
     @Published private(set) var checking = false
     @Published var focus: ReferenceKey?
@@ -66,10 +68,12 @@ final class ReferenceNavigation: ObservableObject {
         hideReport()
         focus = nil
         jumps.removeAll()
+        future.removeAll()
         generation += 1
         work?.cancel()
         work = nil
         index = nil
+        if let project, !project.outline.isEmpty { project.outline.removeAll() }
         cache = ReferenceIndex.Cache()
     }
 
@@ -89,7 +93,7 @@ final class ReferenceNavigation: ObservableObject {
         index = nil
         reportWork?.cancel()
         reportWork = nil
-        if p.sidebar && p.pane == .references && !checking { checking = true }
+        if p.sidebar && (p.pane == .references || p.pane == .issues) && !checking { checking = true }
         if let prior = request {
             if prior.file != p.activeID || p.switchingBranch || p.checkoutBlocked {
                 dismiss()
@@ -148,6 +152,7 @@ final class ReferenceNavigation: ObservableObject {
         let query = request?.action == .definition || request?.action == .uses ? nil : request
         let task = DispatchWorkItem { [weak self, cache] in
             let snapshot = cache.build(input, focus: query.map { ($0.file, $0.at) })
+            let structure = PaperOutline.build(snapshot)
             // Typing can fan out over thousands of targets. Rank results on
             // the same worker, leaving just the visible rows for AppKit.
             var results: [ReferenceTarget]?
@@ -170,6 +175,7 @@ final class ReferenceNavigation: ObservableObject {
                 else { return }
                 self.work = nil
                 self.index = snapshot
+                if p.outline != structure { p.outline = structure }
                 if self.request == query {
                     self.respond(prepared: results, commands: code, parameters: parameters)
                 } else {
@@ -662,42 +668,67 @@ final class ReferenceNavigation: ObservableObject {
     }
 
     private func jump(to file: String, range: NSRange, from editor: SourceView, in p: Project) {
-        let here = editor.selectedRange()
-        guard let mark = p.anchor(editor.fileID, here) else {
-            dismiss()
-            return
-        }
-        let origin = editor.visibleRect.origin
-        let inset = editor.position(here.location).map { $0.minY - origin.y }
-        jumps.append(Jump(file: editor.fileID, mark: mark, inset: inset, origin: origin))
-        if jumps.count > 40 { jumps.removeFirst() }
+        guard rememberPosition() else { return }
         dismiss()
         if editor.vim.enabled { editor.vim.leaveFocus() }
         p.select(file)
         editor.showRange(range, select: true)
     }
 
-    func back() {
+    /// Keep a CRDT position and its distance from the top of the editor. A coauthor
+    /// inserting lines before our return point must not leave the caret offscreen.
+    private func position() -> Jump? {
+        guard let p = project, let active = p.active else { return nil }
+        guard active.isSource else { return Jump(file: active.id, mark: nil, inset: nil, origin: .zero) }
+        let editor = sourceEditor
+        let here = editor?.selectedRange() ?? p.savedPosition(active.id) ?? NSRange(location: 0, length: 0)
+        guard let mark = p.anchor(active.id, here) else { return nil }
+        let origin = editor?.visibleRect.origin ?? p.scrollPositions[active.id] ?? .zero
+        let inset = editor?.position(here.location).map { $0.minY - origin.y }
+        return Jump(file: active.id, mark: mark, inset: inset, origin: origin)
+    }
+
+    @discardableResult func rememberPosition() -> Bool {
+        guard let here = position() else { return false }
+        jumps.append(here)
+        if jumps.count > 40 { jumps.removeFirst() }
+        if !future.isEmpty { future.removeAll() }
+        return true
+    }
+
+    func back() { returnToPosition(forward: false) }
+    func forward() { returnToPosition(forward: true) }
+
+    private func returnToPosition(forward: Bool) {
         dismiss()
-        guard let p = project, let editor = sourceEditor else { return }
-        while let spot = jumps.popLast() {
-            guard p.file(spot.file)?.isSource == true,
-                let range = p.resolve(spot.file, spot.mark),
-                NSMaxRange(range) <= (p.visibleSource(spot.file)?.utf16.count ?? 0)
-            else { continue }
-            if editor.vim.enabled { editor.vim.leaveFocus() }
+        guard let p = project, !p.switchingBranch, !p.checkoutBlocked, p.sheet == nil,
+            p.editor?.hasMarkedText() != true else { return }
+        while let spot = forward ? future.popLast() : jumps.popLast() {
+            guard let file = p.file(spot.file) else { continue }
+            if file.isSource && p.resolve(spot.file, spot.mark) == nil { continue }
+            if let here = position() {
+                if forward { jumps.append(here) } else { future.append(here) }
+            }
+            if p.editor?.vim.enabled == true { p.editor?.vim.leaveFocus() }
+            if p.showsDiscussion { p.leaveDiscussionFocus() }
+            if p.layout == .paper { p.layout = .split }
             p.select(spot.file)
-            editor.window?.makeFirstResponder(editor)
-            editor.setSelectedRange(range)
-            var origin = spot.origin
-            if let inset = spot.inset, let line = editor.position(range.location) { origin.y = line.minY - inset }
-            editor.restore(origin)
-            if let caret = editor.position(range.location), !editor.visibleRect.intersects(caret) {
-                editor.scrollRangeToVisible(range)
+            guard file.isSource else { return }
+            p.withSourceEditor(spot.file) { editor in
+                guard let range = p.resolve(spot.file, spot.mark),
+                    NSMaxRange(range) <= editor.string.utf16.count else { return }
+                editor.window?.makeFirstResponder(editor)
+                editor.setSelectedRange(range)
+                var origin = spot.origin
+                if let inset = spot.inset, let line = editor.position(range.location) { origin.y = line.minY - inset }
+                editor.restore(origin)
+                if let caret = editor.position(range.location), !editor.visibleRect.intersects(caret) {
+                    editor.scrollRangeToVisible(range)
+                }
             }
             return
         }
-        p.notify("No earlier reference location in this document.")
+        p.notify(forward ? "No later location" : "No earlier location")
     }
 }
 
@@ -740,8 +771,15 @@ extension ReferenceNavigation {
         checking = false
     }
 
+    func releaseReportIfHidden() {
+        guard let p = project, p.sidebar, p.pane == .references || p.pane == .issues else {
+            hideReport()
+            return
+        }
+    }
+
     func updateReport() {
-        guard let p = project, p.sidebar, p.pane == .references, !p.switchingBranch,
+        guard let p = project, p.sidebar, p.pane == .references || p.pane == .issues, !p.switchingBranch,
             let index, reportWork == nil, report == nil || checking
         else { return }
         let revision = generation
@@ -750,7 +788,7 @@ extension ReferenceNavigation {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == revision, let p = self.project,
                     self.master == p.masterID, self.branch == p.liveID,
-                    p.sidebar && p.pane == .references
+                    p.sidebar && (p.pane == .references || p.pane == .issues)
                 else { return }
                 self.reportWork = nil
                 self.report = result

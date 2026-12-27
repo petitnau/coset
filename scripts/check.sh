@@ -12,16 +12,22 @@ scripts/build.sh --tests
 tests/distribution.sh
 common=(-swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos14.0" -module-cache-path .build/modules
     -import-objc-header mac/Bridge.h -L .build/check-service/release -lcoset_core mac/Coset/Bridge.swift)
-wallet=(-D COSET_QA mac/Coset/{Account,AccountRecovery,RecoveryFile,Directory}.swift)
+wallet=(-D COSET_QA mac/Coset/{Account,AccountRecovery,RecoveryFile,Directory,Devices}.swift)
 swiftc "${common[@]}" "${wallet[@]}" tests/DirectorySmoke.swift -o .build/DirectorySmoke
+swiftc "${common[@]}" "${wallet[@]}" tests/DeviceSmoke.swift -o .build/DeviceSmoke
 swiftc "${common[@]}" "${wallet[@]}" tests/AccountRecoverySmoke.swift -o .build/AccountRecoverySmoke
 .build/AccountRecoverySmoke
 python3 -B tests/account_recovery.py
+python3 -B tests/devices.py
+python3 -B tests/operations.py
 python3 -B tests/replicas.py
 python3 -B tests/history.py
+python3 -B tests/external.py
 python3 -B tests/timeline.py
 python3 -B tests/checkout.py
+python3 -B tests/pull.py
 python3 -B tests/branches.py
+python3 -B tests/merges.py
 if command -v gpg >/dev/null && command -v gpgconf >/dev/null; then
     python3 -B tests/recovery.py
 else
@@ -31,7 +37,7 @@ swiftc "${common[@]}" mac/Coset/{SourceEdit,HistoryDiff}.swift tests/HistorySmok
 .build/HistorySmoke
 swiftc "${common[@]}" mac/Coset/{SourceEdit,ReviewText}.swift tests/ReviewSmoke.swift -o .build/ReviewSmoke
 .build/ReviewSmoke
-references=(mac/Coset/{SourceEdit,ReviewText,TeXPairs,EnvironmentEdit,TeXDeclarations,TeXReferences,BibTeX,CitationIndex,ReferenceIndex,TeXPackages,CommandCatalog,CommandCompletion,LaTeXList,ParameterChoice,ReferenceReport}.swift)
+references=(mac/Coset/{SourceEdit,ReviewText,TeXPairs,EnvironmentEdit,TeXDeclarations,TeXReferences,BibTeX,CitationIndex,ReferenceIndex,PaperOutline,TeXPackages,CommandCatalog,CommandCompletion,LaTeXList,ParameterChoice,ReferenceReport}.swift)
 for test in ReferenceSmoke CitationSmoke EnvironmentSmoke PackageSmoke CommandSmoke WritingSmoke; do
     swiftc "${common[@]}" "${references[@]}" "tests/$test.swift" -o ".build/$test"
     ".build/$test"
@@ -40,13 +46,17 @@ if [[ "${COSET_REFERENCE_BENCH:-0}" == 1 ]]; then
     swiftc "${common[@]}" "${references[@]}" -O -whole-module-optimization tests/ReferenceBench.swift -o .build/ReferenceBench
     .build/ReferenceBench
 fi
-swiftc "${common[@]}" mac/Coset/Git.swift tests/GitSmoke.swift -o .build/GitSmoke
+swiftc "${common[@]}" mac/Coset/{Git,GitRemote}.swift tests/GitSmoke.swift -o .build/GitSmoke
 .build/GitSmoke
 typeset=".build/Checks/Typeset/$(uname -m)"
 swiftc "${common[@]}" -I "$typeset" -L "$typeset" -lCosetTypeset tests/NativeSmoke.swift -o .build/NativeSmoke
 COSET_PROFILE="$PWD/typeset/Sources/CosetTypeset/Typeset.sb" .build/NativeSmoke
 swiftc "${common[@]}" mac/Coset/{VimConfiguration,VimText,TeXPairs,SourceEdit,VimSurround}.swift tests/VimSmoke.swift -o .build/VimSmoke
 .build/VimSmoke
+scripts/qa.sh --workspace
+scripts/qa.sh --workspace --git
 scripts/qa.sh --reading
+COSET_QA_PROJECTS_ONLY=1 scripts/qa.sh --integration
 scripts/qa.sh --integration
 python3 -B tests/updater.py
+python3 -B tests/linux_updater.py

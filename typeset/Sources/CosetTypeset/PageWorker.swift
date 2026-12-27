@@ -1,5 +1,8 @@
-import CoreGraphics
+#if os(Linux)
+import Glibc
+#elseif os(macOS)
 import Darwin
+#endif
 import Foundation
 
 /// A temporary drawing source for the requested pages. The PDF may end at
@@ -8,6 +11,9 @@ public struct PagePreview: Sendable {
     public let pdf: Data
     public let pages: ClosedRange<Int>
     public let duration: Int
+    /// The page came from an invocation prepared in advance at a source
+    /// boundary. A fresh process that merely reused a format returns false.
+    public let usedPreparedInput: Bool
 
     /// Compare just the requested pages at the same bounded resolution as
     /// the cache admission check. Call away from the editor's main thread.
@@ -16,11 +22,12 @@ public struct PagePreview: Sendable {
     }
 }
 
+#if !os(Windows)
 /// An isolated pdfTeX session. Access only on the page queue. The worker
 /// has no access to the project, editor, Git repository or sync database.
 final class PageWorker {
     private let workspace: Scratch
-    private let process = Process()
+    private let process = Tool.Child()
     private let commands = Pipe()
     private let replies = Pipe()
     private let finished = DispatchGroup()
@@ -36,6 +43,7 @@ final class PageWorker {
     private(set) var reference = Data()
     private(set) var readyPages: ClosedRange<Int> = 1...1
 
+    #if !os(Linux)
     private static var profile: URL {
         #if SWIFT_PACKAGE
             return Bundle.module.url(forResource: "Pages", withExtension: "sb")!
@@ -43,6 +51,8 @@ final class PageWorker {
             return Tool.profile.deletingLastPathComponent().appendingPathComponent("Pages.sb")
         #endif
     }
+
+    #endif
 
     init(
         engine: URL, copy: Scratch, input: BuildInput, boundary: ReadAhead.Boundary,
@@ -56,11 +66,18 @@ final class PageWorker {
         let fm = FileManager.default
         let root = workspace.url
         let binary = engine.resolvingSymlinksInPath()
+        #if os(Linux)
+        let tex = URL(fileURLWithPath: "/usr/share/texlive")
+        guard binary.path == Typesetter.installedPageEngine?.path,
+              continuing(), let physical = realpath(root.path, nil)
+        else { throw TypesetError("Page engine unavailable.") }
+        #else
         let tex = Tool.directory.appendingPathComponent("pdftex").resolvingSymlinksInPath()
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         guard tex.path.hasPrefix("/usr/local/texlive/"), fm.isExecutableFile(atPath: binary.path),
             continuing(), let physical = realpath(root.path, nil)
         else { throw TypesetError("Page engine unavailable.") }
+        #endif
         let directory = String(cString: physical)
         free(physical)
         try fm.moveItem(at: copy.url, to: seed)
@@ -70,12 +87,26 @@ final class PageWorker {
         }
         // Keep the immutable format and potentially hundreds of lookup links
         // out of the directory cloned at each keystroke.
+        var pageFormat = "CosetPre.fmt"
+        #if os(Linux)
+        // Keep the system format for pollWhole(): subsequent ordinary
+        // passes must never be handed a format built by a different engine.
+        if let bytes = Tool.linuxPageFormat {
+            pageFormat = "Worker.fmt"
+            try bytes.write(to: root.appendingPathComponent(pageFormat), options: .withoutOverwriting)
+        }
+        #endif
         for name in ["CosetLookups", "CosetPre.fmt"] {
             let item = seed.appendingPathComponent(name)
             try fm.moveItem(at: item, to: root.appendingPathComponent(name))
-            try fm.createSymbolicLink(atPath: item.path, withDestinationPath: "../" + name)
+            let target = name == "CosetPre.fmt" ? pageFormat : name
+            try fm.createSymbolicLink(atPath: item.path, withDestinationPath: "../" + target)
         }
         process.currentDirectoryURL = seed
+        #if os(Linux)
+        process.executableURL = try Tool.linuxRunner()
+        process.arguments = ["pages", input.master]
+        #else
         process.qualityOfService = .userInitiated
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
         process.arguments = [
@@ -85,6 +116,7 @@ final class PageWorker {
             "-D", "WHOLE=\(directory)/whole",
             "-f", Self.profile.path, binary.path, "-progname=pdflatex",
         ] + Tool.flags + ["-synctex=-1", "-fmt=./CosetPre", "./" + input.master]
+        #endif
         // A newly typed symbol can need a font program that was not
         // embedded in the reference. Consult the installed font trees
         // after the index, still within the read-only TeX sandbox.
@@ -103,7 +135,7 @@ final class PageWorker {
         process.standardInput = commands
         process.standardOutput = replies
         process.standardError = FileHandle.nullDevice
-        guard fcntl(commands.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+        guard Tool.preparePipe(commands.fileHandleForWriting.fileDescriptor) else {
             throw TypesetError("No page command pipe.")
         }
         let group = finished
@@ -144,9 +176,10 @@ final class PageWorker {
     }
 
     private func position(_ input: BuildInput, at boundary: ReadAhead.Boundary, continuing: () -> Bool) throws {
-        guard let anchor, continuing(), clonefile(seed.path, cursor.path, UInt32(CLONE_NOFOLLOW)) == 0,
+        guard let anchor, continuing(),
             let master = input.source[input.master]
         else { throw TypesetError("Cannot create the temporary cursor copy.") }
+        try Scratch.copy(seed, cursor)
         if master != anchor.input.source[input.master] {
             try master.write(to: cursor.appendingPathComponent(input.master), options: .atomic)
         }
@@ -160,13 +193,13 @@ final class PageWorker {
 
     private func validate(_ input: BuildInput, reply: (Int, Int), continuing: () -> Bool) throws {
         let (status, shipped) = reply
-        guard let provider = CGDataProvider(data: reference as CFData), let doc = CGPDFDocument(provider) else {
+        guard let count = FastPreview.pageCount(reference) else {
             throw TypesetError("No reference for the page preview.")
         }
-        guard status == 1, shipped >= 0, shipped < doc.numberOfPages else {
+        guard status == 1, shipped >= 0, shipped < count else {
             throw TypesetError("The page checkpoint was not reached.")
         }
-        readyPages = (shipped + 1)...min(doc.numberOfPages, shipped + 4)
+        readyPages = (shipped + 1)...min(count, shipped + 4)
         guard let baseline = try pass(input, pages: readyPages, continuing: continuing),
             FastPreview.equivalent(reference, baseline.pdf, pages: readyPages, continuing: continuing)
         else { throw TypesetError("Page preview differs from the reference.") }
@@ -176,12 +209,7 @@ final class PageWorker {
         try? Data().write(to: workspace.url.appendingPathComponent("cancel"))
         try? commands.fileHandleForWriting.close()
         if process.isRunning, finished.wait(timeout: .now() + (runningWhole ? 2.2 : 0.1)) == .timedOut {
-            if process.isRunning {
-                let pid = process.processIdentifier
-                // Foundation normally creates a process group. Only ever
-                // signal a whole group when its leader is this exact helper.
-                if pid > 1 { kill(getpgid(pid) == pid ? -pid : pid, SIGKILL) }
-            }
+            Tool.stop(process, group: true)
             finished.wait()
         }
     }
@@ -203,7 +231,7 @@ final class PageWorker {
 
     private func writeCommand(_ word: UInt32) throws {
         var value = word.littleEndian
-        guard write(commands.fileHandleForWriting.fileDescriptor, &value, 4) == 4 else {
+        guard Tool.writePipe(commands.fileHandleForWriting.fileDescriptor, &value, 4) == 4 else {
             throw TypesetError("Cannot contact the page worker.")
         }
     }
@@ -218,8 +246,9 @@ final class PageWorker {
 
     private func prepare(_ input: BuildInput, in directory: URL) throws {
         let source = anchor == nil ? seed : cursor
-        guard let data = input.source[file], clonefile(source.path, directory.path, UInt32(CLONE_NOFOLLOW)) == 0
+        guard let data = input.source[file]
         else { throw TypesetError("Cannot create the temporary page copy.") }
+        try Scratch.copy(source, directory)
         try data.write(to: directory.appendingPathComponent(file), options: .atomic)
     }
 
@@ -246,9 +275,10 @@ final class PageWorker {
         for name in ["CosetLookups", "CosetPre.fmt"] {
             let link = copy.url.appendingPathComponent(name)
             let source = workspace.url.appendingPathComponent(name)
-            guard unlink(link.path) == 0, clonefile(source.path, link.path, UInt32(CLONE_NOFOLLOW)) == 0 else {
+            guard unlink(link.path) == 0 else {
                 throw TypesetError("Cannot detach the full preview.")
             }
+            try Scratch.copy(source, link)
         }
         return .finished(copy)
     }
@@ -269,9 +299,9 @@ final class PageWorker {
         let url = run.appendingPathComponent(job + ".pdf")
         let bytes = try Data(contentsOf: url)
         guard bytes.starts(with: "%PDF-".utf8), bytes.suffix(6).elementsEqual("%%EOF\n".utf8),
-            let provider = CGDataProvider(data: bytes as CFData), let doc = CGPDFDocument(provider),
-            doc.numberOfPages == pages.upperBound
+            FastPreview.pageCount(bytes) == pages.upperBound
         else { return nil }
-        return PagePreview(pdf: bytes, pages: pages, duration: timer.milliseconds)
+        return PagePreview(pdf: bytes, pages: pages, duration: timer.milliseconds, usedPreparedInput: true)
     }
 }
+#endif

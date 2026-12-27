@@ -89,7 +89,31 @@ class Client:
         time.sleep(.09)
 
 def public_file(folder):
-    return (folder/"main.tex").read_text()
+    # A Windows reader can see the new name while ReplaceFileW still has
+    # exclusive access. Retry only the read and propagate persistent errors.
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            return (folder/"main.tex").read_text(encoding="utf-8")
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+def import_reviewed(writer, *paths):
+    """Explicit approval in fixtures which intentionally change working files."""
+    status = writer.request("flush")
+    if status.get("diskVersion", 0) < 12:
+        return
+    pending = status["reviews"]
+    assert sorted(x["path"] for x in pending) == sorted(paths), (paths, pending)
+    for row in pending:
+        assert row["external"]
+        view = writer.request("compareExternal", id=row["id"], review=row["token"])
+        result = writer.request("resolveExternal", id=row["id"], review=row["token"],
+                                version=view["version"], decision="file")
+        assert not result.get("warning"), result
+    assert not writer.request("flush")["reviews"]
 
 def relay(db,port=0):
     proc=launch("relay","--port",str(port),"--store",db)
@@ -155,7 +179,7 @@ def exercise(tmp):
     # A configured Git remote must not impact offline support.
     run(["git","init","-q","-b","main",str(a)],check=True)
     run(["git","-C",str(a),"remote","add","origin",str(tmp/"unused.git")],check=True)
-    alice.request("flush")
+    import_reviewed(alice,"figures/experiment.png","references.bib")
     wait_for(alice.synced,msg="original upload")
     bob=Client(b)
     bob.request(**access["b"])
@@ -174,8 +198,8 @@ def exercise(tmp):
     bob.request("pause")
     (a/"main.tex").write_text("The blue field is quiet.")
     (b/"main.tex").write_text("The field is very quiet.")
-    alice.request("flush")
-    bob.request("flush")
+    import_reviewed(alice, "main.tex")
+    import_reviewed(bob, "main.tex")
     alice.close()
     bob.close()
     assert public_file(a)!=public_file(b)
@@ -200,12 +224,12 @@ def exercise(tmp):
     wait_for(lambda:public_file(a)==expected,msg="restarted original writer")
     print("ok  Offline edits, restarted relay, asynchronous catch-up, late join",flush=True)
     (c/"main.tex").rename(c/"study.tex")
-    carol.request("flush")
+    import_reviewed(carol, "study.tex")
     wait_for(lambda:(a/"study.tex").is_file() and not (a/"main.tex").is_file(),msg="external rename")
     assert next(f["id"] for f in alice.request("files")["files"] if f["path"]=="study.tex")==shared_id
     alice.request("pause")
     (c/"study.tex").write_text("Today. "+expected)
-    carol.request("flush")
+    import_reviewed(carol, "study.tex")
     wait_for(carol.synced)
     alice.request("resume")
     wait_for(lambda:(a/"study.tex").read_text()=="Today. "+expected)
@@ -222,7 +246,7 @@ def exercise(tmp):
     assert control.stdout.readline().strip()=="removed"
     wait_for(lambda:not carol.request("status")["sync"]["online"],msg="removal closes active socket")
     (c/"study.tex").write_text("Blocked edit.")
-    carol.request("flush")
+    import_reviewed(carol, "study.tex")
     bob=Client(b)
     wait_for(bob.synced)
     wait_for(lambda:(b/"study.tex").read_text()==(a/"study.tex").read_text(),msg="remaining members catch up")
@@ -232,22 +256,20 @@ def exercise(tmp):
     print("ok  Membership removal closes live sync and blocks reconnect",flush=True)
     monitor=Path(alice.hello["state"])/"monitor.json"
     assert not monitor.exists()
-    alice.request("background",enabled=True)
-    assert monitor.exists(), monitor
-    assert a.resolve()==Path(json.loads(monitor.read_text())["root"])
-    assert access["a"]["ticket"] not in monitor.read_text() and monitor.stat().st_mode & 0o077==0
+    assert "background" not in alice.request("status")["sync"]
     pid=alice.request("status")["pid"]
     alice.proc.stdin.close()
     alice.proc.wait(3)
-    time.sleep(8.7)
+    time.sleep(1.25)
     body="Independently updated.\n"+(a/"study.tex").read_text()
     (a/"study.tex").write_text(body)
-    wait_for(lambda:(b/"study.tex").read_text()==body,msg="background projection without open editors")
+    assert not monitor.exists()
+    assert (b/"study.tex").read_text()=="Today. "+expected
     alice=Client(a)
-    assert pid==alice.request("status")["pid"]
-    run([EXE,"background",a,"off"],env=ENV,check=True,stdout=PIPE)
-    wait_for(lambda:not monitor.exists())
-    print("ok  Background service survives editor exit, shares disk edits and stops advertising when disabled",flush=True)
+    assert pid!=alice.request("status")["pid"]
+    import_reviewed(alice, "study.tex")
+    wait_for(lambda:(b/"study.tex").read_text()==body,msg="reviewed while reopening")
+    print("ok  Closing stops sync. Reopening offers private disk edits for review",flush=True)
     bob.close()
     alice.close()
     carol.close()

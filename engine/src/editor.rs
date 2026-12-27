@@ -27,15 +27,15 @@ fn splices(request: &Value) -> Result<Vec<(usize, usize, &str)>> {
         .collect()
 }
 
-/// A label and its use can be in separate files. The editor journals one
-/// change and a peer never sees an intermediate version with a dangling use.
+/// The editor journals a multi-file change atomically so a peer never sees
+/// an intermediate version with a dangling reference or partial replacement.
 fn paired_edit(replica: &mut Replica, request: &Value, tracked: bool) -> Result<Value> {
     let groups = request["files"]
         .as_array()
         .context("Missing source files")?;
     ensure!(
-        (1..=2).contains(&groups.len()),
-        "Expected a reference and its target"
+        (1..=512).contains(&groups.len()),
+        "Choose between 1 and 512 source files"
     );
     let entries = replica.entries()?;
     let mut ids = BTreeSet::new();
@@ -67,6 +67,62 @@ fn paired_edit(replica: &mut Replica, request: &Value, tracked: bool) -> Result<
     Ok(json!({"data":encode(&bytes),"token":digest(&bytes)}))
 }
 
+/// Validate an inverse edit against the current replicated text. Qt keeps
+/// two cursors. AppKit restores displaced start cursors and the exact UTF-16
+/// length. A single cursor must still refer to the original insertion.
+pub fn undo_range(
+    replica: &Replica,
+    id: &str,
+    current: &[u16],
+    anchor: &str,
+    end: Option<&str>,
+    expected: &str,
+) -> Result<std::ops::Range<usize>> {
+    let start = replica.resolve(id, anchor)?;
+    let limit = if let Some(end) = end {
+        replica.resolve(id, end)?
+    } else {
+        ensure!(
+            expected.is_empty() || replica.mark(id, start)? == anchor,
+            "The original edit moved."
+        );
+        start
+            .checked_add(expected.encode_utf16().count())
+            .context("Invalid edit range")?
+    };
+    ensure!(
+        current
+            .get(start..limit)
+            .is_some_and(|s| s.iter().copied().eq(expected.encode_utf16())),
+        "That passage changed since your edit. Undo stopped to preserve it."
+    );
+    Ok(start..limit)
+}
+
+fn undo_ranges(replica: &Replica, request: &Value) -> Result<Value> {
+    let parts = request["parts"].as_array().context("Missing edits")?;
+    let mut ranges = Vec::with_capacity(parts.len());
+    let mut previous = None;
+    let mut text = vec![];
+    for part in parts {
+        let id = string(part, "id")?;
+        if previous != Some(id) {
+            text = replica.text(id)?.encode_utf16().collect();
+            previous = Some(id);
+        }
+        let range = undo_range(
+            replica,
+            id,
+            &text,
+            string(part, "a")?,
+            part["b"].as_str(),
+            string(part, "expected")?,
+        )?;
+        ranges.push(json!({"start":range.start, "length":range.len()}));
+    }
+    Ok(json!({"ranges":ranges}))
+}
+
 pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
     let op = string(request, "op")?;
     let id = request["id"].as_str().unwrap_or("");
@@ -78,6 +134,54 @@ pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
             let username = string(request, "username")?;
             replica.set_writer((!username.is_empty()).then_some(username))?;
             Ok(json!({}))
+        }
+        // Use a file-shaped map without a live marker. Older readers ignore
+        // it, while a fork inherits the selected document by stable file ID.
+        "buildSettings" | "setBuildSettings" => {
+            const SETTINGS: &str = "CosetProjectSettingsV1";
+            let current = replica.doc.get(ROOT, SETTINGS)?.map(|(_, obj)| obj);
+            if op == "buildSettings" {
+                let Some(obj) = current else {
+                    return Ok(json!({}));
+                };
+                let master = replica
+                    .doc
+                    .get(&obj, "master")?
+                    .and_then(|(v, _)| v.to_str().map(str::to_owned));
+                let bibliography = replica
+                    .doc
+                    .get(&obj, "bibliography")?
+                    .and_then(|(v, _)| v.to_bool())
+                    .unwrap_or(true);
+                return Ok(json!({"master":master,"bibliography":bibliography}));
+            }
+            ensure!(
+                replica.entries()?.iter().any(|f| f.id == id
+                    && f.is_text()
+                    && matches!(
+                        f.path
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "tex" | "ltx"
+                    )),
+                "Choose a main TeX document."
+            );
+            let enabled = request["bibliography"]
+                .as_bool()
+                .context("Choose a BibTeX setting.")?;
+            let base = replica.version();
+            let obj = match current {
+                Some(obj) => obj,
+                None => replica.doc.put_object(ROOT, SETTINGS, ObjType::Map)?,
+            };
+            replica.doc.put(&obj, "master", id)?;
+            replica.doc.put(&obj, "bibliography", enabled)?;
+            replica.mark_structure();
+            let bytes = replica.delta(&base)?;
+            Ok(json!({"id":id,"data":encode(&bytes),"token":digest(&bytes)}))
         }
         "roomID" => Ok(json!({"room":records::RecordKey::parse(string(request,"key")?)?.room()})),
         "receive" => {
@@ -136,6 +240,7 @@ pub fn handle(replica: &mut Replica, request: &Value) -> Result<Value> {
         | "closeSuggestion" | "reopenSuggestion" | "reattachComment" => {
             replica.suggestion_request(id, op, request)
         }
+        "undoRanges" => undo_ranges(replica, request),
         "mark" => Ok(json!({"a":replica.mark(id,index(request,"start")?)?,
                           "b":replica.mark(id,index(request,"end")?)?})),
         "resolve" => Ok(json!({"start":replica.resolve(id,string(request,"a")?)?,

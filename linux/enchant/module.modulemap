@@ -1,0 +1,5 @@
+module CEnchant [system] {
+    header "shim.h"
+    link "enchant-2"
+    export *
+}

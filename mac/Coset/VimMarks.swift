@@ -1,8 +1,12 @@
+#if canImport(SwiftUI)
 import SwiftUI
+#else
+import Foundation
+#endif
 
 /// Named marks belong only to this user and project. Store stable file IDs and
 /// Automerge cursors, never a copy of the source, path or absolute line number.
-final class VimMarks: ObservableObject {
+final class VimMarks: VimObservable {
     private struct Saved: Codable {
         let name: String
         let file: String
@@ -14,9 +18,12 @@ final class VimMarks: ObservableObject {
         let offset: Int
         var id: String { name }
     }
-    private let defaults: UserDefaults
+    private let defaults: DesktopDefaults
     private let key: String
-    @Published private var saved: [String: Saved]
+    #if canImport(SwiftUI)
+    @Published
+    #endif
+    private var saved: [String: Saved]
     private var temporary = [String: Saved]()
     var filter = ""
     static let lower = "abcdefghijklmnopqrstuvwxyz"
@@ -25,7 +32,7 @@ final class VimMarks: ObservableObject {
     static let special = "'`.<>[]^\""
     static func named(_ name: String) -> Bool { name.utf8.count == 1 && names.contains(name) }
 
-    init(defaults: UserDefaults, projectKey: String) {
+    init(defaults: DesktopDefaults, projectKey: String) {
         self.defaults = defaults
         key = projectKey + ".vim.marks.v1"
         saved =
@@ -114,6 +121,7 @@ final class VimMarks: ObservableObject {
     }
 }
 
+#if canImport(SwiftUI)
 struct VimMarksPanel: View {
     @ObservedObject var project: Project
     @ObservedObject var marks: VimMarks
@@ -180,3 +188,4 @@ struct VimMarksPanel: View {
         return "\(line):\(at-range.location+1)   \(snippet.prefix(65))"
     }
 }
+#endif

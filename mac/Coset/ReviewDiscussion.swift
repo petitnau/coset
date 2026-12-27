@@ -1,16 +1,43 @@
 import AppKit
 import SwiftUI
 
-/// Locate the live SwiftUI field without assuming a private AppKit
-/// hierarchy. The empty background view doesn't receive input.
+/// The window routes submit and dismiss to the field in the card that owns
+/// the first responder, even before SwiftUI publishes a change of focus.
+final class ReviewFieldTarget: NSView {
+    weak var project: Project?
+    var key = ""
+    var focus: (() -> Void)?
+    var submit: (() -> Void)?
+    var dismiss: (() -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { project?.focusPendingReply() }
+    }
+}
+
 private struct ReviewInputArea: NSViewRepresentable {
     let project: Project
-    func makeNSView(context: Context) -> NSView {
-        let area = NSView()
-        project.reviewInputArea = area
-        return area
+    let panel: SuggestionPanelMode
+    let focus: () -> Void
+    let submit: () -> Void
+    func makeNSView(context: Context) -> ReviewFieldTarget {
+        let target = ReviewFieldTarget()
+        target.project = project
+        project.reviewFields.add(target)
+        return target
     }
-    func updateNSView(_ area: NSView, context: Context) { project.reviewInputArea = area }
+    func updateNSView(_ target: ReviewFieldTarget, context: Context) {
+        target.key = panel.cardID ?? ""
+        target.focus = focus
+        target.submit = submit
+        target.dismiss = { [weak project] in project?.dismissDiscussion(panel) }
+    }
+    static func dismantleNSView(_ target: ReviewFieldTarget, coordinator: ()) {
+        target.focus = nil
+        target.submit = nil
+        target.dismiss = nil
+    }
 }
 
 struct CommentComposer: View {
@@ -18,52 +45,59 @@ struct CommentComposer: View {
     @ObservedObject var draft: CommentDraft
     @State private var warning = ""
     @FocusState private var focus: Bool
+    private func submit() {
+        guard draft.branch == p.liveID, DiscussionUI.Composer.canSend(draft.text),
+            draft.anchor.range(in: p) != nil
+        else { return }
+        do { try p.submitComment(draft) } catch { warning = error.localizedDescription }
+    }
+
     var body: some View {
         let stale = draft.anchor.range(in: p) == nil
-        let oversize = draft.text.utf8.count > 8192
+        let oversize = draft.text.utf8.count > DiscussionUI.Composer.limit
         VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: "text.bubble").foregroundStyle(Paint.accent)
-                Text("Add comment").fontWeight(.semibold)
-                Text(verbatim: p.file(draft.anchor.file)?.path ?? "Source").foregroundStyle(Paint.faint)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                Text(DiscussionUI.Composer.newComment).fontWeight(.semibold)
                 Spacer(minLength: 0)
-                ToolButton("xmark", "Close and keep draft", small: true) { p.closeReview() }
+                ToolButton("xmark", DiscussionUI.Composer.close, small: true) { p.dismissDiscussion(.comment(draft)) }
             }
-            if !draft.anchor.original.isEmpty {
+            if stale && !draft.anchor.original.isEmpty {
                 Text(verbatim: String(draft.anchor.original.prefix(400)))
                     .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(Paint.faint).lineLimit(1).truncationMode(.tail)
+                    .foregroundStyle(Paint.faint).lineLimit(2).truncationMode(.tail)
             }
-            TextField("Comment on this passage…", text: $draft.text, axis: .vertical)
-                .lineLimit(2...4).textFieldStyle(.roundedBorder).focused($focus)
-                .background(ReviewInputArea(project: p).allowsHitTesting(false))
+            TextField(DiscussionUI.Composer.comment.placeholder, text: $draft.text, axis: .vertical)
+                .lineLimit(2...5).textFieldStyle(.plain).focused($focus)
+                .padding(.vertical, 3)
+                .background(
+                    ReviewInputArea(project: p, panel: .comment(draft), focus: { focus = true }, submit: submit)
+                        .allowsHitTesting(false)
+                )
+                .onChange(of: focus) { _, active in
+                    if active { p.focusDiscussionField("comment/" + draft.id) }
+                }
             if stale || oversize || !warning.isEmpty {
                 Text(
                     !warning.isEmpty
                         ? warning
                         : stale
                             ? "Select the new passage to reattach this draft."
-                            : "Shorten this comment to 8 KiB."
+                            : DiscussionUI.Composer.comment.tooLong
                 )
                 .font(.caption).foregroundStyle(Paint.alert).lineLimit(2)
             }
-            Spacer(minLength: 0)
-            HStack(spacing: 7) {
-                Button(draft.text.isEmpty ? "Cancel" : "Discard") {
-                    p.reviewNotebook.forget(draft.id, draft.branch)
-                    p.closeReview()
-                }
-                .buttonStyle(OutlineButton())
+            HStack(spacing: 5) {
                 MentionButton(p: p) { name in
                     draft.text = ReviewMention.address(name, in: draft.text)
                     focus = true
                 }
-                if !draft.text.isEmpty {
-                    ToolButton("doc.on.doc", "Copy draft", small: true) { p.copyReviewText(draft.text) }
-                }
                 Spacer(minLength: 1)
+                if !draft.text.isEmpty {
+                    Button(DiscussionUI.Composer.discard) {
+                        if let saved = p.reviewNotebook.find(draft.id, draft.branch) { p.discardDraft(saved) }
+                    }
+                }
                 if stale {
                     Button("Reattach") {
                         do {
@@ -71,17 +105,19 @@ struct CommentComposer: View {
                             warning = ""
                         } catch { warning = error.localizedDescription }
                     }
-                    .buttonStyle(OutlineButton())
                 } else {
-                    Button("Comment") {
-                        do { try p.submitComment(draft) } catch { warning = error.localizedDescription }
-                    }
-                    .buttonStyle(MainButton())
-                    .disabled(oversize || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(DiscussionUI.Composer.comment.title, action: submit)
+                        .help("Send comment  ↩")
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!DiscussionUI.Composer.canSend(draft.text) || p.checkoutBlocked || p.switchingBranch)
                 }
             }
         }
-        .onAppear { focus = true }
+        .onAppear {
+            DispatchQueue.main.async {
+                if p.suggestionPanel?.composer === draft { focus = true }
+            }
+        }
     }
 }
 
@@ -96,28 +132,29 @@ struct DetachedReviewDraft: View {
                 }
                 Text("Unsent reply").bold()
                 Spacer()
-                ToolButton("xmark", "Close and keep draft", small: true) { p.closeReview() }
+                ToolButton("xmark", DiscussionUI.Composer.close, small: true) {
+                    p.dismissDiscussion(.privateDraft(draft.id))
+                }
             }
             Text("The original discussion is unavailable. Your reply is still private.")
                 .foregroundStyle(Paint.faint)
             ScrollView {
                 Text(verbatim: draft.text).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
             }
+            .frame(height: 110)
             HStack {
-                Button("Discard") {
-                    p.reviewNotebook.forget(draft.id, draft.branch)
-                    p.showReviewList()
+                Button(DiscussionUI.Composer.discard) {
+                    p.discardDraft(draft)
+                    p.showReviewList(ReviewFilter(scope: .drafts))
                 }
                 .buttonStyle(OutlineButton())
                 Spacer()
-                Button("Copy Reply") { p.copyReviewText(draft.text) }.buttonStyle(MainButton())
             }
         }
     }
 }
 
-/// The comparison is display-only. Copying a proposal always uses the
-/// exact source, including significant LaTeX whitespace.
+/// Keep significant LaTeX whitespace visible in a passage comparison.
 struct ReviewPassage: View {
     let text: String
     var against = ""
@@ -219,6 +256,8 @@ struct SuggestionDetail: View {
     @FocusState private var composing: Bool
     @State private var destination: SuggestionAnchor?
     @State private var highlightedReply: String?
+    @State private var details = false
+    @State private var contentHeight: CGFloat = 48
 
     private var reply: String { book.find(row.id, branch)?.text ?? "" }
     private var ink: Color { Color(nsColor: row.note.ink) }
@@ -226,36 +265,30 @@ struct SuggestionDetail: View {
         let stale = row.anchor.range(in: p) == nil
         let changed = p.reviewChanged(row)
         let comparison = p.comparing(row)
-        VStack(spacing: 6) {
+        let buttons = DiscussionUI.actions(
+            row, reviewer: p.reviewer, changed: changed, stale: stale, comparing: comparison != nil,
+            held: p.held(row), active: row.anchor.file == p.activeID, available: !p.switchingBranch && !p.checkoutBlocked)
+        let needsContext =
+            details || !row.pending || stale || changed || comparison != nil
+            || (!row.isComment && (!p.showingMarkup || p.held(row) || row.diverged))
+        VStack(spacing: 7) {
             header
-            Rule()
-            HStack(spacing: 6) {
-                Text(row.note.author).fontWeight(.semibold).lineLimit(1).foregroundStyle(ink)
-                Text(comparison != nil ? "Alternatives" : row.decision ?? row.title)
-                    .foregroundStyle(row.pending ? Paint.faint : Paint.accent).lineLimit(1)
-                    .help(row.decision ?? row.title)
-                ReviewWhen(time: row.reviewers.last?.time ?? row.note.time)
-                Spacer(minLength: 0)
-                if !row.isComment && !row.replacement.isEmpty {
-                    ToolButton("doc.on.doc", "Copy proposed text", small: true) {
-                        p.copyReviewText(row.replacement)
-                    }
-                }
-            }
             if let destination, row.pending, !changed {
                 movePreview(destination)
             } else {
-                discussion(comparison)
+                if needsContext || !row.replies.isEmpty || !row.note.text.isEmpty || row.movedBy != nil {
+                    discussion(comparison, context: needsContext)
+                }
                 if let message = status(stale: stale, changed: changed, comparison: comparison) {
                     Text(message).font(.caption).foregroundStyle(warning.isEmpty ? Paint.orange : Paint.alert)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if row.pending {
-                    composer(changed: changed)
-                    actions(stale: stale, changed: changed, comparison: comparison)
+                    if !changed { composer }
+                    actions(buttons, changed: changed)
                 } else {
-                    closed(stale: stale)
+                    closed(buttons, stale: stale)
                 }
             }
         }
@@ -266,14 +299,6 @@ struct SuggestionDetail: View {
         .onChange(of: row.state) { _, _ in
             warning = ""
             destination = nil
-        }
-        .onChange(of: p.replyFocusID, initial: true) { _, request in
-            guard request == row.id, row.pending else { return }
-            DispatchQueue.main.async {
-                guard p.replyFocusID == row.id, p.currentSuggestion?.pending == true else { return }
-                p.replyFocusID = nil
-                composing = true
-            }
         }
     }
 
@@ -289,6 +314,7 @@ struct SuggestionDetail: View {
                         .font(.caption).foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .frame(height: 148)
             HStack(spacing: 6) {
                 Spacer()
                 Button("Cancel") { destination = nil }.buttonStyle(OutlineButton())
@@ -305,41 +331,43 @@ struct SuggestionDetail: View {
         }
     }
     private var header: some View {
-        let rows = p.reviewRows(p.reviewFilter)
-        let position = rows.firstIndex { $0.id == row.id }
-        return HStack(spacing: 4) {
-            ToolButton("chevron.left", "All discussions", small: true) {
-                p.showReviewList(p.reviewFilter)
+        HStack(spacing: 5) {
+            Text(row.note.author.trimmingCharacters(in: CharacterSet(charactersIn: "@")).prefix(1).uppercased())
+                .font(.system(size: 11, weight: .semibold)).foregroundStyle(ink)
+                .frame(width: 22, height: 22).background(ink.opacity(0.13), in: Circle()).accessibilityHidden(true)
+            Text(verbatim: row.note.author).fontWeight(.semibold).lineLimit(1).foregroundStyle(ink)
+                .layoutPriority(1).help(row.note.author)
+            if let decision = row.decision {
+                Text(verbatim: decision).font(.caption).lineLimit(1).foregroundStyle(.secondary).help(decision)
+            } else if !row.isComment {
+                Text(row.title).font(.caption).lineLimit(1).foregroundStyle(.secondary)
             }
-            if p.branchReturn != nil {
-                Button("Back to writing") { p.returnToWriting() }
-                    .buttonStyle(.plain).foregroundStyle(Paint.accent).font(.system(size: 12, weight: .medium))
-                Rule(vertical: true).frame(height: 13)
+            ViewThatFits(in: .horizontal) {
+                ReviewWhen(time: row.reviewers.last?.time ?? row.note.time).fixedSize()
+                Color.clear.frame(width: 0, height: 1)
             }
-            let caption = p.reviewLocation(row)
-            Button {
-                p.revealSuggestion(row)
+            Spacer(minLength: 0)
+            Menu {
+                if row.pending && (row.isComment || (p.showingMarkup && !p.held(row))) {
+                    Button(details ? "Hide Passage" : "Show Passage") { details.toggle() }
+                }
+                Button("All Discussions") { p.showReviewList(p.reviewFilter) }
             } label: {
-                Text(verbatim: caption).font(.system(size: 12, weight: .medium))
-                    .lineLimit(1).truncationMode(.middle).foregroundStyle(Paint.accent)
+                Image(systemName: "ellipsis.circle")
             }
-            .buttonStyle(.plain).help("Show \(caption)")
-            Spacer(minLength: 1)
-            if let position, rows.count > 1 {
-                ReviewSteppers(p: p, index: position, count: rows.count)
-                Rule(vertical: true).frame(height: 14)
-            }
-            ToolButton("xmark", "Close and keep drafts", small: true) { p.closeReview() }
+            .quietMenu().help("Discussion actions").accessibilityLabel("Discussion actions")
+            ToolButton("xmark", "Close discussion", small: true) { p.dismissDiscussion(.thread(row.id)) }
         }
+        .help(p.reviewLocation(row))
     }
 
-    private func discussion(_ comparison: ReviewComparison?) -> some View {
+    private func discussion(_ comparison: ReviewComparison?, context: Bool) -> some View {
         ScrollViewReader { reader in
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     if let comparison {
                         ReviewOptions(p: p, row: row, comparison: comparison)
-                    } else {
+                    } else if context {
                         if !row.anchor.original.isEmpty {
                             ReviewPassage(
                                 text: row.anchor.original, against: row.isComment ? "" : row.replacement,
@@ -359,7 +387,9 @@ struct SuggestionDetail: View {
                         .font(.caption).foregroundStyle(Paint.faint)
                         .help("Original passage “\(row.originalQuote ?? "")”")
                     }
-                    if !row.note.text.isEmpty { ReviewNoteView(note: row.note) }
+                    if !row.note.text.isEmpty {
+                        row.note.markedText.fixedSize(horizontal: false, vertical: true)
+                    }
                     ForEach(row.replies, id: \.id) { note in
                         ReviewNoteView(note: note)
                             .background(
@@ -371,7 +401,16 @@ struct SuggestionDetail: View {
                     Color.clear.frame(height: 1).id("end")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.onChange(of: geo.size.height, initial: true) { _, h in
+                            contentHeight = ceil(h)
+                        }
+                    }
+                }
             }
+            .frame(height: min(164, max(12, contentHeight)))
+            .scrollBounceBehavior(.basedOnSize)
             .onAppear {
                 if let id = p.revealReplyID, row.replies.contains(where: { $0.id == id }) {
                     p.revealReplyID = nil
@@ -408,31 +447,30 @@ struct SuggestionDetail: View {
 
     private func status(stale: Bool, changed: Bool, comparison: ReviewComparison?) -> String? {
         if !warning.isEmpty { return warning }
-        guard row.pending else {
-            return reply.isEmpty ? nil : "This discussion closed. Your unsent reply is still private."
-        }
-        if changed {
-            return row.isComment
-                ? "This comment moved while you were reviewing." : "The wording changed while you were reviewing."
-        }
-        if row.anchor.ambiguous == true {
-            return "This discussion moved to different passages offline. Select where it belongs."
-        }
-        if row.diverged { return "A different version was reviewed offline. Compare it with the source." }
-        if stale {
-            return row.isComment
-                ? "The original passage changed. Select a new passage to reattach."
-                : "The source changed. This suggestion can’t be applied."
-        }
-        if comparison != nil { return "Reject an alternative to preview the remaining change." }
-        if p.held(row) { return "This change is too large to include in the preview." }
-        if reply.utf8.count > 8192 { return "Shorten your reply to 8 KiB." }
+        if let message = DiscussionUI.notice(
+            row, reviewer: p.reviewer, changed: changed, stale: stale, comparing: comparison != nil,
+            held: p.held(row), hasDraft: !reply.isEmpty)
+        { return message }
+        if reply.utf8.count > DiscussionUI.Composer.limit { return DiscussionUI.Composer.reply.tooLong }
         return nil
     }
-    private func composer(changed: Bool) -> some View {
-        HStack(spacing: 6) {
+    private func sendReply() {
+        guard branch == p.liveID, !p.reviewChanged(row), row.pending,
+            let text = book.find(row.id, branch)?.text,
+            DiscussionUI.Composer.canSend(text)
+        else { return }
+        perform(.reply)
+    }
+
+    private func discardReply() {
+        if let draft = book.find(row.id, branch) { p.discardDraft(draft) }
+        warning = ""
+    }
+
+    private var composer: some View {
+        HStack(alignment: .bottom, spacing: 5) {
             TextField(
-                "Reply…",
+                DiscussionUI.Composer.reply.placeholder,
                 text: Binding(
                     get: { reply },
                     set: { value in
@@ -440,75 +478,71 @@ struct SuggestionDetail: View {
                         warning = ""
                     }), axis: .vertical
             )
-            .lineLimit(1...3).textFieldStyle(.roundedBorder)
-            .focused($composing)
-            .background(ReviewInputArea(project: p).allowsHitTesting(false))
+            .lineLimit(1...4).textFieldStyle(.plain).focused($composing)
+            .padding(.vertical, 4)
+            .background(
+                ReviewInputArea(project: p, panel: .thread(row.id), focus: { composing = true }, submit: sendReply)
+                    .allowsHitTesting(false)
+            )
+            .onChange(of: composing) { _, active in
+                if active { p.focusDiscussionField("thread/" + row.id) }
+            }
             MentionButton(p: p) { name in
                 p.setReply(ReviewMention.address(name, in: reply), for: row, branch: branch)
                 composing = true
             }
-            Button("Reply") { perform(.reply) }.buttonStyle(.plain)
-                .foregroundStyle(reply.isEmpty || changed ? Paint.faint : Paint.accent)
-                .disabled(
-                    changed || reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || reply.utf8.count > 8192)
+            Button(action: sendReply) {
+                Image(systemName: "arrow.up.circle.fill").font(.system(size: 18))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .buttonStyle(.plain).help("Send reply  ↩").accessibilityLabel("Send Reply")
+            .disabled(!DiscussionUI.Composer.canSend(reply) || p.checkoutBlocked || p.switchingBranch)
+            .padding(.bottom, 3)
         }
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(composing ? Paint.accent : Paint.line))
     }
 
-    @ViewBuilder private func actions(stale: Bool, changed: Bool, comparison: ReviewComparison?) -> some View {
-        if changed {
+    @ViewBuilder private func actions(_ buttons: [DiscussionUI.Button], changed: Bool) -> some View {
+        if !changed && !reply.isEmpty {
             HStack {
                 Spacer()
-                Button("Review Latest") { p.confirmReview(row) }.buttonStyle(MainButton())
-            }
-        } else if !reply.isEmpty {
-            HStack(spacing: 6) {
-                Label(
-                    book.persistent ? "Private draft on this Mac" : "Private draft in this window",
-                    systemImage: "lock"
-                )
-                .font(.caption).foregroundStyle(Paint.faint).lineLimit(1)
-                Spacer()
-                ToolButton("doc.on.doc", "Copy draft", small: true) { p.copyReviewText(reply) }
-                ToolButton("trash", "Discard reply", small: true) { book.forget(row.id, branch) }
+                Button(DiscussionUI.Composer.discard, action: discardReply)
             }
             .frame(height: 31)
-        } else {
+        } else if !buttons.isEmpty {
             HStack(spacing: 7) {
                 Spacer(minLength: 0)
-                if comparison != nil {
-                    Button {
-                        perform(.close)
-                    } label: {
-                        Text("Reject \(row.note.author)’s version").lineLimit(1)
-                    }
-                    .buttonStyle(OutlineButton())
-                } else {
-                    if row.isComment && stale {
-                        Button("Reattach…") {
-                            do {
-                                destination = try p.selectedCommentTarget(file: row.anchor.file)
-                                warning = ""
-                            } catch { warning = error.localizedDescription }
-                        }
-                        .buttonStyle(OutlineButton())
-                    }
-                    Button(row.isComment ? "Resolve" : "Reject") { perform(.close) }.buttonStyle(OutlineButton())
-                    if !row.isComment {
-                        if row.anchor.file != p.activeID {
-                            Button("Show Source") { p.revealSuggestion(row) }.buttonStyle(MainButton())
-                        } else {
-                            Button("Accept") { perform(.accept) }.buttonStyle(MainButton())
-                                .disabled(stale || row.diverged || p.held(row))
-                        }
-                    }
-                }
+                decisions(buttons)
             }
-            .disabled(p.switchingBranch || p.checkoutBlocked)
         }
     }
 
-    private func closed(stale: Bool) -> some View {
+    private func decisions(_ buttons: [DiscussionUI.Button]) -> some View {
+        ForEach(buttons, id: \.action) { button in
+            Group {
+                let title = button.action.title
+                switch button.action {
+                case .latest: Button(title) { p.confirmReview(row) }.buttonStyle(MainButton())
+                case .rejectVersion: Button(title) { perform(.close) }.buttonStyle(OutlineButton())
+                case .resolve, .reject: Button(title) { perform(.close) }
+                case .reattach:
+                    Button(title) {
+                        do {
+                            destination = try p.selectedCommentTarget(file: row.anchor.file)
+                            warning = ""
+                        } catch { warning = error.localizedDescription }
+                    }.buttonStyle(OutlineButton())
+                case .source: Button(title) { p.revealSuggestion(row) }.buttonStyle(MainButton())
+                case .accept: Button(title) { perform(.accept) }.buttonStyle(.borderedProminent)
+                case .reopenComment, .reopenSuggestion: Button(title) { perform(.reopen) }.buttonStyle(OutlineButton())
+                }
+            }
+            .disabled(!button.enabled)
+        }
+    }
+
+    private func closed(_ buttons: [DiscussionUI.Button], stale: Bool) -> some View {
         VStack(spacing: 5) {
             if !reply.isEmpty {
                 Text(verbatim: reply).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
@@ -517,18 +551,13 @@ struct SuggestionDetail: View {
             }
             HStack(spacing: 7) {
                 if !reply.isEmpty {
-                    ToolButton("doc.on.doc", "Copy unsent reply", small: true) { p.copyReviewText(reply) }
-                    ToolButton("trash", "Discard reply", small: true) { book.forget(row.id, branch) }
+                    Button(DiscussionUI.Composer.discard, action: discardReply)
                 }
                 Spacer(minLength: 1)
-                if row.state == "closed" {
-                    if stale && !row.isComment {
-                        Text("Original passage changed").font(.caption).foregroundStyle(Paint.faint)
-                    } else {
-                        Button(row.isComment ? "Reopen Comment" : "Reopen Suggestion") { perform(.reopen) }
-                            .buttonStyle(OutlineButton()).disabled(p.checkoutBlocked || p.switchingBranch)
-                    }
+                if row.state == "closed" && stale && !row.isComment {
+                    Text("Original passage changed").font(.caption).foregroundStyle(Paint.faint)
                 }
+                decisions(buttons)
             }
         }
     }

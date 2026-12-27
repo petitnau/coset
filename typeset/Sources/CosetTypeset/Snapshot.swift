@@ -1,39 +1,7 @@
-import CryptoKit
 import Foundation
-
-/// A snapshot is complete. Paths are relative to the project root. Only the
-/// opaque assets are read from disk, with their contents checked on first use.
-public struct BuildInput: Sendable {
-    public let root: URL
-    public let master: String
-    public let source: [String: Data]
-    public let assets: [String: String]
-    public let full: Bool
-
-    public init(
-        root: URL, master: String, source: [String: Data], assets: [String: String] = [:], full: Bool = false
-    ) {
-        self.root = root
-        self.master = master
-        self.source = source
-        self.assets = assets
-        self.full = full
-    }
-
-    /// The standalone library defaults to SHA-256. A host with an existing
-    /// content-addressed asset store can supply its own digest to Typesetter.
-    public static func digest(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
-    var job: String { ((master as NSString).lastPathComponent as NSString).deletingPathExtension }
-
-    static func validPath(_ name: String) -> Bool {
-        !name.isEmpty && !name.hasPrefix("/") && !name.contains("\0")
-            && name.split(separator: "/", omittingEmptySubsequences: false)
-                .allSatisfy { !$0.isEmpty && !$0.hasPrefix(".") }
-    }
-}
+#if os(Windows)
+import CWindowsTeX
+#endif
 
 /// A hint about the next likely edit. A wrong or stale hint cannot authorize
 /// reusing any bytes of an input.
@@ -68,6 +36,8 @@ public struct TypesetResult: Sendable {
     /// Basenames reported by a successful normal pass. No project paths
     /// or speculative preview inputs are used to refine editor completions.
     public internal(set) var installedPackages: Set<String>?
+    /// Unique, literal reference values from this pass, independent of any previous PDF.
+    public internal(set) var labelNumbers: [String: String] = [:]
     public internal(set) var waitingForAsset = false
     public internal(set) var accelerated = false
     public internal(set) var resumed = false
@@ -78,7 +48,11 @@ public struct TypesetResult: Sendable {
 
 struct TypesetError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let log: String?
+    init(_ message: String, log: String? = nil) {
+        self.message = message
+        self.log = log
+    }
     var errorDescription: String? { message }
 }
 
@@ -102,9 +76,20 @@ final class Scratch {
 
     init(copying original: URL, as name: String) throws {
         url = Self.location(name)
-        if clonefile(original.path, url.path, UInt32(CLONE_NOFOLLOW)) != 0 {
-            try FileManager.default.copyItem(at: original, to: url)
+        try Self.copy(original, url)
+    }
+
+    static func copy(_ source: URL, _ destination: URL) throws {
+        #if os(Windows)
+        guard coset_tex_copy_scratch(source.path, destination.path) == 1 else {
+            throw TypesetError("Could not copy the temporary typesetting files.")
         }
+        #else
+        #if os(macOS)
+        if clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 { return }
+        #endif
+        try FileManager.default.copyItem(at: source, to: destination)
+        #endif
     }
 
     init(empty name: String) throws {

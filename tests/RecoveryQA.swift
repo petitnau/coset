@@ -343,3 +343,134 @@ extension QA {
         output("PASS  Recovery distinguishes confirmed, paused, unconfirmed, private and closed projects")
     }
 }
+
+extension QA {
+    @MainActor static func checkDeviceAccess(_ key: String, store: String) async throws {
+        let home = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("Coset-Test-" + UUID().uuidString, isDirectory: true)
+        let root = home.appendingPathComponent("Paper", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        defer {
+            AccountStore.resetForTest()
+            try? FileManager.default.removeItem(at: home)
+        }
+        let library = ProjectLibrary()
+        library.start()
+        try await wait("device account") { library.canRestore }
+        try await library.register(name: "emmy", key: key)
+        let paper = try await library.create(name: "A private example")
+        guard let api = library.client, library.deviceSupport else { throw CosetError("Device support missing") }
+        let access = try await api.access(paper.id)
+        let project = Project(root: root, remote: paper, access: access)
+        project.live = false
+        project.start()
+        try await wait("legacy folder on this Mac") { project.synced && project.ready && project.shared }
+        library.bind(paper.id, username: library.username, folder: root)
+        defer { project.close() }
+
+        let file = home.appendingPathComponent("emmy.corec")
+        let setup = RecoverySession(.setup, library: library)
+        setup.computerName = "Office Mac"
+        let display = RecoveryWindow(setup)
+        defer { display.close() }
+        try await display.snapshot("DeviceIntro")
+        setup.create(at: file)
+        try await wait("save new recovery file") { !setup.busy }
+        try require(setup.step == .keep, "Could not create the file — " + setup.issue)
+        setup.copyCode()
+        guard let code = setup.board.string(forType: .string) else { throw CosetError("No disposable code") }
+        setup.savedCode = true
+        setup.enterCode()
+        setup.editCode(code)
+        setup.check()
+        try await wait("verify new recovery file") { !setup.busy }
+        guard setup.step == .confirm, let approval = setup.setupCode else {
+            throw CosetError("Missing setup code — " + setup.issue)
+        }
+        try require(try AccountStore.read() == api.account && !setup.hasUnverifiedFile && setup.typed.isEmpty,
+                    "Setup changed the account before consent")
+        setup.install()
+        try await wait("deny unapproved account") { !setup.busy }
+        try require(try AccountStore.read() == api.account && !setup.issue.isEmpty && project.synced,
+                    "An approval failure changed the account")
+        let process = Process()
+        process.executableURL = ServiceClient.tool
+        process.arguments = ["approve-device", "--store", store, "--username", library.username, "--code", approval]
+        process.standardOutput = FileHandle.nullDevice
+        try process.run()
+        try await wait("approve local setup") { !process.isRunning }
+        try require(process.terminationStatus == 0, "Operator approval failed")
+        setup.install()
+        try await wait("finish setup") { !setup.busy && !library.reconnectingFolders }
+        try require(setup.step == .finished, "Couldn’t finish device setup — " + setup.issue)
+        guard let current = library.account, let credential = current.device else {
+            throw CosetError("Missing new device")
+        }
+        try await wait("current folder rebound") { project.synced && project.sync.str("device") == credential.id }
+        try require(library.remainingFolders == 0, "Migration did not clear the folder retry list")
+        try require(library.locations[paper.id]?.url.flatMap(RecoveryFile.DirectoryID.init) == RecoveryFile.DirectoryID(root),
+                    "The migrated folder has a different volume or inode")
+        try await display.snapshot("DeviceEnabled")
+        let kit = try DeviceKit(file: RecoveryFile.read(file), code: code)
+        let travel = DeviceEnrollment(kit: kit, first: false, name: "Travel MacBook")
+        try await kit.send(travel.staged(over: kit.account))
+        await library.loadDevices()
+        try require(library.computers.count == 2, "Incorrect device list — " + library.deviceIssue)
+        let sheet = NSHostingView(rootView: DevicesSheet(library: library).background(Paint.paper).fixedSize())
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: sheet.fittingSize),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = sheet
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        window.setContentSize(sheet.fittingSize)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        capture(sheet, in: sheet.bounds, "Devices")
+
+        AccountStore.resetForTest()
+        let replacement = ProjectLibrary()
+        replacement.start()
+        try await wait("fresh computer") { replacement.canRestore }
+        let restore = RecoverySession(.restore, library: replacement)
+        restore.computerName = "Home Mac"
+        let replacementWindow = RecoveryWindow(restore)
+        defer { replacementWindow.close() }
+        restore.select(file)
+        restore.editCode(code)
+        restore.check()
+        try await wait("preview replacement") { !restore.busy }
+        try require(try AccountStore.read() == nil && restore.computers.count == 2 && restore.replacing.isEmpty,
+                    "Replacement did not default to keeping other computers")
+        restore.replacing = travel.credential.id
+        try await replacementWindow.snapshot("ReplaceComputer")
+        restore.install()
+        try await wait("confirm replacement") { !restore.busy && !replacement.refreshing }
+        try require(restore.step == .finished && replacement.locations.isEmpty && replacement.mine.count == 1,
+                    "Replacement reused an old working copy — " + restore.issue)
+        await replacement.loadDevices()
+        try require(replacement.computers.count == 2 &&
+                    !replacement.computers.contains(where: { $0.id == travel.credential.id }),
+                    "Lost device retained access")
+        replacement.deviceToRemove = replacement.computers.first { $0.id == credential.id }
+        let remove = RecoverySession(.removeDevice, library: replacement)
+        let removal = RecoveryWindow(remove)
+        defer { removal.close() }
+        remove.select(file)
+        remove.editCode(code)
+        remove.check()
+        try await wait("verify removal") { !remove.busy }
+        try require(remove.step == .confirm && project.synced, "Computer removed before confirmation")
+        try await removal.snapshot("RemoveComputer")
+        remove.install()
+        try await wait("confirm removal") { !remove.busy && project.computerRemoved }
+        try require(remove.step == .finished && replacement.computers.count == 1 &&
+                    !project.online && project.ready && !project.activeText.isEmpty && project.saveLabel == "Access removed",
+                    "Lost local paper or removal unsuccessful — " + remove.issue)
+        library.refresh()
+        try await wait("removed computer stops polling") { library.accessRemoved && library.client == nil }
+        output("PASS  Device setup verifies a new file, rebinds a folder, replaces a missing Mac and removes another only on confirmation")
+    }
+}

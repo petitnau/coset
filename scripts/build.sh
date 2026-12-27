@@ -44,7 +44,7 @@ case "${1:-}" in
             id=studio.coset.checks
         fi
         swiftflags=(-Onone -D COSET_QA -j 5)
-        more+=(tests/QA.swift tests/ReadingQA.swift tests/RecoveryQA.swift tests/ReferenceQA.swift tests/CitationQA.swift tests/CompletionQA.swift tests/WritingQA.swift)
+        more+=(tests/QA.swift tests/DesktopPairQA.swift tests/DesktopUIQA.swift tests/WorkspaceQA.swift tests/ProjectLifecycleQA.swift tests/GitQA.swift tests/ReadingQA.swift tests/RecoveryQA.swift tests/ReferenceQA.swift tests/CitationQA.swift tests/CompletionQA.swift tests/WritingQA.swift)
         ;;
     "") ;;
     *) echo "Use scripts/build.sh [--release|--nightly|--tests|--qa]" >&2; exit 2 ;;
@@ -68,9 +68,15 @@ fi
 cp mac/Info.plist "$app/Info.plist"
 if [[ "$id" != studio.coset.editor ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $id" "$app/Info.plist"
-    for property in CFBundleDocumentTypes SUFeedURL; do
-        /usr/libexec/PlistBuddy -c "Delete :$property" "$app/Info.plist"
-    done
+    /usr/libexec/PlistBuddy -c "Delete :SUFeedURL" "$app/Info.plist"
+    if /usr/libexec/PlistBuddy -c "Print :CosetCandidate" "$app/Info.plist" >/dev/null 2>&1; then
+        /usr/libexec/PlistBuddy -c "Delete :CosetCandidate" "$app/Info.plist"
+    fi
+    # Keep the Alternate Finder handler for the installable Nightly.
+    # Local and disposable QA builds have no document registration.
+    if [[ "$id" != studio.coset.nightly ]]; then
+        /usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$app/Info.plist"
+    fi
 fi
 if [[ "$id" == studio.coset.nightly ]]; then
     for property in CFBundleName CFBundleDisplayName; do
@@ -89,7 +95,7 @@ if [[ "$id" != studio.coset.nightly ]]; then
     cp "$sparkle/LICENSE" "$app/Resources/Sparkle-LICENSE.txt"
 fi
 typeset=typeset/Sources/CosetTypeset
-cp .build/Coset.icns .build/MenuTemplate.png docs/ThirdParty.txt "$typeset/Typeset.sb" "$app/Resources/"
+cp .build/Coset.icns docs/ThirdParty.txt "$typeset/Typeset.sb" "$app/Resources/"
 # Opt in explicitly. A checkout without the separate native worker still
 # builds the normal MacTeX-backed app and never downloads TeX during a build.
 if [[ "${COSET_PAGE_ENGINE:-0}" == 1 ]]; then
@@ -136,17 +142,15 @@ for arch in "${archs[@]}"; do
     swiftc "${common[@]}" -O -whole-module-optimization ${testflags[@]+"${testflags[@]}"} \
         -module-name CosetTypeset -emit-module -emit-module-path "$module/CosetTypeset.swiftmodule" \
         -emit-library -static "$typeset"/*.swift -o "$module/libCosetTypeset.a"
-    swiftc "${common[@]}" "${swiftflags[@]}" -import-objc-header mac/Bridge.h -L "$rust" -lcoset_core \
+    swiftc "${common[@]}" "${swiftflags[@]}" -import-objc-header mac/Bridge.h "$rust/libcoset_desktop.a" \
         -I "$module" -L "$module" -lCosetTypeset \
         ${sparkleflags[@]+"${sparkleflags[@]}"} \
-        mac/Coset/*.swift ${more[@]+"${more[@]}"} -o "$dir/Coset"
-    swiftc "${common[@]}" "${swiftflags[@]}" mac/Status.swift -o "$dir/CosetStatus"
+        desktop/ui/*.swift mac/Coset/*.swift ${more[@]+"${more[@]}"} -o "$dir/Coset"
     cp "$rust/coset" "$dir/Service"
 done
-for name in Coset CosetStatus Service; do
+for name in Coset Service; do
     case "$name" in
         Coset) output="$app/MacOS/Coset" ;;
-        CosetStatus) output="$app/Helpers/CosetStatus" ;;
         Service) output="$app/Helpers/coset" ;;
     esac
     if [[ ${#archs[@]} == 1 ]]; then
@@ -200,7 +204,6 @@ if [[ "$id" == studio.coset.editor && "$distribution_identity" != - ]]; then
     fi
 else
     if [[ -f "$app/Helpers/coset-tex" ]]; then sign_helper coset-tex; fi
-    sign_helper CosetStatus
     sign_helper coset
     codesign --force --sign "$identity" ${sign_options[@]+"${sign_options[@]}"} "$stage/Coset.app"
 fi

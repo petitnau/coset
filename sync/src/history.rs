@@ -6,7 +6,7 @@ use anyhow::{bail, ensure, Context, Result};
 use coset_core::{
     authorship::{valid_username, Authorship},
     digest,
-    history::TextEdit,
+    history::{Activity, TextEdit},
     paths::Policy,
     Replica, Version,
 };
@@ -36,11 +36,13 @@ enum Query {
         expanded: bool,
         before: i64,
         members: bool,
+        sessions: bool,
     },
     Text(i64),
     Blame,
     Project(timeline::Request),
     Compare(crate::comparison::Request),
+    Merge(crate::merge::Request),
 }
 
 impl Reader {
@@ -54,6 +56,11 @@ impl Reader {
         let id = request["id"].as_str().unwrap_or_default();
         let through = folder.store.latest()?;
         let query = if matches!(
+            request["op"].as_str(),
+            Some("previewMerge" | "mergeBranches" | "revertMerge" | "mergeGitAsset")
+        ) {
+            Query::Merge(crate::merge::Request::parse(folder, request)?)
+        } else if matches!(
             request["op"].as_str(),
             Some("compareBranch" | "suggestBranch")
         ) {
@@ -75,6 +82,7 @@ impl Reader {
                     expanded: request["expanded"].as_bool().unwrap_or(false),
                     before: request["before"].as_i64().unwrap_or(i64::MAX),
                     members: request["members"].as_bool().unwrap_or(false),
+                    sessions: request["sessions"].as_bool().unwrap_or(false),
                 }
             } else if request["op"] == "blame" {
                 Query::Blame
@@ -124,6 +132,9 @@ fn start(path: PathBuf) -> Result<SyncSender<Job>> {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job
                     .query
                 {
+                    Query::Merge(request) => {
+                        request.read(&path, &job.branch, &Policy::parse(&job.rules)?)
+                    }
                     Query::Compare(request) => {
                         request.read(&path, &job.branch, &Policy::parse(&job.rules)?)
                     }
@@ -152,7 +163,16 @@ struct Revision {
     writer: Option<Authorship>,
     local: bool,
     edit: Option<TextEdit>,
+    after_bookmark: bool,
     fingerprint: OnceCell<String>,
+}
+
+/// Times come from this computer's journal (file history) or the ordered receipt
+/// stream (project history). They describe observed activity, not time worked.
+pub(crate) fn same_session_time(first: Option<i64>, next: Option<i64>) -> bool {
+    first
+        .zip(next)
+        .is_some_and(|(a, b)| (0..=600_000).contains(&b.saturating_sub(a)))
 }
 
 impl Revision {
@@ -168,12 +188,20 @@ impl Revision {
         })
     }
 
-    fn same_run(&self, next: &Self) -> bool {
+    fn same_run(&self, next: &Self, sessions: bool) -> bool {
         let (Some(a), Some(b)) = (&self.edit, &next.edit) else {
             return false;
         };
         if self.path != next.path || self.origin != next.origin || self.local != next.local {
             return false;
+        }
+        if sessions {
+            if next.after_bookmark {
+                return false;
+            }
+            if self.recorded.is_some() {
+                return a.same_session(b) && same_session_time(self.recorded, next.recorded);
+            }
         }
         match (self.recorded, next.recorded) {
             (Some(t), Some(u)) => a.same_session(b) && (0..=15_000).contains(&u.saturating_sub(t)),
@@ -182,9 +210,10 @@ impl Revision {
         }
     }
 
-    fn grouped_with(&self, next: &Self) -> bool {
-        self.same_run(next)
-            && (self.recorded.is_some()
+    fn grouped_with(&self, next: &Self, sessions: bool) -> bool {
+        self.same_run(next, sessions)
+            && (sessions
+                || self.recorded.is_some()
                 || self
                     .edit
                     .as_ref()
@@ -245,6 +274,7 @@ fn group(
     doc: &mut Replica,
     id: &str,
     checks: &mut usize,
+    sessions: bool,
 ) -> Result<(usize, bool)> {
     let last = &revs[end - 1];
     let Some(edit) = &last.edit else {
@@ -255,14 +285,20 @@ fn group(
     let mut normal = None;
     let mut candidates = Vec::new();
     loop {
-        let joins = start > 0 && revs[start - 1].grouped_with(&revs[start]);
+        let joins = start > 0 && revs[start - 1].grouped_with(&revs[start], sessions);
         if !joins {
             normal.get_or_insert(start);
             if balance == 0 && end - start > 1 && start > 0 && revs[start - 1].path == last.path {
                 candidates.push(start);
             }
         }
-        if start == 0 || end - start == 100 || !revs[start - 1].same_run(&revs[start]) {
+        // A whole session has at most one net-zero candidate. With no
+        // timestamps we require contiguous changes by the very same actor.
+        // Old clients expect a fixed upper bound on the number of members.
+        if start == 0
+            || (!sessions && end - start == 100)
+            || !revs[start - 1].same_run(&revs[start], sessions)
+        {
             break;
         }
         start -= 1;
@@ -290,6 +326,7 @@ struct Index {
     doc: Replica,
     marker: Option<(String, String)>,
     revisions: Vec<Revision>,
+    bookmark: bool,
 }
 
 impl Index {
@@ -347,6 +384,7 @@ impl Index {
             {
                 self.through = seq;
                 if point.marker == self.marker {
+                    self.bookmark |= Activity::names_version(data);
                     continue;
                 }
                 if let Some((name, _)) = &point.marker {
@@ -366,6 +404,7 @@ impl Index {
                         origin,
                         recorded,
                         edit,
+                        after_bookmark: std::mem::take(&mut self.bookmark),
                         fingerprint: OnceCell::new(),
                     });
                 }
@@ -439,16 +478,18 @@ impl Index {
         let policy = Policy::parse(&job.rules)?;
         let revs = &self.revisions;
         match job.query {
-            Query::Project(_) | Query::Compare(_) => unreachable!("routed to project index"),
+            Query::Project(_) | Query::Compare(_) | Query::Merge(_) => {
+                unreachable!("routed to project index")
+            }
             Query::Blame => self.blame(path, job, &policy),
             Query::Text(seq) => {
                 let Ok(index) = revs.binary_search_by_key(&seq, |r| r.seq) else {
-                    bail!("No such file revision on this Mac.");
+                    bail!("No such file revision on this computer.");
                 };
                 let revision = &revs[index];
                 ensure!(
                     policy.allowed(&revision.path),
-                    "That path is excluded on this Mac."
+                    "That path is excluded on this computer."
                 );
                 let text = self.doc.text_at(&self.id, &revision.heads)?;
                 let mut row = revision.credit(&receipts(path, job, seq, seq)?);
@@ -462,6 +503,7 @@ impl Index {
                 expanded,
                 before,
                 members,
+                sessions,
             } => {
                 let mut end = revs.partition_point(|rev| rev.seq < before);
                 let mut page = Vec::new();
@@ -480,7 +522,7 @@ impl Index {
                     let (start, unchanged) = if expanded {
                         (end - 1, false)
                     } else {
-                        group(revs, end, &mut self.doc, &self.id, &mut checks)?
+                        group(revs, end, &mut self.doc, &self.id, &mut checks, sessions)?
                     };
                     page.push((start, end, unchanged));
                     end = start;
@@ -496,6 +538,9 @@ impl Index {
                     row["path"] = json!(r.path);
                     row["origin"] = json!(r.origin);
                     row["count"] = json!(end - start);
+                    if sessions {
+                        row["started"] = json!(revs[start].recorded);
+                    }
                     if revs[start..end].iter().any(|v| {
                         receipts.get(&v.seq).and_then(|r| r.uploader.as_ref())
                             != receipts.get(&r.seq).and_then(|r| r.uploader.as_ref())
@@ -507,7 +552,9 @@ impl Index {
                     }
                     if members && end - start > 1 {
                         row["members"] = Value::Array(
-                            revs[start..end]
+                            // A session can contain thousands of edits. Read
+                            // the rest with expanded=true and before=oldest.
+                            revs[start.max(end.saturating_sub(100))..end]
                                 .iter()
                                 .rev()
                                 .map(|v| v.credit(&receipts))

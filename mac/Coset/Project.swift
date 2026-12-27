@@ -3,10 +3,8 @@ import CosetTypeset
 import PDFKit
 import SwiftUI
 
-enum NavigationPane { case files, search, references, git }
-enum WorkspaceMode { case split, source, paper }
 enum PresentedSheet: String, Identifiable {
-    case share, log, git, branches, newFile, rename, delete, settings, marks, history, projectHistory, addLabel
+    case share, log, git, branches, newFile, rename, delete, settings, marks, history, projectHistory, catchUp, external, addLabel, replaceProject
     var id: String { rawValue }
 }
 struct Peer: Identifiable, Equatable {
@@ -31,7 +29,7 @@ struct Location: Identifiable, Equatable {
 
 final class Project: ObservableObject {
     let root: URL
-    let name: String
+    @Published var name: String
     private(set) var replica = Replica()
     private(set) var undoPositions = UndoPositions()
     let service: ServiceClient
@@ -42,9 +40,11 @@ final class Project: ObservableObject {
     private(set) var typesetter = Project.makeTypesetter()
     let references = ReferenceNavigation()
     lazy var reading = ReadingCoordinator(self)
+    lazy var searchPDF = PaperSearch(self)
+    @Published var findingPDF = false
     private(set) var readingMap: ReadingMap?
     @Published var linkScrolling = false
-    @Published var holdingPDF = false
+    var linkScrollingKey: String { projectKey + ".linkScrolling" }
     let vimStatus = VimStatus()
     private(set) lazy var vimMarks = VimMarks(defaults: defaults, projectKey: draftKey)
     let git: GitController
@@ -68,7 +68,15 @@ final class Project: ObservableObject {
     private var buildTiming = BuildTiming()
     private var lastLocalTyping = -Double.infinity
     private var syncIssue = ""
-    @Published private var journalIssue = ""
+    @Published private var journalFailure = ""
+    // A local service receipt can still arrive after a failed journal
+    // write. Until one of the two succeeds, this window is the only copy.
+    @Published private var memoryOnly = Set<String>()
+    private static let retrySave = "An edit is only in memory. Check the available disk space and choose File › Save."
+    var journalIssue: String {
+        if !journalFailure.isEmpty { return journalFailure }
+        return memoryOnly.isEmpty ? "" : Self.retrySave
+    }
     private var buildSerial = 0
     private var latestApplied = 0
     // These track unscheduled source edits too. An older full PDF must
@@ -78,12 +86,12 @@ final class Project: ObservableObject {
     @Published var pageMilliseconds: Int?
     private var paper: PaperStack? { preview?.superview as? PaperStack }
     private var verifiedPDF: Data?
-    private(set) var exporting = false
+    @Published var exporting = false
     private var assetRetries = 0
     private var gitRefresh: DispatchWorkItem?
     private var desiredPath: String?
     private var pendingAccess: FolderAccess?
-    let remote: WorkspaceProject?
+    @Published var remote: WorkspaceProject?
     private(set) var sources = [String: String]()
     private var histories = [String: UndoManager]()
     private var savedMarks = [String: AnchorPair]()
@@ -110,21 +118,55 @@ final class Project: ObservableObject {
     }
     var scrollPositions = [String: CGPoint]()
     weak var editor: SourceView?
-    weak var reviewInputArea: NSView?
+    let reviewFields = NSHashTable<ReviewFieldTarget>.weakObjects()
+    var reviewInputArea: ReviewFieldTarget? {
+        guard let window else { return nil }
+        return reviewFields.allObjects.first {
+            $0.key == suggestionPanel?.cardID && $0.window === window && $0.focus != nil
+        }
+    }
     weak var preview: PaperView?
     weak var window: NSWindow?
 
     @Published var displayName: String
     @Published var ready = false
-    @Published var files = [ProjectFile]()
+    @Published var files = [ProjectFile]() {
+        didSet {
+            if !files.elementsEqual(oldValue, by: { $0.id == $1.id && $0.path == $1.path }) {
+                cachedFileTree = nil
+            }
+        }
+    }
+    private var cachedFileTree: [SidebarUI.FileNode]?
+    var fileTree: [SidebarUI.FileNode] {
+        if let cachedFileTree { return cachedFileTree }
+        let rows = SidebarUI.tree(files, master: masterID)
+        cachedFileTree = rows
+        return rows
+    }
     @Published var openIDs = [String]()
     @Published var activeID = "" {
         didSet { if activeID != oldValue { reading.cancel() } }
     }
+    @Published private(set) var automaticBibTeX = true
     @Published var masterID = "" {
-        didSet { if masterID != oldValue { reading.reset() } }
+        didSet {
+            if masterID != oldValue {
+                cachedFileTree = nil
+                reading.reset()
+            }
+        }
     }
     @Published var sidebar = true
+    @Published var compactWindow = false
+    var showsDiscussion: Bool {
+        suggestionPanel?.cardID != nil || openDiscussions.contains { discussionAnchor(for: $0)?.file == activeID }
+    }
+    func chooseLayout(_ next: WorkspaceMode) {
+        guard !switchingBranch, editor?.hasMarkedText() != true else { return }
+        if next == .paper && showsDiscussion { leaveDiscussionFocus() }
+        layout = next
+    }
     @Published var showLineAuthors = false
     @Published var suggesting = false
     @Published var reviewView: ReviewView = .suggestions {
@@ -134,24 +176,119 @@ final class Project: ObservableObject {
     @Published var suggestions = [Suggestion]()
     let reviewInbox = ReviewInbox()
     @Published var unreadReviewIDs = Set<String>()
-    @Published var replyFocusID: String?
+    private var requestedReply: String?
     var revealReplyID: String?
     @Published var reviewFilter = ReviewFilter()
-    @Published var reviewingVersion: String?
+    @Published var reviewingVersions = [String: String]()
     var reviewIndex: [String: ReviewLocation]?
     lazy var reviewNotebook: ReviewNotebook = {
         let account = ProjectLibrary.shared.account
         let signedIn = remote != nil && account?.username == sync.str("username") && !sync.str("username").isEmpty
         return ReviewNotebook(account: signedIn ? account : nil, scope: (remote?.id ?? "") + "/" + key)
     }()
-    @Published var suggestionPanel: SuggestionPanelMode? {
-        didSet {
-            reviewingVersion = currentSuggestion?.version
-            replyFocusID = nil
-            revealReplyID = nil
-            editor?.needsDisplay = true
+    // The active card is the keyboard/navigation target. Changing it must
+    // neither collapse another card nor accept a newer version on its behalf.
+    @Published private var discussionFocus: SuggestionPanelMode?
+    @Published private(set) var openDiscussions = [SuggestionPanelMode]()
+    var suggestionPanel: SuggestionPanelMode? {
+        get { discussionFocus }
+        set {
+            if let panel = newValue, let key = panel.cardID {
+                if let i = openDiscussions.firstIndex(where: { $0.cardID == key }) {
+                    if case .comment = panel { openDiscussions[i] = panel }
+                } else {
+                    openDiscussions.append(panel)
+                }
+                if case .thread(let id) = panel, reviewingVersions[id] == nil {
+                    reviewingVersions[id] = suggestions.first { $0.id == id }?.version
+                }
+            } else if newValue == nil {
+                openDiscussions.removeAll()
+                reviewingVersions.removeAll()
+            }
+            focusDiscussion(newValue, reveal: newValue?.cardID != nil)
         }
     }
+
+    private func focusDiscussion(_ panel: SuggestionPanelMode?, reveal: Bool) {
+        if reveal { reading.cancel() }
+        discussionFocus = panel
+        requestedReply = nil
+        revealReplyID = nil
+        if let editor {
+            editor.discussion.refresh(editor, reveal: reveal)
+            editor.needsDisplay = true
+        }
+    }
+
+    func leaveDiscussionFocus() {
+        reviewNotebook.flush()
+        focusDiscussion(nil, reveal: false)
+    }
+
+    // Two cards can redraw independently. Deliver a focus request to the
+    // attached input, even if its card skipped the intervening selection.
+    func requestReplyFocus() {
+        requestedReply = suggestionPanel?.cardID
+        focusPendingReply()
+    }
+
+    func focusPendingReply() {
+        guard let key = requestedReply else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.requestedReply == key, let input = self.reviewInputArea,
+                input.key == key, let focus = input.focus else { return }
+            self.requestedReply = nil
+            focus()
+        }
+    }
+
+    func focusDiscussionField(_ key: String) {
+        guard suggestionPanel?.cardID != key,
+            let panel = openDiscussions.first(where: { $0.cardID == key }) else { return }
+        // SwiftUI may publish focus from the previous field after the user
+        // has requested a reply in another card. Keep the newer request.
+        if let requestedReply, requestedReply != key { return }
+        if let field = window?.firstResponder as? NSTextView,
+            let host = editor?.discussion.host(containing: field),
+            !reviewFields.allObjects.contains(where: { $0.key == key && $0.isDescendant(of: host) })
+        { return }
+        focusDiscussion(panel, reveal: false)
+    }
+
+    func discussionOpen(_ id: String) -> Bool {
+        openDiscussions.contains { $0.threadID == id }
+    }
+
+    func dismissDiscussion(_ panel: SuggestionPanelMode, returnToEditor: Bool = true) {
+        guard let key = panel.cardID else { return }
+        let focused = key == discussionFocus?.cardID
+        openDiscussions.removeAll { $0.cardID == key }
+        if let id = panel.threadID { reviewingVersions.removeValue(forKey: id) }
+        reviewNotebook.flush()
+        if focused {
+            let other = openDiscussions.last { discussionAnchor(for: $0)?.file == activeID }
+            focusDiscussion(other, reveal: false)
+            if returnToEditor { window?.makeFirstResponder(editor) }
+        } else if let editor {
+            editor.discussion.refresh(editor)
+            editor.needsDisplay = true
+        }
+    }
+
+    func reconcileDiscussions() {
+        guard !openDiscussions.isEmpty else { return }
+        let available = Set(suggestions.map(\.id))
+        for panel in openDiscussions {
+            guard let id = panel.threadID, !available.contains(id) else { continue }
+            let focused = discussionFocus?.cardID == panel.cardID
+            dismissDiscussion(panel, returnToEditor: false)
+            if focused {
+                suggestionPanel = reviewNotebook.find(id, liveID) == nil ? .list : .privateDraft(id)
+            }
+        }
+    }
+
     @Published var pane: NavigationPane = .files
     @Published var layout: WorkspaceMode = .split {
         willSet {
@@ -161,22 +298,38 @@ final class Project: ObservableObject {
                 savedMarks[activeID] = anchor(activeID, editor.selectedRange())
                 scrollPositions[activeID] = editor.visibleRect.origin
             }
+            if newValue == .source {
+                goToPage = false
+                if findingPDF { searchPDF.close() }
+            }
             reading.layoutChanging(to: newValue)
         }
         didSet { if layout != oldValue { references.dismiss() } }
     }
+    #if COSET_QA
+        var onRecentEdits: ((String, [FileRevision]) -> Void)?
+    #endif
     private(set) var historyBrowser: FileHistory?
     private(set) var timeline: ProjectTimeline?
+    private(set) var catchUp: PaperCatchUp?
+    private(set) var externalReview: ExternalReview?
+    @Published var editorWindowIsKey = false
+    var shownOutside = Set<String>()
+    var lastInteraction: TimeInterval = 0
     var labelDraft: ReferenceLabelDraft?
-    @Published var branchComparison: BranchComparison?
-    @Published var branchReturn: BranchReading?
+    @Published var branchMerge: BranchMerge? {
+        didSet { if oldValue !== branchMerge { oldValue?.close() } }
+    }
+    var creatingBranch = false
     @Published var sheet: PresentedSheet? {
         didSet {
             if sheet != nil { references.dismiss() }
             if sheet != .addLabel { labelDraft = nil }
-            if sheet != .branches { branchComparison = nil }
+            if sheet != .branches { branchMerge = nil; creatingBranch = false }
             if sheet != .history { historyBrowser = nil }
             if sheet != .projectHistory { timeline = nil }
+            if sheet != .catchUp { catchUp = nil }
+            if sheet != .external { externalReview = nil }
         }
     }
     @Published var targetID = ""
@@ -184,32 +337,61 @@ final class Project: ObservableObject {
     @Published var notice = ""
     @Published var status = JSON() {
         didSet {
+            if reviewer {
+                suggesting = true
+                if reviewView == .original && !oldValue.obj("sync").flag("reviewer") { reviewView = .suggestions }
+            }
             let registered = status.obj("sync").str("username")
             if !registered.isEmpty && registered != displayName { displayName = registered }
-            if status.obj("sync").flag("background") && !oldValue.obj("sync").flag("background") {
-                CosetApp.shared.showBackgroundMenu()
-            }
         }
     }
     @Published var isConnected = false
     @Published var unsent = 0
     @Published var peers = [Peer]()
+    @Published var branchVisitors = [String: BranchVisitor]()
     @Published var line = 1
     @Published var column = 1
     @Published var words = 0
-    @Published var outline = [Location]()
+    @Published var goToLine = false
+    @Published var goToPage = false
+    func promptForPage() {
+        guard lastPDF != nil, !switchingBranch else { return }
+        if layout == .source { chooseLayout(.split) }
+        if layout != .source { goToPage = true }
+    }
+    @Published var outline = [OutlineLocation]() {
+        didSet { headings = SidebarUI.headings(outline) }
+    }
+    private(set) var headings = [SidebarUI.Heading]()
     @Published var result: TypesetResult?
     @Published var lastPDF: Data?
     @Published var building = false
+    @Published var needsTeX = !TeXSetup.has("pdflatex")
     @Published var live = true
     @Published var page = 1
     @Published var pageCount = 0
     @Published var zoom = 100
-    @Published var fontSize: Double = 14
+    @Published var fontSize = Double(WorkspaceUI.Platform.mac.initialTextSize)
     @Published var search = ""
     @Published var matches = [Location]()
+    var replacementLabel: String?
+    var replacementFile: String?
     @Published var lineNumbers = true
     @Published var softWrap = true
+    @Published var highlightPairs = true {
+        didSet {
+            if highlightPairs != oldValue {
+                editor?.updatePairHover(at: nil)
+                editor?.needsDisplay = true
+            }
+        }
+    }
+    @Published var spelling = false {
+        didSet {
+            guard editor?.isContinuousSpellCheckingEnabled != spelling else { return }
+            editor?.isContinuousSpellCheckingEnabled = spelling
+        }
+    }
     @Published var linkEnvironments = true
     @Published var automaticCommands = true
     @Published var continueLists = true
@@ -224,21 +406,25 @@ final class Project: ObservableObject {
     var liveName: String { status.obj("live").str("name") }
     var liveBranches: [LiveBranch] { status.obj("live").array("branches").map(LiveBranch.init) }
     var switchPending: Bool { status.flag("switchPending") }
+    private var editSession: EditSession {
+        EditSession(
+            ready: !closed && journal != nil && journalIssue.isEmpty, switching: switchingBranch,
+            pending: switchPending, blocked: checkoutBlocked)
+    }
     var canEdit: Bool {
-        !checkoutBlocked && !switchingBranch && active?.isSource == true && !(suggesting && reviewView == .original)
+        active?.isSource == true && editSession.canEdit(suggesting: suggesting, visible: reviewView != .original)
     }
     private var draftKey: String { liveID.isEmpty ? projectKey : projectKey + ".branch." + liveID }
-    private var journalFolder: URL?
+    private var journal: EditQueue?
     var sync: JSON { status.obj("sync") }
-    var accessEnded: Bool {
-        let reason = sync.array("links").first?.str("note") ?? ""
-        return reason.contains("access has ended") || reason.contains("no longer has access")
-    }
+    var reviewer: Bool { shared ? sync.flag("reviewer") : remote?.reviewer == true && joinInProgress }
+    var computerRemoved: Bool { sync.flag("removed") }
+    var accessEnded: Bool { EditSession.accessEnded(sync) }
     var shared: Bool { !sync.str("mode").isEmpty && sync.str("mode") != "local" }
     var online: Bool { sync.flag("online") }
     var paused: Bool { sync.flag("paused") }
     var pendingUploads: Int { sync.int("pending") }
-    var uploadCount: String { pendingUploads > 1000 ? "1,000+" : String(pendingUploads) }
+    var uploadCount: String { EditSession.uploadCount(pendingUploads) }
     var checkoutBlocked: Bool { status.flag("checkoutBlocked") }
     var syncError: String {
         if !journalIssue.isEmpty { return journalIssue }
@@ -257,44 +443,50 @@ final class Project: ObservableObject {
         reviews.isEmpty && !dirty && syncError.isEmpty && isConnected && online && sync.flag("synced")
     }
     var dirty: Bool { unsent > 0 || status.str("disk") == "writing" }
-    var saveLabel: String {
-        if !journalIssue.isEmpty { return "Check local edits" }
-        if switchingBranch { return "Switching branch…" }
-        if switchPending { return "Finish branch switch" }
-        if checkoutBlocked { return "Waiting for Git" }
-        if !syncError.isEmpty { return isConnected ? "Folder sync issue" : "Reconnecting…" }
-        if !isConnected { return ready ? "Reconnecting…" : "Opening project…" }
-        if !reviews.isEmpty { return "Review external save" }
-        if dirty { return "Saving…" }
-        if !shared { return "Saved on Mac" }
-        if paused { return pendingUploads > 0 ? "Paused · \(uploadCount) pending" : "Sync paused" }
-        if accessEnded { return "Access ended · saved locally" }
-        if !online { return pendingUploads > 0 ? "Offline · \(uploadCount) pending" : "Offline · saved" }
-        if pendingUploads > 0 { return "Syncing \(uploadCount)…" }
-        return synced ? "Up to date" : "Syncing…"
+    var saveLabel: String { saveStatus.label }
+    var saveStatus: EditSession.Status {
+        EditSession(ready: isConnected, switching: switchingBranch, pending: switchPending, blocked: checkoutBlocked)
+            .status(sync: sync, opening: !ready, stopped: false, journalIssue: !journalIssue.isEmpty,
+                    error: !syncError.isEmpty, outside: !reviews.isEmpty, saving: dirty,
+                    hidden: suggesting && reviewView == .original, platform: .mac)
+    }
+    func showSaveDetails() {
+        if saveStatus == .review {
+            if canReviewOutside && !externalChanges.isEmpty { showExternalReview(); return }
+            if let draft = reviews.first(where: { !$0.external }) { showHistory(draft.fileID); return }
+        }
+        sheet = .share
     }
     func file(_ id: String) -> ProjectFile? { files.first { $0.id == id } }
     func byPath(_ path: String) -> ProjectFile? { files.first { $0.path == path } }
+    func openFile(_ path: String) {
+        if let file = byPath(path) ?? files.first(where: { $0.path.caseInsensitiveCompare(path) == .orderedSame }) {
+            select(file.id)
+        } else if !ready { desiredPath = path }
+        else { notify("This file is outside the project’s included files.") }
+    }
     var activeText: String { visibleSource(activeID) ?? "" }
     var isPreviewStale: Bool { lastPDF != nil && (result?.pdf == nil || buildSerial > latestApplied) }
     init(root: URL, initialFile: String? = nil, remote: WorkspaceProject? = nil, access: FolderAccess? = nil) {
         self.root = root
         self.remote = remote
-        self.name = remote?.name ?? root.lastPathComponent
-        key = Data(root.path.utf8).base64EncodedString()
+        self.name = remote?.name ?? LocalProjects.record(root)?.name ?? root.lastPathComponent
+        key = LocalProjects.editorKey(for: root)
         service = ServiceClient(root: root)
         git = GitController(folder: root)
         desiredPath = initialFile
         pendingAccess = access
         displayName = access?.username ?? (NSFullUserName().isEmpty ? "Writer" : NSFullUserName())
-        if let n = defaults.object(forKey: "editor.fontSize") as? Double { fontSize = n }
-        lineNumbers = defaults.object(forKey: "editor.lines") as? Bool ?? true
-        softWrap = defaults.object(forKey: "editor.wrap") as? Bool ?? true
-        linkEnvironments = defaults.object(forKey: "editor.linkEnvironments") as? Bool ?? true
-        automaticCommands = defaults.object(forKey: "editor.automaticCommands") as? Bool ?? true
-        continueLists = defaults.object(forKey: "editor.continueLists") as? Bool ?? true
+        if let size = defaults.object(forKey: WorkspaceUI.macTextSizeKey) as? Double, size.isFinite {
+            let limits = WorkspaceUI.textSizes
+            fontSize = min(Double(limits.upperBound), max(Double(limits.lowerBound), size))
+        }
+        for option in WorkspaceUI.Option.allCases {
+            let binding = option.binding
+            self[keyPath: binding.property] = defaults.object(forKey: binding.key) as? Bool ?? option.initial
+        }
         suggesting = defaults.bool(forKey: projectKey + ".suggesting")
-        linkScrolling = defaults.bool(forKey: projectKey + ".linkScrolling")
+        linkScrolling = defaults.bool(forKey: linkScrollingKey)
         live = defaults.object(forKey: projectKey + ".live") as? Bool ?? true
         service.received = { [weak self] v in self?.receive(v) }
         service.disconnected = { [weak self] why in
@@ -307,6 +499,9 @@ final class Project: ObservableObject {
         git.refresh()
         heartbeat = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let self else { return }
+            if self.branchVisitors.values.contains(where: { Date().timeIntervalSince($0.seen) > 12 }) {
+                self.branchVisitors = self.branchVisitors.filter { Date().timeIntervalSince($0.value.seen) <= 12 }
+            }
             if self.peers.contains(where: { Date().timeIntervalSince($0.seen) > 12 }) {
                 self.peers.removeAll { Date().timeIntervalSince($0.seen) > 12 }
                 self.resumePreviewIfReady()
@@ -324,6 +519,7 @@ final class Project: ObservableObject {
         editor?.vim.reset()
         reviewNotebook.flush()
         closed = true
+        searchPDF.close(forget: true)
         reading.close()
         resetPages()
         heartbeat?.invalidate()
@@ -370,6 +566,11 @@ final class Project: ObservableObject {
                 let newStatus = msg.obj("status")
                 let destination = newStatus.obj("live").str("id")
                 if destination != liveID {
+                    guard outbox.isEmpty else {
+                        journalFailure = "The branch changed with edits still queued. Reopen this folder to recover them."
+                        editor?.isEditable = false
+                        throw CosetError(journalIssue)
+                    }
                     // A snapshot from a different branch must never be merged
                     // into the replica currently in memory.
                     let fresh = Replica()
@@ -387,12 +588,11 @@ final class Project: ObservableObject {
                 syncIssue = ""
                 let draftHome = URL(fileURLWithPath: msg.str("state"))
                 state = msg.str("projectState").isEmpty ? draftHome : URL(fileURLWithPath: msg.str("projectState"))
-                journalFolder = draftHome.appendingPathComponent("Outbox", isDirectory: true)
                 do {
-                    if let journalFolder { try replayLocal(journalFolder) }
-                    journalIssue = ""
+                    try replayLocal(draftHome)
+                    journalFailure = ""
                 } catch {
-                    journalIssue =
+                    journalFailure =
                         "Coset couldn’t restore all queued edits. Keep the existing folder and its recovery files. "
                         + error.localizedDescription
                     throw CosetError(journalIssue)
@@ -411,6 +611,8 @@ final class Project: ObservableObject {
                         }
                         self.announce()
                     }
+                } else if let room = LocalProjects.record(root)?.retiredRoom, room == sync.str("room") {
+                    finishDisconnect(room)
                 } else if let remote, sync.str("room") != remote.id {
                     issue =
                         "This folder is no longer connected to this project. Open Projects to choose a new folder."
@@ -426,7 +628,7 @@ final class Project: ObservableObject {
                 {
                     refreshReviewInbox()
                 }
-                if old.flag("checkoutBlocked") != checkoutBlocked {
+                if old.flag("checkoutBlocked") != checkoutBlocked || old.flag("switchPending") != switchPending {
                     editor?.isEditable = canEdit
                     git.refresh()
                 }
@@ -448,9 +650,13 @@ final class Project: ObservableObject {
                 }
                 if !sync.flag("online") && old.obj("sync").flag("online") {
                     peers = []
+                    branchVisitors = [:]
                     resumePreviewIfReady()
                     redrawPeers()
                 }
+            case "branchPresence":
+                let id = msg.str("session")
+                if !id.isEmpty && id != session { receiveVisitor(msg) }
             case "presence": updatePeer(msg.obj("value"))
             case "change":
                 deferred.append(msg)
@@ -495,41 +701,51 @@ final class Project: ObservableObject {
         for e in events { if try replica.receive(e.str("data")) { changed = true } }
         if changed { try refresh(anchored: saved, incoming: true, followsEnd: followsEnd) }
     }
-    private func replayLocal(_ dir: URL) throws {
-        try FileManager.default.createDirectory(
-            at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let files = try FileManager.default
-            .contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
-            )
-            .filter { $0.pathExtension == "pending" }
-        var dates = [String: Date]()
-        for url in files {
-            let token = url.deletingPathExtension().lastPathComponent
-            let properties = try url.resourceValues(forKeys: [
-                .isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey,
-            ])
-            guard properties.isRegularFile == true, properties.isSymbolicLink != true else {
-                throw CosetError("Unexpected file in the local edit queue.")
-            }
-            let s = try String(contentsOf: url, encoding: .utf8)
-            var encoded = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-            encoded += String(repeating: "=", count: (4 - encoded.utf8.count % 4) % 4)
-            guard let bytes = Data(base64Encoded: encoded), !bytes.isEmpty, bytes.cosetHash == token else {
-                throw CosetError("An edit in the recovery journal failed its integrity check.")
-            }
-            dates[token] = properties.contentModificationDate
-            outbox[token] = s
+    private func replayLocal(_ home: URL) throws {
+        let queue = EditQueue(branch: liveID)
+        let pending = try queue.open(home)
+        // The journal is authoritative for persisted order. Retain any
+        // in-memory edits that survived a failed disk write during reconnect.
+        let prior = pendingOrder
+        var ordered = [String]()
+        for edit in pending {
+            let token = edit.str("token")
+            outbox[token] = edit.str("data")
+            ordered.append(token)
         }
+        let persisted = Set(ordered)
+        ordered.append(contentsOf: prior.filter { !persisted.contains($0) && outbox[$0] != nil })
+        pendingOrder = ordered
         unsent = outbox.count
-        let pending = outbox.sorted {
-            (dates[$0.key] ?? .distantFuture, $0.key) < (dates[$1.key] ?? .distantFuture, $1.key)
+        journal = queue
+        memoryOnly = Set(ordered).subtracting(persisted)
+        _ = protectLocalEdits()
+        for token in ordered {
+            guard let data = outbox[token] else { continue }
+            _ = try replica.receive(data)
         }
-        pendingOrder = pending.map(\.key)
-        for (_, delta) in pending { _ = try replica.receive(delta) }
-        for (token, delta) in pending { deliver(delta, token: token) }
+        for token in ordered {
+            if let data = outbox[token] { deliver(data, token: token) }
+        }
     }
+
+    // Called by Save and before closing. Normal offline edits were already
+    // journaled and can close immediately without a network connection.
+    func protectLocalEdits() -> Bool {
+        guard !memoryOnly.isEmpty else { return true }
+        for token in pendingOrder where memoryOnly.contains(token) {
+            guard let journal, let data = outbox[token] else { break }
+            do {
+                try journal.remember(data, token: token, branch: liveID)
+                memoryOnly.remove(token)
+            } catch { break }
+        }
+        editor?.isEditable = canEdit
+        if !memoryOnly.isEmpty { notify(Self.retrySave) }
+        else if notice == Self.retrySave { notice = "" }
+        return memoryOnly.isEmpty
+    }
+
     private func deliver(_ data: String, token: String) {
         guard service.connected else { return }
         let scope = liveID
@@ -537,14 +753,23 @@ final class Project: ObservableObject {
             guard let self, self.liveID == scope else { return }
             switch response {
             case .success(let value):
-                guard value.str("token") == token else { return }
+                guard value.str("token") == token else {
+                    self.issue = "Unexpected save receipt. Reopen this folder to recover queued edits."
+                    return
+                }
+                do { try self.journal?.acknowledge(token, branch: scope) }
+                catch {
+                    self.issue = "Couldn’t clear a saved edit from the recovery queue. " + error.localizedDescription
+                    return
+                }
+                if self.memoryOnly.contains(token) {
+                    self.memoryOnly.remove(token)
+                    self.editor?.isEditable = self.canEdit
+                    if self.memoryOnly.isEmpty && self.notice == Self.retrySave { self.notice = "" }
+                }
                 self.outbox[token] = nil
                 self.pendingOrder.removeAll { $0 == token }
                 self.unsent = self.outbox.count
-                if let folder = self.journalFolder {
-                    try? FileManager.default.removeItem(
-                        at: folder.appendingPathComponent(token + ".pending"))
-                }
             case .failure(let e): if self.service.connected && !self.checkoutBlocked { self.error(e) }
             }
         }
@@ -554,8 +779,13 @@ final class Project: ObservableObject {
     }
 
     private func changeResult(_ request: JSON) throws -> JSON {
-        if switchingBranch { throw CosetError("Wait for the branch switch to finish.") }
-        if checkoutBlocked { throw CosetError(status.str("error")) }
+        guard editSession.canAct else {
+            if switchingBranch || switchPending { throw CosetError("Wait for the branch switch to finish.") }
+            throw CosetError(syncError.isEmpty ? "Editing is paused." : syncError)
+        }
+        guard !reviewer || request.str("op").withCString(coset_reviewer_action) else {
+            throw CosetError("Reviewers can suggest changes and comment.")
+        }
         try replica.setWriter(sync.str("username"))
         let result = try replica.call(request)
         let token = result.str("token")
@@ -564,11 +794,13 @@ final class Project: ObservableObject {
             if outbox[token] == nil { pendingOrder.append(token) }
             outbox[token] = delta
             unsent = outbox.count
-            if let journalFolder {
-                do {
-                    try Data(delta.utf8)
-                        .write(to: journalFolder.appendingPathComponent(token + ".pending"), options: .atomic)
-                } catch { issue = "Cannot write the recovery journal. " + error.localizedDescription }
+            do {
+                guard let journal else { throw CosetError("Open the working folder again.") }
+                try journal.remember(delta, token: token, branch: liveID)
+            } catch {
+                memoryOnly.insert(token)
+                editor?.isEditable = false
+                notify(Self.retrySave)
             }
             deliver(delta, token: token)
         }
@@ -600,11 +832,25 @@ final class Project: ObservableObject {
         let available = Set(files.map(\.id))
         openIDs.removeAll { !available.contains($0) }
         histories = histories.filter { available.contains($0.key) }
+        let configuration = try replica.call(["op": "buildSettings"])
+        let priorMaster = masterID
+        let priorBib = automaticBibTeX
+        if let configured = file(configuration.str("master")), configured.isTeX, masterID != configured.id {
+            masterID = configured.id
+        }
+        let bib = configuration["bibliography"] as? Bool ?? true
+        if bib != automaticBibTeX { automaticBibTeX = bib }
         if file(masterID) == nil {
             let saved = defaults.string(forKey: draftKey + ".master") ?? ""
+            let directed = desiredPath.flatMap { path -> ProjectFile? in
+                guard let target = byPath(path), target.isTeX, let source = sources[target.id],
+                    let main = LocalProjects.mainDirective(source, nextTo: root.appendingPathComponent(path)),
+                    main.path.hasPrefix(root.path + "/") else { return nil }
+                return byPath(String(main.path.dropFirst(root.path.count + 1)))
+            }
             let candidate =
-                byPath(saved) ?? byPath("main.tex")
-                ?? files.first { $0.isTeX && sources[$0.id]?.contains("\\documentclass") == true }
+                byPath(saved).flatMap { $0.isTeX ? $0 : nil } ?? directed ?? byPath("main.tex")
+                ?? files.first { $0.isTeX && LocalProjects.containsClass(sources[$0.id]) }
             masterID = candidate?.id ?? files.first(where: \.isTeX)?.id ?? ""
         }
         if file(activeID) == nil {
@@ -628,7 +874,13 @@ final class Project: ObservableObject {
         editor?.updateReviewDecorations(ifNeeded: true)
         if old.filter({ !$0.isSource }) != files.filter({ !$0.isSource }) { assetRevision += 1 }
         updateIndex()
-        if hadDrafts || !reviewTexts.isEmpty {
+        if ready && (masterID != priorMaster || priorBib != automaticBibTeX) {
+            resetPages()
+            verifiedPDF = nil
+            lastPDF = nil
+            result = nil
+            if live { build(full: true) }
+        } else if hadDrafts || !reviewTexts.isEmpty {
             // Accepting an already visible suggestion often leaves every TeX
             // input unchanged. Keep both previews, zoom and scroll positions.
             let structural =
@@ -652,7 +904,7 @@ final class Project: ObservableObject {
     /// Called only with approved-source offsets, including when undo runs
     /// after a view or writing mode change. Draft text never goes to disk.
     func writeApproved(_ edits: [SourceEdit], text: String, preview: String?) throws {
-        guard let current = active, current.isSource, !switchingBranch, !checkoutBlocked, !edits.isEmpty else {
+        guard let current = active, current.isSource, editSession.canAct, !edits.isEmpty else {
             throw CosetError("The source changed during editing.")
         }
         let deleting = edits.contains { $0.range.length >= 32 && $0.text.isEmpty }
@@ -717,10 +969,10 @@ final class Project: ObservableObject {
     @discardableResult
     func writeReference(_ files: [String], commands: [JSON], tracked: Bool, cursor: AnchorPair?) throws -> [String]
     {
-        guard files.count == commands.count, !files.isEmpty, !switchingBranch, !checkoutBlocked,
-            files.allSatisfy({ file($0)?.isTeX == true })
+        guard files.count == commands.count, !files.isEmpty, editSession.canAct,
+            files.allSatisfy({ file($0)?.isSource == true })
         else {
-            throw CosetError("The reference or target file is no longer available.")
+            throw CosetError("A source file is no longer available.")
         }
         let now = Int(Date().timeIntervalSince1970 * 1000)
         var groups = [JSON]()
@@ -772,6 +1024,7 @@ final class Project: ObservableObject {
     func select(_ id: String) {
         guard let f = file(id) else { return }
         if activeID != id {
+            if suggestionPanel?.cardID != nil, discussionAnchor?.file != id { leaveDiscussionFocus() }
             editor?.vim.reset()
             if let editor, !activeID.isEmpty {
                 if editor.vim.enabled { vimMarks.set("\"", at: editor.selectedRange().location, in: self) }
@@ -789,18 +1042,52 @@ final class Project: ObservableObject {
         defaults.set(f.path, forKey: draftKey + ".active")
         announce()
     }
+    func adjacentTab(backward: Bool) {
+        guard let index = openIDs.firstIndex(of: activeID),
+              let target = ReadingUI.adjacentTab(index, count: openIDs.count, backward: backward)
+        else { return }
+        select(openIDs[target])
+    }
     func closeTab(_ id: String) {
         guard openIDs.count > 1, let index = openIDs.firstIndex(of: id) else { return }
         openIDs.remove(at: index)
         if id == activeID { select(openIDs[min(openIDs.count - 1, index)]) }
     }
-    func navigate(_ id: String, line: Int) {
-        select(id)
-        DispatchQueue.main.async { [weak self] in self?.editor?.jump(to: line) }
+    /// A jump from an asset or PDF-only mode has to wait for SwiftUI to mount
+    /// the editor. Cancel the request if another navigation wins before then.
+    func withSourceEditor(_ id: String, perform: @escaping (SourceView) -> Void) {
+        let branch = liveID
+        func apply(_ attempt: Int) {
+            guard !closed, activeID == id, liveID == branch, !switchingBranch, layout != .paper else { return }
+            if let editor, editor.window != nil, editor.fileID == id {
+                perform(editor)
+            } else if attempt < 8 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { apply(attempt + 1) }
+            }
+        }
+        apply(0)
     }
-    func setMaster(_ file: ProjectFile) {
-        guard file.isTeX else { return }
+    func visitFile(_ id: String, remember: Bool = true) {
+        guard file(id) != nil, !switchingBranch, editor?.hasMarkedText() != true else { return }
+        if remember && id != activeID { references.rememberPosition() }
+        if showsDiscussion { leaveDiscussionFocus() }
+        if layout == .paper { layout = .split }
+        select(id)
+    }
+    func navigate(_ id: String, line: Int) {
+        guard file(id)?.isSource == true, !switchingBranch, editor?.hasMarkedText() != true else { return }
+        references.rememberPosition()
+        visitFile(id, remember: false)
+        withSourceEditor(id) { $0.jump(to: line) }
+    }
+    func setMaster(_ file: ProjectFile, automatic: Bool? = nil) {
+        guard file.isTeX, !reviewer, !switchingBranch, !checkoutBlocked else { return }
+        let automatic = automatic ?? automaticBibTeX
+        do {
+            try change(["op": "setBuildSettings", "id": file.id, "bibliography": automatic])
+        } catch { self.error(error); return }
         resetPages()
+        automaticBibTeX = automatic
         masterID = file.id
         updateIndex()
         defaults.set(file.path, forKey: draftKey + ".master")
@@ -810,9 +1097,11 @@ final class Project: ObservableObject {
         build(full: true)
     }
     func choosePane(_ p: NavigationPane) {
+        if p != .discussions, case .list = suggestionPanel { focusDiscussion(nil, reveal: false) }
         pane = p
         sidebar = true
         if p == .git { git.refresh() }
+        if p == .references || p == .issues { references.updateReport() }
     }
     func reveal(_ f: ProjectFile? = nil) {
         if let f {
@@ -827,15 +1116,15 @@ final class Project: ObservableObject {
             NSWorkspace.shared.open(try FileHistory.recoveryFolder(state))
         } catch { self.error(error) }
     }
-    func showHistory(_ id: String, revision: Int? = nil) {
+    func showHistory(_ id: String, revision: Int? = nil, session: Int? = nil) {
         guard sheet == nil, isConnected else { return }
-        let draft = reviews.first { $0.fileID == id }
+        let draft = reviews.first { !$0.external && $0.fileID == id }
         guard let path = file(id).flatMap({ $0.isSource ? $0.path : nil }) ?? draft?.path else {
             notify("Select a source file to view its history.")
             return
         }
         guard prepareHistory() else { return }
-        let browser = FileHistory(project: self, file: id, path: path, revision: revision)
+        let browser = FileHistory(project: self, file: id, path: path, revision: revision, session: session)
         historyBrowser = browser
         sheet = .history
         browser.load()
@@ -846,6 +1135,32 @@ final class Project: ObservableObject {
         timeline = browser
         sheet = .projectHistory
         browser.load()
+    }
+    func showCatchUp() {
+        guard sheet == nil, isConnected, !switchingBranch, prepareHistory() else { return }
+        let browser = PaperCatchUp(self)
+        catchUp = browser
+        sheet = .catchUp
+        browser.refresh()
+    }
+
+    var outsidePrompt: OutsideReviewPrompt {
+        OutsideReviewPrompt(reviews, shown: shownOutside, active: activeID)
+    }
+
+    var canReviewOutside: Bool {
+        ready && isConnected && editSession.canAct && !exporting && !joinInProgress
+    }
+
+    func showExternalReview(_ row: FileRevision? = nil) {
+        guard sheet == nil, canReviewOutside else { return }
+        let prompt = outsidePrompt
+        guard let first = row ?? prompt.first, prompt.tokens.contains(first.token), prepareHistory() else { return }
+        shownOutside = prompt.tokens
+        let browser = ExternalReview(self)
+        externalReview = browser
+        sheet = .external
+        browser.compare(first)
     }
     private func prepareHistory() -> Bool {
         editor?.vim.flushMapping()
@@ -863,6 +1178,12 @@ final class Project: ObservableObject {
     }
     func saveNow(_ completion: (() -> Void)? = nil) {
         editor?.vim.flushMapping()
+        let retry = memoryOnly
+        let protected = protectLocalEdits()
+        for token in pendingOrder where retry.contains(token) {
+            if let data = outbox[token] { deliver(data, token: token) }
+        }
+        guard protected else { return }
         guard service.connected else {
             notify("Waiting for the local service")
             return
@@ -876,7 +1197,15 @@ final class Project: ObservableObject {
                     self.issue = "Some edits have not been accepted by the project service."
                     return
                 }
-                if let completion { completion() } else { self.notify("Saved to \(self.name)") }
+                if let completion {
+                    completion()
+                } else if !self.externalChanges.isEmpty {
+                    self.notify("External changes still need review")
+                } else if self.checkoutBlocked || self.switchPending || !self.syncError.isEmpty {
+                    self.notify(self.saveLabel)
+                } else {
+                    self.notify("Saved to \(self.name)")
+                }
             case .failure(let e): self.error(e)
             }
         }
@@ -892,27 +1221,45 @@ final class Project: ObservableObject {
             }
         }
     }
+    var canSavePrivateCopy: Bool {
+        ready && isConnected && !switchingBranch && !dirty && !exporting && journalIssue.isEmpty
+    }
+    func exportPrivateCopy() {
+        guard canSavePrivateCopy else {
+            notify("Wait for the local save to finish.")
+            return
+        }
+        service.send(["op": "exportLocalCopy"]) { [weak self] result in
+            do {
+                let path = try result.get().str("folder")
+                guard !path.isEmpty else { throw CosetError("Couldn’t save a private copy.") }
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path, isDirectory: true)])
+            } catch { self?.error(error) }
+        }
+    }
 }
 
 extension Project {
-    func showLiveBranches() {
+    func showLiveBranches(creating: Bool = false) {
         guard sheet == nil, !switchingBranch, ready else { return }
         git.refresh()
+        creatingBranch = creating && !reviewer
         sheet = .branches
     }
 
     func createBranch(_ name: String) {
-        changeBranch(["op": "createBranch", "name": name.trimmingCharacters(in: .whitespacesAndNewlines)])
+        guard !reviewer, let request = LiveBranch.change("createBranch", name) else { return }
+        changeBranch(request)
     }
 
     func switchBranch(to id: String) {
-        guard liveID != id else { return }
-        changeBranch(["op": "switchBranch", "to": id])
+        guard liveID != id, let request = LiveBranch.change("switchBranch", id) else { return }
+        changeBranch(request)
     }
 
     func retryBranch() {
-        guard switchPending else { return }
-        changeBranch(["op": "retryBranch"])
+        guard switchPending, let request = LiveBranch.change("retryBranch") else { return }
+        changeBranch(request)
     }
 
     private func changeBranch(_ request: JSON) {
@@ -969,8 +1316,7 @@ extension Project {
     }
 
     private func resetDraft(to id: String) {
-        branchComparison = nil
-        branchReturn = nil
+        branchMerge = nil
         let nextKey = id.isEmpty ? projectKey : projectKey + ".branch." + id
         if ready {
             if let editor, !activeID.isEmpty {
@@ -986,6 +1332,7 @@ extension Project {
             }
         }
         ready = false
+        searchPDF.close(forget: true)
         reading.reset()
         readingMap = nil
         deferredWork?.cancel()
@@ -1006,6 +1353,7 @@ extension Project {
         lastPDF = nil
         verifiedPDF = nil
         page = 1
+        goToPage = false
         pageCount = 0
         assetRevision += 1
         editor?.authorRuler?.synchronize(visible: false)
@@ -1020,6 +1368,7 @@ extension Project {
         suggestions = []
         suggestionPanel = nil
         peers = []
+        journal = nil
         outbox.removeAll()
         pendingOrder.removeAll()
         unsent = 0
@@ -1080,6 +1429,7 @@ extension Project {
     private func updatePeer(_ v: JSON) {
         let key = v.str("session")
         guard !key.isEmpty, key != session else { return }
+        if branchVisitors[key] != nil { branchVisitors.removeValue(forKey: key) }
         if v.flag("leave") {
             peers.removeAll { $0.id == key }
             resumePreviewIfReady()
@@ -1108,10 +1458,15 @@ extension Project {
                 return (peer, range)
             }
     }
-    func locate(_ p: Peer) {
-        select(p.file)
-        DispatchQueue.main.async { [weak self] in
-            if let range = self?.resolve(p.file, p.mark) { self?.editor?.showRange(range, select: false) }
+    func locate(_ peer: Peer) {
+        guard editor?.hasMarkedText() != true, let current = presentPeers.first(where: { $0.id == peer.id }),
+            let file = file(current.file) else { notify("This coauthor’s location is unavailable"); return }
+        references.rememberPosition()
+        visitFile(file.id, remember: false)
+        guard file.isSource else { return }
+        withSourceEditor(file.id) { [weak self] editor in
+            guard let range = self?.resolve(file.id, current.mark) else { return }
+            editor.showRange(range, select: true)
         }
     }
 
@@ -1153,7 +1508,7 @@ extension Project {
     private func shouldHoldPreview(incoming: Bool) -> Bool {
         lastPDF != nil && (editor?.vim.awaitingReplacement == true || (incoming && peers.contains { $0.replacing }))
     }
-    private func resumePreviewIfReady() {
+    func resumePreviewIfReady() {
         guard let heldPreview else { return }
         let incoming = heldPreview == .incoming
         guard !shouldHoldPreview(incoming: incoming) else { return }
@@ -1182,7 +1537,7 @@ extension Project {
             building = false
             return
         }
-        guard live else {
+        guard live, !needsTeX else {
             buildSerial += 1
             return
         }
@@ -1244,6 +1599,7 @@ extension Project {
         guard let master else { return nil }
         var source = [String: Data]()
         var assets = [String: String]()
+        var copies = [String: URL]()
         for f in files {
             if f.isSource {
                 let include = edition.map { $0 == .proposed } ?? (reviewView != .original)
@@ -1252,12 +1608,24 @@ extension Project {
                 source[f.path] = Data(text.utf8)
             } else {
                 assets[f.path] = f.asset
+                // The compiler verifies live figures off the UI thread and
+                // reuses the same digest while the outside file is pending.
+                if let cached = heldAsset(f) { copies[f.path] = cached }
             }
         }
-        return BuildInput(root: root, master: master.path, source: source, assets: assets, full: full)
+        return BuildInput(root: root, master: master.path, source: source, assets: assets,
+                          assetCopies: copies, full: full, automaticBibTeX: automaticBibTeX)
     }
     func build(full: Bool = false) {
         guard !closed else { return }
+        if needsTeX || full {
+            let missing = !TeXSetup.has("pdflatex")
+            if needsTeX != missing { needsTeX = missing }
+            if missing {
+                if full { notify("Install MacTeX for PDF preview. See Help → Get MacTeX.") }
+                return
+            }
+        }
         if full { resetPages() }
         let version = pageVersion
         cancelBuildTimer()
@@ -1315,10 +1683,14 @@ extension Project {
     func jumpToPDF() { reading.toPDF() }
     func export() {
         guard !exporting, let plan = ReviewExport(self) else { return }
+        guard TeXSetup.has("pdflatex") else {
+            notify("Install MacTeX to export a PDF. See Help → Get MacTeX.")
+            return
+        }
         let choice = PDFExportChoice(plan)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
-        panel.nameFieldStringValue = name + ".pdf"
+        panel.nameFieldStringValue = pdfFileName
         let fallback = result?.pdf == nil && !plan.hasEdits ? verifiedPDF : nil
         panel.title = fallback == nil ? "Export PDF" : "Export last successful PDF"
         if plan.proposed != nil {
@@ -1336,38 +1708,50 @@ extension Project {
         }
         let done: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
-            let input = plan.input(choice.edition)
-            self.exporting = true
-            self.notify(fallback == nil ? "Typesetting for export…" : "Exporting previous PDF…")
-            DispatchQueue.global(qos: .userInitiated)
-                .async {
-                    let saved = Result {
-                        let data: Data
-                        if let fallback {
-                            data = fallback
-                        } else {
-                            let clean = Typesetter(assetDigest: { $0.cosetHash }).build(input)
-                            guard let pdf = clean.pdf else {
-                                throw CosetError(
-                                    "Export failed. " + (clean.problems.first?.message ?? "No PDF was produced."))
-                            }
-                            data = pdf
-                        }
-                        try data.write(to: url, options: .atomic)
-                    }
-                    DispatchQueue.main.async {
-                        self.exporting = false
-                        switch saved {
-                        case .success: self.notify("PDF exported")
-                        case .failure(let e): self.error(e)
-                        }
-                    }
-                }
+            self.preparePDF(plan.input(choice.edition), fallback: fallback, saveTo: url) { _ in
+                self.notify("PDF exported")
+            }
         }
         if let window {
             panel.beginSheetModal(for: window, completionHandler: done)
         } else {
             done(panel.runModal())
+        }
+    }
+
+    /// Export, copying, printing and system sharing use the same frozen inputs.
+    /// Only the save sheet can authorize writing a previous successful PDF.
+    func preparePDF(_ input: BuildInput, fallback: Data? = nil, saveTo url: URL? = nil,
+                    deliver: @escaping (Data) -> Void) {
+        guard !closed, !exporting, !switchingBranch, fallback == nil || url != nil else { return }
+        exporting = true
+        notify(fallback == nil ? "Preparing PDF…" : "Exporting previous PDF…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let prepared = Result<Data, Error> {
+                let data: Data
+                if let fallback {
+                    data = fallback
+                } else {
+                    let engine = Typesetter(assetDigest: { $0.cosetHash })
+                    defer { engine.close() }
+                    let clean = engine.build(input)
+                    guard let pdf = clean.pdf else {
+                        throw CosetError(clean.problems.first?.message ?? "No PDF was produced.")
+                    }
+                    data = pdf
+                }
+                if let url { try data.write(to: url, options: .atomic) }
+                return data
+            }
+            DispatchQueue.main.async {
+                self.exporting = false
+                guard !self.closed else { return }
+                self.notice = ""
+                switch prepared {
+                case .success(let pdf): deliver(pdf)
+                case .failure(let e): self.error(e)
+                }
+            }
         }
     }
 
@@ -1383,16 +1767,12 @@ extension Project {
         references.invalidate(self, after: delay)
         let revision = indexRevision
         let text = activeText
-        let snapshot = visibleSources
-        let order = files.filter { $0.id == masterID } + files.filter { $0.id != masterID }
         let work = DispatchWorkItem { [weak self] in
-            let count = text.split(whereSeparator: \.isWhitespace).count
-            let locations = Self.headings(in: order, sources: snapshot)
+            let count = SourceFormat.wordCount(text)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.indexRevision == revision, !self.closed else { return }
                 self.indexWork = nil
                 if self.words != count { self.words = count }
-                if self.outline != locations { self.outline = locations }
                 if !self.search.isEmpty { self.searchAll() }
             }
         }

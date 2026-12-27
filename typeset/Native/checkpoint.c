@@ -74,6 +74,26 @@ void coset_init(void)
     if (setrlimit(RLIMIT_NOFILE, &files) || setrlimit(RLIMIT_FSIZE, &bytes)) _exit(72);
 }
 
+/* Resolve the open file inside the worker. A stale procfs link, deleted
+ * file or truncated path cannot be used to reopen a stream in a child. */
+#ifdef __linux__
+int coset_descriptor_path(int fd, char *out)
+{
+    char name[64];
+    struct stat stream, path;
+    int n = snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
+    if (n <= 0 || (size_t)n >= sizeof(name)) return -1;
+    ssize_t used = readlink(name, out, PATH_MAX);
+    if (used <= 0 || used >= PATH_MAX) return -1;
+    out[used] = 0;
+    if (*out != '/' || fstat(fd, &stream) || stat(out, &path)
+        || stream.st_dev != path.st_dev || stream.st_ino != path.st_ino) return -1;
+    return 0;
+}
+#else
+#define coset_descriptor_path(fd, out) fcntl((fd), F_GETPATH, (out))
+#endif
+
 /* Fork copies stdio's buffers but shares kernel file offsets. Flush outputs
  * and record the underlying offsets (not ftell's logical read position).
  * The parent then never reads or writes a TeX stream again. */
@@ -90,7 +110,7 @@ static void save_streams(FILE *input)
         if (!S_ISREG(st.st_mode) || (st.st_dev == focus.st_dev && st.st_ino == focus.st_ino)) _exit(74);
         struct stream *item = &streams[count++];
         item->fd = i;
-        if (fcntl(i, F_GETPATH, item->path) < 0) _exit(74);
+        if (coset_descriptor_path(i, item->path) < 0) _exit(74);
         item->position = lseek(i, 0, SEEK_CUR);
         item->flags = fcntl(i, F_GETFL) & (O_ACCMODE | O_APPEND);
         if (!strncmp(dir, item->path, n) && item->path[n] == '/') {

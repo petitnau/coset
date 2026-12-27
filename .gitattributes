@@ -1,5 +1,7 @@
 *.pdf binary
 *.png binary
 *.icns binary
+*.ico binary
+*.cmd text eol=crlf
 # Keep upstream copyright and license texts intact.
 docs/ThirdParty.txt -whitespace

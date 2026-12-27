@@ -19,7 +19,7 @@ struct ActivationView: View {
                         .frame(width: 48, height: 48).foregroundStyle(Paint.accent)
                         .background(Paint.selected, in: RoundedRectangle(cornerRadius: 13))
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("Activate Coset").font(.system(size: 22, weight: .semibold, design: .serif))
+                        Text("Activate Coset").font(.title2.bold())
                         Text("Coauthors will invite you by username.").foregroundStyle(Paint.faint)
                     }
                 }
@@ -64,7 +64,7 @@ struct ActivationView: View {
                 }
                 HStack {
                     if library.canRestore {
-                        Button("Restore Account…") { library.sheet = .recovery(.restore) }
+                        Button(AccountUI.restoreAccount) { library.sheet = .recovery(.restore) }
                             .buttonStyle(.plain).foregroundStyle(Paint.accent)
                     }
                     Spacer()
@@ -112,19 +112,38 @@ struct ActivationView: View {
 
 struct NewProjectSheet: View {
     @ObservedObject var library: ProjectLibrary
+    @State var destination: ProjectPicker.Destination
+    @State private var template = ProjectPicker.Template.cosets
     @State private var name = ""
     @State private var issue = ""
     @FocusState private var focused: Bool
+    private var title: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canShare: Bool { library.picker.online }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            PanelHeading(icon: "doc.badge.plus", title: "New Project", detail: "Owned by @" + library.username)
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Project name").fontWeight(.medium)
-                TextField("Untitled Paper", text: $name).textFieldStyle(.roundedBorder).controlSize(.large)
-                    .focused($focused)
-                Text("Coset creates a project with main.tex. You can choose a local folder next, or open it later.")
-                    .foregroundStyle(Paint.faint).font(.callout).lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
+            Text(ProjectPicker.Action.create.title(.mac)).font(.title2.weight(.semibold))
+            Form {
+                TextField(ProjectPicker.nameLabel, text: $name, prompt: Text("Untitled Paper"))
+                    .accessibilityIdentifier("projectName").focused($focused)
+                if canShare || destination == .shared {
+                    Picker(ProjectPicker.locationLabel, selection: $destination) {
+                        ForEach(ProjectPicker.Destination.allCases, id: \.self) { choice in
+                            Text(choice.title(.mac)).tag(choice)
+                        }
+                    }
+                    .accessibilityIdentifier("projectDestination")
+                }
+                Picker(ProjectPicker.templateLabel, selection: $template) {
+                    ForEach(ProjectPicker.Template.allCases, id: \.self) { paper in
+                        Text(paper.title).tag(paper)
+                    }
+                }
+                .accessibilityIdentifier("projectTemplate")
+            }
+            .disabled(library.busy)
+            if destination == .shared && !canShare {
+                Text("Connect to your account to create a shared project.").foregroundStyle(Paint.faint)
             }
             if !issue.isEmpty {
                 Text(issue).foregroundStyle(Paint.alert).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -132,20 +151,34 @@ struct NewProjectSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { library.sheet = nil }.keyboardShortcut(.cancelAction).disabled(library.busy)
-                Button(library.busy ? "Creating…" : "Create Project") { create() }.buttonStyle(MainButton())
+                Button(library.busy ? "Creating…" : destination.submit) { create() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(library.busy || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(library.busy || title.isEmpty || (destination == .shared && !canShare))
             }
         }
-        .frame(width: 392).padding(24).interactiveDismissDisabled(library.busy).onAppear { focused = true }
+        .frame(width: 350).padding(24).interactiveDismissDisabled(library.busy).onAppear { focused = true }
     }
     private func create() {
-        guard !library.busy else { return }
-        library.busy = true
+        guard !library.busy, !title.isEmpty else { return }
         issue = ""
+        let source = template.source(name: title)
+        if destination == .local {
+            let app = CosetApp.shared
+            let safe = title.replacingOccurrences(of: "/", with: "-")
+            do {
+                guard let folder = try app.createFolder(title: "New Project Folder", name: safe.hasPrefix(".") ? "Paper" : safe)
+                else { return }
+                try Data(source.utf8).write(to: folder.appendingPathComponent("main.tex"), options: .withoutOverwriting)
+                library.sheet = nil
+                DispatchQueue.main.async { app.open(folder) }
+            } catch { issue = error.localizedDescription }
+            return
+        }
+        guard canShare else { return }
+        library.busy = true
         Task { @MainActor in
             do {
-                let p = try await library.create(name: name)
+                let p = try await library.create(name: title, body: source)
                 library.busy = false
                 library.sheet = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -168,7 +201,13 @@ struct AccountSheet: View {
                     UserBadge(name: library.username, size: 45)
                     VStack(alignment: .leading, spacing: 4) {
                         Text("@" + library.username).font(.system(size: 18, weight: .semibold))
-                        Text("Coset account").foregroundStyle(Paint.faint)
+                        if library.accountStage.recovery, let publicID = try? library.account?.publicID {
+                            Button(AccountUI.copyID) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(publicID, forType: .string)
+                            }
+                            .buttonStyle(.link).help(AccountUI.publicIDHelp)
+                        }
                     }
                 } else {
                     PanelHeading(
@@ -178,31 +217,31 @@ struct AccountSheet: View {
                 Spacer()
             }
             if library.active {
-                Text(
-                    "Your account is stored in this Mac’s login Keychain. Give a project owner your username to receive an invitation."
-                )
-                .foregroundStyle(Paint.body).fixedSize(horizontal: false, vertical: true)
-                VStack(alignment: .leading, spacing: 9) {
-                    HStack {
-                        Label("Account recovery", systemImage: "lock.shield").fontWeight(.semibold)
-                        Spacer()
-                        if let date = library.recoveryChecked {
-                            Text("Verified " + date.formatted(date: .abbreviated, time: .omitted))
-                                .font(.caption).foregroundStyle(Paint.accent)
-                                .help("Last successful verification on this Mac")
+                AccountAccessSection(library: library)
+                if library.accountStage.recovery {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("Recovery file", systemImage: "lock.shield").fontWeight(.semibold)
+                            Spacer()
+                            if let date = library.recoveryChecked {
+                                Text("Verified " + date.formatted(date: .abbreviated, time: .omitted))
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .help("Last successful verification on this Mac")
+                            }
                         }
+                        HStack {
+                            if library.accountStage == .legacy {
+                                Button(AccountUI.createFile) { library.sheet = .recovery(.create) }
+                            } else {
+                                Text("Keep the file and code separately.").font(.callout).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            Button(AccountUI.verifyFile) { library.sheet = .recovery(.verify) }
+                        }
+                        .disabled(library.busy)
                     }
-                    Text("Keep access to your shared projects if you move to another Mac.")
-                        .font(.callout).foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 8) {
-                        Button("Create Recovery File…") { library.sheet = .recovery(.create) }
-                            .buttonStyle(OutlineButton())
-                        Button("Verify File…") { library.sheet = .recovery(.verify) }
-                            .buttonStyle(OutlineButton())
-                    }
-                    .disabled(library.busy)
+                    .padding(13).background(Paint.panel, in: RoundedRectangle(cornerRadius: 10))
                 }
-                .padding(13).background(Paint.panel, in: RoundedRectangle(cornerRadius: 10))
             } else if !library.loaded {
                 if library.issue.isEmpty {
                     ProgressView().controlSize(.small)
@@ -213,17 +252,15 @@ struct AccountSheet: View {
                 }
             } else {
                 if library.canRestore {
-                    Button("Restore Account…") { library.sheet = .recovery(.restore) }.buttonStyle(OutlineButton())
+                    Button(AccountUI.restoreAccount) { library.sheet = .recovery(.restore) }.buttonStyle(OutlineButton())
                 }
-                Button("Activate Coset…") {
+                Button(library.accountStage == .activating ? AccountUI.continueActivation : AccountUI.activation) {
                     library.sheet = nil
-                    library.section = .projects
+                    library.section = .invitations
                 }
                 .buttonStyle(OutlineButton())
             }
             Rule()
-            VimControls()
-            UpdateOptions()
             HStack {
                 Button("Coset Guide") {
                     library.sheet = nil

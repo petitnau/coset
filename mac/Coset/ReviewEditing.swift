@@ -83,7 +83,7 @@ extension SourceView {
         defer { if single { history.endUndoGrouping() } }
         let id = fileID
         history.registerUndo(withTarget: project) { p in
-            guard let v = p.editor, id == v.fileID, !p.switchingBranch, !p.checkoutBlocked else { return }
+            guard let v = p.editor, id == v.fileID, p.canEdit else { return }
             inverse(p, v)
         }
         history.setActionName(name)
@@ -186,26 +186,22 @@ extension SourceView {
                     ? p.replica.anchor(id, NSRange(location: end, length: 0)) : parts.last?.start.mark)
         }
         register(action) { [parts] p, editor in
-            var inverse = [SourceEdit]()
-            for (i, part) in parts.enumerated() {
-                let id = linked?.files[i] ?? owner
-                guard let current = p.sources[id] as NSString? else { return }
-                guard let at = p.replica.resolve(id, part.start.mark)?.location else { return }
-                let r = NSRange(location: at, length: part.expected.utf16.count)
-                guard NSMaxRange(r) <= current.length,
-                    current.substring(with: r).sameSource(as: part.expected),
-                    part.expected.isEmpty
-                        || p.replica.anchor(id, NSRange(location: at, length: 0)) == part.start.mark
-                else {
-                    p.notify(
-                        linked != nil
-                            ? "Undo skipped a label or reference changed by a coauthor"
-                            : parts.count > 1
-                                ? "Undo skipped delimiters changed by a coauthor"
-                                : "Undo skipped a range changed by a coauthor")
-                    return
-                }
-                inverse.append(SourceEdit(r, part.original))
+            let checks: [JSON] = parts.enumerated().map { index, part in
+                ["id": linked?.files[index] ?? owner, "a": part.start.mark.a, "expected": part.expected]
+            }
+            guard let ranges = try? p.replica.call(["op": "undoRanges", "parts": checks]).array("ranges"),
+                ranges.count == parts.count
+            else {
+                p.notify(
+                    linked != nil
+                        ? "Undo skipped a label or reference changed by a coauthor"
+                        : parts.count > 1
+                            ? "Undo skipped delimiters changed by a coauthor"
+                            : "Undo skipped a range changed by a coauthor")
+                return
+            }
+            let inverse = zip(ranges, parts).map { range, part in
+                SourceEdit(NSRange(location: range.int("start"), length: range.int("length")), part.original)
             }
             guard let first = inverse.first else { return }
             let prior = inverse.enumerated()

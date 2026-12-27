@@ -1,9 +1,24 @@
+#if os(Linux) || os(Windows)
+import Foundation
+typealias Project = VimProject
+typealias SourceView = VimSource
+typealias VimUndo = VimUndoGroup
+#else
 import AppKit
 import Combine
+typealias VimKeyEvent = NSEvent
+typealias VimUndo = UndoManager
+#endif
 
-final class VimStatus: ObservableObject {
-    @Published var mode = VimMode.normal
-    @Published var input = ""
+final class VimStatus: VimObservable {
+    #if canImport(Combine)
+    @Published
+    #endif
+    var mode = VimMode.normal
+    #if canImport(Combine)
+    @Published
+    #endif
+    var input = ""
 }
 
 /// Interprets keys for one source view. Never owns the text. All edits reenter
@@ -54,7 +69,7 @@ final class VimSession {
     private var blockEnds: (AnchorPair, AnchorPair)?
     private var mapping = [String]()
     private var pendingWork: DispatchWorkItem?
-    private var group: UndoManager?
+    private var group: VimUndo?
     private struct Change {
         let keys: [String]
         var insertion: String?
@@ -507,13 +522,16 @@ final class VimSession {
 
     /// Keep Command shortcuts, IME composition and ordinary Insert typing in
     /// AppKit. Normal-mode key comparisons use the user's keyboard layout.
-    func handle(_ event: NSEvent) -> Bool {
+    func handle(_ event: VimKeyEvent) -> Bool {
         guard enabled, !editor.hasMarkedText() else { return false }
         let flags = event.modifierFlags
         guard !flags.contains(.command) else {
             flushMapping()
             return false
         }
+        #if os(Linux) || os(Windows)
+        let key = event.key
+        #else
         let key: String
         switch event.keyCode {
         case 53: key = "<Esc>"
@@ -536,6 +554,7 @@ final class VimSession {
                 key = s
             }
         }
+        #endif
         if key == "<Esc>" || key == "<C-c>" {
             project?.references.dismiss()
             flushMapping()
@@ -598,9 +617,13 @@ final class VimSession {
                 for output in exact.output { run(output) }
                 break
             } else if candidates.contains(where: { $0.keys.starts(with: mapping) }) {
+                #if os(Linux) || os(Windows)
+                editor.scheduleMapping(options.timeout)
+                #else
                 let work = DispatchWorkItem { [weak self] in self?.flushMapping() }
                 pendingWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + Double(options.timeout) / 1000, execute: work)
+                #endif
                 break
             } else {
                 run(mapping.removeFirst())
@@ -1210,9 +1233,13 @@ final class VimSession {
         if op == "y" { registers["0"] = clip }
         if !register.isEmpty { registers[register] = clip }
         if register == "+" || register == "*" || (register.isEmpty && options.clipboard) {
+            #if os(Linux) || os(Windows)
+            editor.copy(value)
+            #else
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.setString(value, forType: .string)
+            #endif
         }
     }
     private func apply(_ range: NSRange, linewise: Bool = false) {
@@ -1314,7 +1341,12 @@ final class VimSession {
         let b = buffer
         var clip = registers[register == "\"" ? "" : register]
         if register == "+" || register == "*" || (register.isEmpty && options.clipboard) {
-            if let value = NSPasteboard.general.string(forType: .string) {
+            #if os(Linux) || os(Windows)
+            let clipboard = editor.paste()
+            #else
+            let clipboard = NSPasteboard.general.string(forType: .string)
+            #endif
+            if let value = clipboard {
                 clip = Clip(value: value, linewise: value.last?.isNewline == true)
             } else {
                 clip = nil
@@ -1561,7 +1593,12 @@ final class VimSession {
             notify(
                 settings.issues.isEmpty
                     ? "Vim configuration reloaded" : "Check Vim settings for configuration warnings.")
-        case "help": CosetApp.shared.showGuide()
+        case "help":
+            #if os(Linux) || os(Windows)
+            editor.showGuide()
+            #else
+            CosetApp.shared.showGuide()
+            #endif
         case "$": move(buffer.first(buffer.lastRow))
         case "": return
         default:

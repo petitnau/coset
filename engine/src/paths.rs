@@ -38,11 +38,12 @@ impl Policy {
             })
     }
     pub fn skip(&self, path: &str, dir: bool) -> bool {
-        Self::reserved(path)
-            || self
-                .ignore
-                .matched_path_or_any_parents(Path::new(path), dir)
-                .is_ignore()
+        Self::reserved(path) || self.ignored(path, dir)
+    }
+    pub fn ignored(&self, path: &str, dir: bool) -> bool {
+        self.ignore
+            .matched_path_or_any_parents(Path::new(path), dir)
+            .is_ignore()
     }
     pub fn allowed(&self, path: &str) -> bool {
         !self.skip(path, false) && file_type(path).is_some()

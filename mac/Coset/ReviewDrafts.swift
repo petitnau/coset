@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 
 struct ReviewDraft: Codable, Identifiable, Equatable {
     let id: String
@@ -19,7 +18,7 @@ final class ReviewNotebook: ObservableObject {
     @Published private(set) var persistent = false
     private let prefs: UserDefaults
     private let storage: String
-    private let key: SymmetricKey?
+    private let key: ReviewDraftCipher?
     private var saveWork: DispatchWorkItem?
     private var pending = false
 
@@ -27,11 +26,10 @@ final class ReviewNotebook: ObservableObject {
         prefs = defaults
         let namespace = (account?.username ?? "") + "/" + scope
         storage = "review.private.v1." + Data(namespace.utf8).cosetHash
-        key = account?.reviewDraftKey(namespace)
+        key = account.map { ReviewDraftCipher(account: $0, scope: namespace) }
         guard let key else { return }
         if let blob = prefs.data(forKey: storage) {
-            guard let box = try? ChaChaPoly.SealedBox(combined: blob),
-                let data = try? ChaChaPoly.open(box, using: key),
+            guard let data = try? key.open(blob),
                 let saved = try? JSONDecoder().decode([ReviewDraft].self, from: data)
             else { return }  // Never replace a draft we failed to decrypt.
             notes = saved
@@ -78,9 +76,9 @@ final class ReviewNotebook: ObservableObject {
         if notes.isEmpty {
             prefs.removeObject(forKey: storage)
         } else if let data = try? JSONEncoder().encode(notes),
-            let box = try? ChaChaPoly.seal(data, using: key)
+            let encrypted = try? key.seal(data)
         {
-            prefs.set(box.combined, forKey: storage)
+            prefs.set(encrypted, forKey: storage)
         } else {
             persistent = false
             return
@@ -95,13 +93,20 @@ final class CommentDraft: ObservableObject {
     let id: String
     private let path: String
     private let book: ReviewNotebook
+    private var retired = false
     @Published var text: String {
         didSet {
+            guard !retired else { return }
             book.put(
                 ReviewDraft(
                     id: id, branch: branch, thread: nil, anchor: anchor, path: path,
                     version: "", text: text))
         }
+    }
+    func clear() {
+        retired = true
+        text = ""
+        book.forget(id, branch)
     }
     init(anchor: SuggestionAnchor, project p: Project, prior: ReviewDraft? = nil) {
         self.anchor = anchor
@@ -124,26 +129,45 @@ extension Project {
         reviewNotebook.put(draft)
     }
 
-    func openDraft(_ draft: ReviewDraft) {
+    func discardDraft(_ draft: ReviewDraft) {
         guard liveID == draft.branch, !switchingBranch else { return }
+        if let panel = openDiscussions.first(where: { $0.composer?.id == draft.id }), let entry = panel.composer {
+            entry.clear()
+            dismissDiscussion(panel)
+        } else {
+            // A reply belongs to a posted discussion. Discarding it only
+            // empties its input, even if a different discussion has focus.
+            reviewNotebook.forget(draft.id, draft.branch)
+            let detached = SuggestionPanelMode.privateDraft(draft.id)
+            if openDiscussions.contains(where: { $0.cardID == detached.cardID }) {
+                dismissDiscussion(detached)
+            }
+        }
+    }
+
+    func openDraft(_ selected: ReviewDraft) {
+        guard liveID == selected.branch, !switchingBranch, let draft = reviewNotebook.find(selected.id, liveID)
+        else { return }
+        if let file = file(draft.anchor.file), file.isSource {
+            if layout == .paper { layout = .split }
+            if file.id != activeID { select(file.id) }
+        }
+        defer {
+            if unplacedDiscussion { choosePane(.discussions) }
+        }
         if let id = draft.thread {
             if let row = suggestions.first(where: { $0.id == id }) {
                 showSuggestion(row, fromDraft: true)
             } else {
                 suggestionPanel = .privateDraft(draft.id)
             }
+        } else if let open = openDiscussions.first(where: { $0.composer?.id == draft.id }) {
+            suggestionPanel = open
+            requestReplyFocus()
         } else {
-            if let target = file(draft.anchor.file), target.isSource { select(target.id) }
             suggestionPanel = .comment(CommentDraft(anchor: draft.anchor, project: self, prior: draft))
-            if let range = draft.anchor.range(in: self) {
-                revealReviewRange(activeReview?.range(range, toOriginal: false) ?? range, in: draft.anchor.file)
-            }
+            keepReviewVisible()
         }
     }
 
-    func copyReviewText(_ text: String) {
-        let board = NSPasteboard.general
-        board.clearContents()
-        if board.setString(text, forType: .string) { notify("Copied to the clipboard") }
-    }
 }

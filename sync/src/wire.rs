@@ -1,4 +1,4 @@
-//! The Mac client always uses the same service. Integration-test builds alone
+//! The production client always uses the same service. Integration-test builds alone
 //! can substitute an ephemeral loopback port. Folder state never selects a URL.
 use crate::store::MAX_CHANGE;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,8 @@ pub fn websocket_config() -> WebSocketConfig {
 pub struct Member {
     pub username: String,
     pub ticket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Hello {
@@ -39,6 +41,8 @@ pub struct Hello {
     /// Opt in per connection. A v0.4 relay ignores this extra field.
     #[serde(default)]
     pub timeline: bool,
+    #[serde(default)]
+    pub reviews: bool,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -48,6 +52,8 @@ pub enum Control {
         through: i64,
         #[serde(default)]
         timeline: bool,
+        #[serde(default)]
+        reviewer: bool,
     },
     Ack {
         tag: String,
@@ -55,6 +61,7 @@ pub enum Control {
     Error {
         message: String,
     },
+    AccessRemoved,
 }
 
 /// Authenticated uploader and first receipt time. This is separate from the

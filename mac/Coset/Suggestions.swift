@@ -1,13 +1,7 @@
 import AppKit
 import SwiftUI
 
-struct SuggestionAnchor: Equatable, Codable {
-    let file: String
-    let mark: AnchorPair
-    let original: String
-    var last: String?
-    var ambiguous: Bool?
-
+extension SuggestionAnchor {
     func range(in p: Project) -> NSRange? {
         guard ambiguous != true, let source = p.sources[file] as NSString?,
             let start = p.replica.resolve(file, mark)?.location
@@ -27,74 +21,8 @@ struct SuggestionAnchor: Equatable, Codable {
     }
 }
 
-struct ReviewNote: Equatable {
-    let id: String
-    let username: String
-    var author: String { username.isEmpty ? "Local" : "@" + username }
+extension ReviewNote {
     var ink: NSColor { username.isEmpty ? .coset : Peer.ink(for: username) }
-    let time: Int
-    let text: String
-    let mentions: [ReviewMention]
-    init(_ data: JSON) {
-        id = data.str("id")
-        username = data.str("author")
-        time = data.int("time")
-        text = data.str("text")
-        mentions = ReviewMention.parse(text)
-    }
-}
-
-struct Suggestion: Identifiable, Equatable {
-    let id: String
-    let anchor: SuggestionAnchor
-    let replacement: String
-    let note: ReviewNote
-    let replies: [ReviewNote]
-    let reviewers: [ReviewNote]
-    let state: String
-    let version: String
-    let round: String
-    let tracked: Bool
-    let diverged: Bool
-    let movedBy: ReviewNote?
-    let originalQuote: String?
-    var pending: Bool { state == "open" }
-    var isComment: Bool { anchor.original.sameSource(as: replacement) }
-    var lastActivity: Int {
-        max(note.time, movedBy?.time ?? 0, replies.last?.time ?? 0, reviewers.last?.time ?? 0)
-    }
-    var decision: String? {
-        guard !reviewers.isEmpty else { return nil }
-        let people = Set(reviewers.map(\.author)).sorted().joined(separator: ", ")
-        return (pending ? "Reopened" : title) + " by " + people
-    }
-    var title: String {
-        if state == "accepted" { return "Accepted" }
-        if state == "withdrawn" { return "Withdrawn" }
-        if state == "closed" { return isComment ? "Resolved" : "Rejected" }
-        if diverged { return "Revised offline" }
-        if isComment { return "Comment" }
-        return anchor.original.isEmpty ? "Insertion" : replacement.isEmpty ? "Deletion" : "Replacement"
-    }
-    init(_ value: JSON) {
-        id = value.str("id")
-        let data = value.obj("proposal")
-        let placement = value.obj("placement")
-        originalQuote = placement["from"] as? String
-        movedBy = originalQuote == nil ? nil : ReviewNote(placement)
-        anchor = SuggestionAnchor(
-            file: value.str("file"), mark: AnchorPair(data), original: data.str("original"),
-            last: data["last"] as? String, ambiguous: placement["ambiguous"] as? Bool)
-        replacement = data.str("replacement")
-        note = ReviewNote(data.obj("note"))
-        replies = value.array("replies").map(ReviewNote.init)
-        reviewers = value.array("reviewers").map(ReviewNote.init)
-        state = value.str("state")
-        version = value.str("version")
-        round = value.str("round")
-        tracked = value.flag("tracked")
-        diverged = value.flag("diverged")
-    }
 }
 
 enum SuggestionPanelMode {
@@ -127,13 +55,7 @@ extension Project: SourcePositions {
         return max(0, open - applied)
     }
     func reviewLabel(_ row: Suggestion) -> String {
-        if row.pending && !row.isComment && !row.diverged {
-            if isContested(row) { return "Overlapping" }
-            if reviewTexts[row.anchor.file]?.span(row.id) == nil {
-                return "Source changed"
-            }
-        }
-        return row.decision ?? row.title
+        DiscussionUI.label(row, conflict: isContested(row), held: held(row))
     }
     func isContested(_ row: Suggestion) -> Bool {
         reviewTexts[row.anchor.file]?.conflicts.contains(row.id) == true
@@ -154,10 +76,7 @@ extension Project: SourcePositions {
             guard row.pending, row.anchor.file == id, !row.isComment, !row.diverged else { return nil }
             if let changed, !changed.contains(row.id), let same = prior?.span(row.id) { return same.edit }
             guard let range = row.anchor.range(in: self) else { return nil }
-            return ProposedEdit(
-                id: row.id, range: range, replacement: row.replacement, author: row.note.author,
-                editable: row.tracked && row.note.username == sync.str("username"),
-                hasDiscussion: !row.note.text.isEmpty || !row.replies.isEmpty)
+            return row.edit(at: range, viewer: sync.str("username"))
         }
         reviewTexts[id] = candidates.isEmpty ? nil : ReviewText(source, candidates)
     }
@@ -185,13 +104,8 @@ extension Project: SourcePositions {
             reviewTexts = reviewTexts.filter { affected.contains($0.key) }
             for file in affected { rebuildReviewText(file) }
         }
-        if case .thread(let id) = suggestionPanel, !rows.contains(where: { $0.id == id }) {
-            if reviewNotebook.find(id, liveID) != nil {
-                suggestionPanel = .privateDraft(id)
-            } else {
-                suggestionPanel = .list
-            }
-        }
+        reconcileDiscussions()
+        if let editor { editor.discussion.refresh(editor) }
         editor?.needsDisplay = true
     }
 
@@ -216,6 +130,10 @@ extension Project: SourcePositions {
     }
 
     func setSuggesting(_ on: Bool) {
+        guard on || !reviewer else {
+            notify("You’re a reviewer on this project.")
+            return
+        }
         guard editor?.hasMarkedText() != true, !switchingBranch else { return }
         references.dismiss()
         editor?.vim.leaveFocus()
@@ -249,6 +167,11 @@ extension Project: SourcePositions {
     }
 
     func composeComment() {
+        if layout == .paper, active?.isSource == true, !switchingBranch, !checkoutBlocked {
+            chooseLayout(.split)
+            withSourceEditor(activeID) { [weak self] _ in self?.composeComment() }
+            return
+        }
         guard let editor, editor.fileID == activeID, !switchingBranch, !checkoutBlocked, !editor.hasMarkedText()
         else {
             notify("Select a passage or place the cursor in a source file")
@@ -277,10 +200,16 @@ extension Project: SourcePositions {
             return
         }
         let anchor = commentAnchor(mark: mark, range: range, original: original)
+        for panel in openDiscussions {
+            if case .comment(let open) = panel, open.branch == liveID, open.anchor == anchor {
+                suggestionPanel = panel
+                requestReplyFocus()
+                return
+            }
+        }
         let prior = reviewNotebook.items(liveID).first { $0.thread == nil && $0.anchor == anchor }
         suggestionPanel = .comment(CommentDraft(anchor: anchor, project: self, prior: prior))
-        if layout == .paper { layout = .split }
-        editor.scrollRangeToVisible(selected)
+        editor.discussion.refresh(editor, reveal: true)
     }
     func openSuggestions() {
         let justUpdates = openSuggestionsCount == 0 && !unreadReviewIDs.isEmpty
@@ -294,17 +223,13 @@ extension Project: SourcePositions {
     }
     func revealSuggestion(_ row: Suggestion) {
         let file = row.anchor.file
-        guard self.file(file)?.isSource == true else { return }
+        guard self.file(file)?.isSource == true, discussionRange(row.anchor, for: .thread(row.id)) != nil else {
+            choosePane(.discussions)
+            return
+        }
         if layout == .paper { layout = .split }
         if activeID != file { select(file) }
-        if let location = displayedRange(row)
-            ?? resolve(file, row.anchor.mark)
-            .map({
-                NSRange(location: $0.location, length: 0)
-            })
-        {
-            revealReviewRange(location, in: file, thread: row.id)
-        }
+        keepReviewVisible()
     }
     func showSuggestion(_ row: Suggestion, fromDraft: Bool = false, focusReply: Bool = false) {
         guard !switchingBranch, let current = suggestions.first(where: { $0.id == row.id }) else { return }
@@ -312,7 +237,7 @@ extension Project: SourcePositions {
             reviewFilter = ReviewFilter(scope: current.pending ? .open : .closed)
         }
         suggestionPanel = .thread(current.id)
-        if (fromDraft || focusReply) && current.pending { replyFocusID = current.id }
+        if (fromDraft || focusReply) && current.pending && !reviewChanged(current) { requestReplyFocus() }
         let unread = reviewInbox.newReplies(current)
         if reviewFilter.kind == .mentions {
             let me = sync.str("username")
@@ -347,7 +272,8 @@ extension Project: SourcePositions {
             "original": anchor.original, "replacement": anchor.original, "comment": draft.text,
             "time": Int(Date().timeIntervalSince1970 * 1000),
         ])
-        reviewNotebook.forget(draft.id, draft.branch)
+        draft.clear()
+        dismissDiscussion(.comment(draft), returnToEditor: false)
         try reloadSuggestions()
         if let row = suggestions.first(where: { $0.id == id }) { showSuggestion(row) }
     }
@@ -370,12 +296,12 @@ extension Project: SourcePositions {
         if action != .reopen, reviewChanged(current) {
             throw CosetError("The suggestion changed. Review the latest wording first.")
         }
-        if action == .accept || action == .close {
+        let deciding = action == .accept || action == .close
+        if deciding {
             guard reviewNotebook.find(row.id, liveID) == nil else {
                 throw CosetError("You have an unsent reply here. Send or clear it before reviewing.")
             }
         }
-        let next = action == .accept || action == .close ? reviewSuccessors(row) : nil
         var request: JSON = [
             "op": action.rawValue, "id": target, "thread": row.id, "version": row.version, "round": row.round,
             "time": Int(Date().timeIntervalSince1970 * 1000),
@@ -391,9 +317,11 @@ extension Project: SourcePositions {
             editor.rememberApproved(
                 [SourceEdit(range, row.replacement)], removed: [row.anchor.original],
                 displaced: [displaced], action: "Accept Suggestion")
-        } else if action == .reply {
+        } else if action == .reply || current.isComment {
+            // Replies and comment state don't change TeX. Refresh just the
+            // review data, leaving source selection and PDF work alone.
             try change(request)
-            reviewNotebook.forget(row.id, liveID)
+            if action == .reply { reviewNotebook.forget(row.id, liveID) }
             try reloadSuggestions()
         } else {
             let mark = editor.flatMap { anchor(activeID, $0.selectedRange()) }
@@ -401,9 +329,10 @@ extension Project: SourcePositions {
             try refresh(anchored: mark)
         }
         if let reviewed = suggestions.first(where: { $0.id == row.id }) { readReview(reviewed) }
+        if deciding, discussionOpen(row.id) { dismissDiscussion(.thread(row.id)) }
         switch action {
-        case .accept: advanceReview(next, message: "Suggestion accepted")
-        case .close: advanceReview(next, message: row.isComment ? "Comment resolved" : "Suggestion rejected")
+        case .accept: notify("Suggestion accepted")
+        case .close: notify(row.isComment ? "Comment resolved" : "Suggestion rejected")
         case .reopen:
             if let opened = suggestions.first(where: { $0.id == row.id }) {
                 showSuggestion(opened)

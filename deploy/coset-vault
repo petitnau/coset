@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Stream encrypted Coset snapshots to a separately administered recovery host.
+
+Only send runs on the relay. The receiving host starts the transfer over a
+trusted channel, assigns its own names, and never gives the sender file access.
+"""
+import argparse
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+BACKUP = Path(__file__).resolve().with_name("coset-backup")
+CHUNK = 1024 * 1024
+MAX_SNAPSHOT = 8 * 1024**3
+HEX = re.compile("[0-9a-f]{64}")
+RECEIPT = re.compile(r"(papers|access)-([0-9]{10,12})-([0-9a-f]{64})\.json")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def private(folder):
+    require(folder.is_dir() and not folder.is_symlink() and
+            folder.stat().st_uid == os.geteuid() and folder.stat().st_mode & 0o077 == 0,
+            "Choose a private directory owned by the operator")
+
+
+def publish(temporary, final):
+    # Both files share a filesystem. An existing receipt or archive is immutable.
+    temporary.flush()
+    os.fsync(temporary.fileno())
+    os.link(temporary.name, final)
+    fd = os.open(final.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def send(args):
+    require(not sys.stdout.isatty(), "Pipe the encrypted snapshot to the receiving host")
+    require(HEX.fullmatch(args.recipient_sha256), "Pin the approved public certificate")
+    with tempfile.TemporaryDirectory(dir=args.store.parent) as scratch:
+        path = Path(scratch) / "snapshot.gpg"
+        captured = int(time.time())
+        outcome = json.loads(sp.check_output([BACKUP, "save", "--store", args.store,
+                             "--recipient", args.recipient, "--recipient-sha256", args.recipient_sha256,
+                             "--output", path, *args.flags]))
+        header = {"format": 1, "kind": args.kind, "captured": captured, "bytes": path.stat().st_size,
+                  "sha256": outcome["sha256"]}
+        require(0 < header["bytes"] <= MAX_SNAPSHOT, "Snapshot size outside allowed range")
+        output = sys.stdout.buffer
+        output.write(json.dumps(header).encode("ascii") + b"\n")
+        with path.open("rb") as file:
+            shutil.copyfileobj(file, output, CHUNK)
+        output.flush()
+
+
+def header(value, kind):
+    require(type(value) is dict and set(value) == {"format", "kind", "captured", "bytes", "sha256"} and
+            value["kind"] == kind and
+            type(value["format"]) is int and value["format"] == 1 and
+            type(value["captured"]) is int and 10**9 <= value["captured"] < 10**12 and
+            type(value["bytes"]) is int and 0 < value["bytes"] <= MAX_SNAPSHOT and
+            isinstance(value["sha256"], str) and HEX.fullmatch(value["sha256"]), "Invalid backup envelope")
+    return value
+
+
+def receive(args):
+    source = sys.stdin.buffer
+    line = source.readline(1025)
+    require(line.endswith(b"\n") and len(line) <= 1024, "Missing or oversized backup header")
+    info = header(json.loads(line), args.kind)
+    now = int(time.time())
+    require(-60 <= now - info["captured"] <= 3600, "Review the snapshot age and system clocks")
+    digest = info["sha256"]
+    name = f"{args.kind}-{info['captured']}-{digest}"
+    with tempfile.NamedTemporaryFile(dir=args.vault) as out:
+        left = info["bytes"]
+        h = sha256()
+        while left:
+            buf = source.read(min(left, CHUNK))
+            require(buf, "Incomplete encrypted snapshot")
+            h.update(buf)
+            left -= len(buf)
+            out.write(buf)
+        require(not source.read(1) and h.hexdigest() == digest, "Transfer checksum or length mismatch")
+        publish(out, args.vault / (name + ".gpg"))
+    # Record success only after durable storage and a second read from disk.
+    validate(args.vault, name, info)
+    with tempfile.NamedTemporaryFile(dir=args.records) as out:
+        out.write(json.dumps(info, sort_keys=True).encode("ascii") + b"\n")
+        publish(out, args.records / (name + ".json"))
+    print(json.dumps({"receipt": name, "bytes": info["bytes"]}))
+
+
+def validate(vault, name, info):
+    path = vault / (name + ".gpg")
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size == info["bytes"],
+            "Missing or truncated encrypted snapshot")
+    h = sha256()
+    with path.open("rb") as file:
+        while buf := file.read(CHUNK):
+            h.update(buf)
+    require(h.hexdigest() == info["sha256"], "Stored archive does not match the independent receipt")
+    return path
+
+
+def retention(records, now):
+    # Read-only recommendation. No automatic deletion, including on clock jumps.
+    days, weeks, keep, older = set(), set(), [], []
+    for path in records:
+        instant = int(path.name.split("-")[1])
+        stamp = datetime.fromtimestamp(instant, timezone.utc)
+        day, week = stamp.date(), stamp.isocalendar()[:2]
+        age = now - instant
+        retain = (age < 86400 or (age < 30 * 86400 and day not in days)
+                  or (age < 183 * 86400 and week not in weeks))
+        (keep if retain else older).append(path.stem)
+        days.add(day)
+        weeks.add(week)
+    return {"retain": keep, "review": older}
+
+
+def read(args):
+    entries = sorted((p for p in args.records.iterdir()
+                      if p.name.startswith(args.kind + "-") and RECEIPT.fullmatch(p.name)),
+                     key=lambda p: int(p.name.split("-")[1]), reverse=True)
+    require(entries, "No off-server receipts have been recorded")
+    now = int(time.time())
+    if args.operation == "retention":
+        print(json.dumps(retention(entries, now)))
+        return
+    receipt = entries[0]
+    if args.operation == "verify" and args.receipt:
+        require(RECEIPT.fullmatch(args.receipt + ".json"), "Choose a recorded snapshot")
+        receipt = args.records / (args.receipt + ".json")
+    require(receipt.is_file() and not receipt.is_symlink() and receipt.stat().st_size <= 1024,
+            "Missing or invalid independent receipt")
+    info = header(json.loads(receipt.read_bytes()), args.kind)
+    name = f"{args.kind}-{info['captured']}-{info['sha256']}"
+    require(name == receipt.stem, "Receipt does not match its filename")
+    path = validate(args.vault, name, info)
+    age = now - info["captured"]
+    if args.operation == "verify":
+        # A restore rehearsal needs the offline decryption key. Never send
+        # this key or any credentials back to the relay.
+        sp.run([BACKUP, "verify", "--archive", path, "--sha256", info["sha256"], *args.flags], check=True)
+    else:
+        require(-60 <= age <= args.max_age_minutes * 60, "Last verified copy is too old or clocks disagree")
+        print(json.dumps({"ok": True, "ageSeconds": age, "receipt": name}))
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="operation", required=True)
+    producer = commands.add_parser("send", help="Send an encrypted snapshot to a trusted receiver on stdout")
+    producer.add_argument("--store", type=Path, required=True)
+    producer.add_argument("--recipient", type=Path, required=True)
+    producer.add_argument("--recipient-sha256", required=True)
+    for name in ("receive", "check", "verify", "retention"):
+        tool = commands.add_parser(name)
+        tool.add_argument("--vault", type=Path, required=True)
+        tool.add_argument("--records", type=Path, required=True)
+        if name == "check":
+            tool.add_argument("--max-age-minutes", type=int, default=30)
+        if name == "verify":
+            tool.add_argument("--receipt")
+    for subcommand in commands.choices.values():
+        subcommand.add_argument("--access-only", action="store_true", help="Use the separate access stream")
+    args = parser.parse_args()
+    args.kind = "access" if args.access_only else "papers"
+    args.flags = ["--access-only"] if args.access_only else []
+    if args.operation == "send":
+        return send(args)
+    private(args.vault)
+    private(args.records)
+    require(not args.vault.samefile(args.records), "Keep receipts in independent storage")
+    if args.operation == "receive":
+        return receive(args)
+    read(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, sp.SubprocessError) as err:
+        print(f"Coset vault check failed — {err}", file=sys.stderr)
+        sys.exit(1)

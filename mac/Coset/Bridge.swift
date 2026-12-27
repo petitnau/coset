@@ -1,9 +1,20 @@
 import Foundation
+#if os(Linux) || os(Windows)
+import CosetPlatform
+#endif
+
+#if !os(Windows)
+typealias DesktopDefaults = UserDefaults
+#endif
 
 typealias JSON = [String: Any]
 struct CosetError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    var accessRemoved = false
+    init(_ message: String, accessRemoved: Bool = false) {
+        self.message = message
+        self.accessRemoved = accessRemoved
+    }
     var errorDescription: String? { message }
 }
 
@@ -126,6 +137,7 @@ final class Replica: SourcePositions {
     }
 }
 
+#if os(macOS)
 /// Long-lived stdin/stdout bridge to the per-folder Unix socket. Line parsing
 /// and blocking writes are off the UI thread, each in strict stream order.
 final class ServiceClient {
@@ -204,13 +216,17 @@ final class ServiceClient {
             branchID = message.obj("status").obj("live").str("id")
             // Sparkle replaces the bundle while an older background agent may
             // still own this socket. Let it checkpoint and exit before the
-            // new app replays any unsent edits. Try at most once per window.
-            if retiringGeneration == nil, message.obj("status").int("diskVersion") < 9 {
+            // new app replays any unsent edits. Never attach to a second
+            // legacy helper if another app wins the race to open the folder.
+            if message.obj("status").int("diskVersion") < 13 {
+                let repeated = retiringGeneration != nil
                 retiringGeneration = token
                 send(["op": "stop"])
                 connected = false
+                if repeated { disconnected?("Close the older version of Coset to resume this folder.") }
                 return
             }
+            retiringGeneration = nil
         case "reply":
             if let complete = callbacks.removeValue(forKey: message.int("rid")) {
                 if message.flag("ok") {
@@ -264,10 +280,13 @@ final class ServiceClient {
         active = false
         generation += 1
         connected = false
+        let pending = callbacks.values
         callbacks.removeAll()
+        pending.forEach { $0(.failure(CosetError("The project closed."))) }
         let pipe = input
         queue.async { try? pipe?.close() }
         input = nil
     }
     deinit { close() }
 }
+#endif

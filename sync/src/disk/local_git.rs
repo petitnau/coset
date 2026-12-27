@@ -1,8 +1,9 @@
-//! Only a local, explicit branch switch may call this module. Nothing
+//! Only a local, explicit branch switch, merge or pull may call this module. Nothing
 //! received from the relay schedules Git or chooses a remote.
 use super::{file_type, Workspace, MAX_ASSET, TEXT_LIMIT};
 use crate::branches::{valid_name, Branch};
 use anyhow::{bail, ensure, Context, Result};
+use coset_core::{digest, path_key};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -17,18 +18,75 @@ pub(super) struct Checkout {
     create: bool,
 }
 
-fn command(root: &Path) -> Command {
+/// Never search the current project or PATH for git.exe. Prefer the
+/// application companion, then standard Git for Windows installations.
+#[cfg(windows)]
+fn git_program(root: &Path) -> Result<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(any(test, feature = "loopback-tests"))]
+    if let Some(git) = std::env::var_os("COSET_TEST_GIT") {
+        ensure!(
+            Path::new(&git).is_absolute(),
+            "Specify the absolute Git test program."
+        );
+        candidates.push(PathBuf::from(git));
+    }
+    let exe = std::env::current_exe()?;
+    if let Some(app) = exe.parent() {
+        candidates.push(app.join("Git/cmd/git.exe"));
+    }
+    for (base, relative) in [
+        ("ProgramFiles", "Git/cmd/git.exe"),
+        ("LOCALAPPDATA", "Programs/Git/cmd/git.exe"),
+    ] {
+        if let Some(base) = std::env::var_os(base) {
+            candidates.push(PathBuf::from(base).join(relative));
+        }
+    }
+    let project = root.canonicalize()?;
+    for path in candidates {
+        if !path.is_absolute() || !path.is_file() {
+            continue;
+        }
+        let program = path.canonicalize()?;
+        coset_files::require_local(&program)?;
+        ensure!(
+            !program.starts_with(&project),
+            "Cannot run Git from inside a project."
+        );
+        return Ok(PathBuf::from(coset_files::public_path(&program)?));
+    }
+    bail!("Install Git for Windows to use local Git operations.")
+}
+
+pub(crate) fn command(root: &Path) -> Result<Command> {
+    #[cfg(unix)]
     let mut cmd = Command::new("/usr/bin/git");
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(git_program(root)?);
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        // Branch recovery compares the checkout to the exact staged blobs,
+        // independently of the installer's automatic line-ending preference.
+        cmd.args(["-c", "core.autocrlf=false", "-c", "core.eol=lf"]);
+        cmd
+    };
     for (name, _) in std::env::vars_os() {
-        if name.as_encoded_bytes().starts_with(b"GIT_") {
+        if name
+            .as_encoded_bytes()
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"GIT_"))
+        {
             cmd.env_remove(name);
         }
     }
-    cmd.current_dir(root)
+    cmd.current_dir(coset_files::public_path(root)?)
         .stdin(Stdio::null())
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("LC_ALL", "C")
         .args([
             "--no-pager",
@@ -40,26 +98,47 @@ fn command(root: &Path) -> Command {
             "-c",
             "submodule.recurse=false",
         ]);
-    cmd
+    Ok(cmd)
 }
 
 fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = command(root)
+    let out = command(root)?
         .args(args)
         .output()
-        .context("Git is unavailable on this Mac.")?;
+        .context("Git is unavailable on this computer.")?;
     if !out.status.success() {
         let detail = String::from_utf8_lossy(&out.stderr);
         bail!(
-            "Git could not finish the switch. {}",
+            "Git could not finish the operation. {}",
             detail.trim().chars().take(1000).collect::<String>()
         );
     }
     Ok(out.stdout)
 }
 
-fn reference(root: &Path, name: &str) -> Result<Option<String>> {
-    let out = command(root)
+fn check_operation(root: &Path) -> Result<()> {
+    let git_dir = PathBuf::from(
+        std::str::from_utf8(&run(root, &["rev-parse", "--absolute-git-dir"])?)?.trim_end(),
+    );
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+        "BISECT_LOG",
+    ] {
+        ensure!(
+            !git_dir.join(marker).try_exists()?,
+            "Finish the current Git operation first."
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn reference(root: &Path, name: &str) -> Result<Option<String>> {
+    let out = command(root)?
         .args(["rev-parse", "--verify", "--quiet", name])
         .output()?;
     if out.status.code() == Some(1) {
@@ -123,23 +202,7 @@ impl Checkout {
         let current = local_name(&start)?;
         ensure!(root.join(".git").try_exists()?,
             "This project is inside a larger Git checkout. Open the Coset project in its own folder to switch drafts.");
-        let git_dir = PathBuf::from(
-            std::str::from_utf8(&run(root, &["rev-parse", "--absolute-git-dir"])?)?.trim_end(),
-        );
-        for marker in [
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "rebase-apply",
-            "rebase-merge",
-            "sequencer",
-            "BISECT_LOG",
-        ] {
-            ensure!(
-                !git_dir.join(marker).try_exists()?,
-                "Finish the current Git operation before switching branches."
-            );
-        }
+        check_operation(root)?;
         let mut refs = folder
             .store
             .get::<BTreeMap<String, String>>("live_git_names")?
@@ -195,7 +258,7 @@ impl Checkout {
     }
 
     fn verify_index(&self, root: &Path) -> Result<()> {
-        let result = command(root)
+        let result = command(root)?
             .args([
                 "diff",
                 "--cached",
@@ -236,6 +299,7 @@ impl Checkout {
             if !folder.file_is_allowed(path) {
                 continue;
             }
+            coset_files::check_path(path)?;
             let limit = if file_type(path) == Some(true) {
                 MAX_ASSET
             } else {
@@ -291,5 +355,168 @@ impl Checkout {
         args.push(name);
         run(&folder.root, &args)?;
         self.verify(folder, true)
+    }
+}
+
+/// A local approval names an exact pair of commits. Fetch runs in the editor
+/// before review. The folder writer never contacts a Git remote.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Pull {
+    branch: String,
+    head: String,
+    remote: String,
+    address: String,
+    remote_branch: String,
+    tip: String,
+}
+
+impl Pull {
+    fn check(&self, folder: &Workspace) -> Result<()> {
+        let root = &folder.root;
+        folder.check_branch()?;
+        ensure!(
+            root.join(".git").try_exists()?
+                && Path::new(
+                    std::str::from_utf8(&run(root, &["rev-parse", "--show-toplevel"])?)?.trim_end()
+                )
+                .canonicalize()?
+                    == *root,
+            "Open the project at the Git repository root."
+        );
+        check_operation(root)?;
+        ensure!(
+            !self.remote.is_empty()
+                && !self.remote.starts_with('-')
+                && !self.remote.contains('/')
+                && self.remote_branch != "HEAD"
+                && !self.remote_branch.starts_with('-'),
+            "Invalid Git remote or branch."
+        );
+        let tracking = format!("refs/remotes/{}/{}", self.remote, self.remote_branch);
+        run(root, &["check-ref-format", &tracking])?;
+        ensure!(
+            folder.git_head()? == Some(format!("ref: refs/heads/{}", self.branch))
+                && reference(root, "HEAD")?.as_ref() == Some(&self.head)
+                && reference(root, &tracking)?.as_ref() == Some(&self.tip)
+                && run(root, &["remote", "get-url", "--all", &self.remote])?
+                    == format!("{}\n", self.address).as_bytes(),
+            "Git changed during review. Fetch and review the incoming commits again."
+        );
+        ensure!(
+            run(
+                root,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none"
+                ]
+            )?
+            .is_empty(),
+            "Commit or move local changes before pulling."
+        );
+        // A clean porcelain status can hide modified files in sparse checkouts
+        // or with assume-unchanged. Never overwrite such a path on approval.
+        ensure!(
+            run(root, &["ls-files", "-v", "-z"])?
+                .split(|b| *b == 0)
+                .all(|s| s.is_empty() || s.starts_with(b"H ")),
+            "Check hidden or sparse Git paths before pulling."
+        );
+        Ok(())
+    }
+
+    fn preflight(&self, folder: &Workspace) -> Result<BTreeMap<String, String>> {
+        let root = &folder.root;
+        let before = tree(root, &self.head)?;
+        let after = tree(root, &self.tip)?;
+        let mut paths = BTreeSet::new();
+        let mut approved = BTreeMap::new();
+        for path in after.keys() {
+            ensure!(
+                paths.insert(path_key(path)),
+                "The incoming Git tree has colliding paths."
+            );
+        }
+        for path in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+            if before.get(path) == after.get(path) {
+                continue;
+            }
+            ensure!(
+                path != ".cosetignore",
+                "Review changes to .cosetignore outside Coset before pulling."
+            );
+            if !before.contains_key(path) {
+                // In particular, keep ignored local files that Git could
+                // otherwise replace with an incoming tracked file.
+                ensure!(
+                    matches!(std::fs::symlink_metadata(root.join(path)), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                    "A local file already exists at {path}. Move it before pulling."
+                );
+            }
+            let Some(info) = after.get(path) else {
+                if folder.file_is_allowed(path) {
+                    // A missing file differs from an empty file's digest.
+                    approved.insert(path.clone(), String::new());
+                }
+                continue;
+            };
+            ensure!(
+                info.starts_with("100644 blob ") || info.starts_with("100755 blob "),
+                "Pull contains a symbolic link or submodule at {path}."
+            );
+            if !folder.file_is_allowed(path) {
+                continue;
+            }
+            coset_files::check_path(path)?;
+            let asset = file_type(path) == Some(true);
+            let bytes = blob(root, Some(info), if asset { MAX_ASSET } else { TEXT_LIMIT })?
+                .context("Git returned an incomplete file.")?;
+            if !asset {
+                ensure!(
+                    std::str::from_utf8(&bytes).is_ok() && !bytes.contains(&0),
+                    "Incoming source is not UTF-8: {path}"
+                );
+            }
+            approved.insert(path.clone(), digest(&bytes));
+        }
+        Ok(approved)
+    }
+
+    pub(crate) fn apply(&self, folder: &Workspace) -> Result<BTreeMap<String, String>> {
+        self.check(folder)?;
+        let root = &folder.root;
+        ensure!(
+            self.head != self.tip
+                && command(root)?
+                    .args(["merge-base", "--is-ancestor", &self.head, &self.tip])
+                    .output()?
+                    .status
+                    .success(),
+            "Only a fast-forward is possible in Coset. Review divergent history in Git."
+        );
+        let approved = self.preflight(folder)?;
+        self.check(folder)?;
+        run(
+            root,
+            &[
+                "merge",
+                "--ff-only",
+                "--no-edit",
+                "--no-squash",
+                "--no-autostash",
+                "--no-overwrite-ignore",
+                "--no-stat",
+                &self.tip,
+            ],
+        )?;
+        ensure!(
+            folder.git_head()? == Some(format!("ref: refs/heads/{}", self.branch))
+                && reference(root, "HEAD")?.as_ref() == Some(&self.tip),
+            "Git moved during Pull. Check the checkout before continuing."
+        );
+        Ok(approved)
     }
 }

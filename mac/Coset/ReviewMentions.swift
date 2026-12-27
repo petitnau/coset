@@ -1,4 +1,7 @@
+import Foundation
+#if os(macOS)
 import SwiftUI
+#endif
 
 /// @names live in the encrypted comment itself. Recognize standalone
 /// account names in prose, never addresses, URLs, TeX commands or the
@@ -35,6 +38,10 @@ extension ReviewNote {
     func addresses(_ username: String) -> Bool {
         self.username != username && !username.isEmpty && mentions.contains { $0.username == username }
     }
+}
+
+#if os(macOS)
+extension ReviewNote {
     var markedText: Text {
         guard !mentions.isEmpty else { return Text(verbatim: text) }
         var result = AttributedString()
@@ -144,3 +151,4 @@ struct MentionButton: View {
         }
     }
 }
+#endif

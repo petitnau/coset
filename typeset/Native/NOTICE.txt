@@ -1,7 +1,8 @@
 Coset page worker (coset-tex)
 Copyright 2026 Coset contributors. This separately executed program is a
-modified version of pdfTeX 1.40.27 from TeX Live 2025, including Web2C,
-Kpathsea, Xpdf, zlib and libpng. See the accompanying notices and licenses.
+modified version of pdfTeX including Web2C, Kpathsea, Xpdf, zlib and libpng.
+The accompanying Source.txt identifies the exact TeX Live source archive
+and its SHA-512 digest. See the accompanying notices and licenses.
 This combined worker is distributed under the GNU General Public License,
 version 2. The Coset changes are available under version 2 or later.
 The program comes without warranty.
@@ -12,5 +13,7 @@ The worker is for temporary on-screen previews. The system installation runs
 the complete builds. This program is independent of the TeX Live maintainers.
 
 The source package accompanying the app contains the original source archive,
-changes, and build instructions. Run typeset/Native/build.sh with the macOS
-Command Line Tools to rebuild both architectures.
+changes and build instructions. Run Native/build.sh inside the source
+package with the macOS Command Line Tools or the Linux build tools.
+For a source archive from a different TeX Live year, set COSET_TEX_YEAR
+to the four digits following texlive- in the archive name.

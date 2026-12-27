@@ -51,7 +51,6 @@ coset_distribution_components() {
     "$action" "$nested/Updater.app" || return 1
     "$action" "$framework" || return 1
     "$action" "$app/Contents/Helpers/coset" || return 1
-    "$action" "$app/Contents/Helpers/CosetStatus" || return 1
     if [[ -e "$app/Contents/Helpers/coset-tex" ]]; then
         "$action" "$app/Contents/Helpers/coset-tex" || return 1
     fi

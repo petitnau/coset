@@ -1,4 +1,6 @@
+#if os(macOS)
 import AppKit
+#endif
 import Foundation
 
 /// Snapshot open folder services only. Never launch, attach or scan a
@@ -30,7 +32,7 @@ struct RecoveryStatus: Equatable {
     var closed: Int { unchecked.count }
     var warning: Bool { !concerns.isEmpty || closed > 0 }
     var title: String {
-        if !concerns.isEmpty { return "Check these papers before moving Macs" }
+        if !concerns.isEmpty { return "Check these papers before switching computers" }
         if closed > 0 {
             return closed == 1 ? "1 folder hasn’t been checked" : "\(closed) folders haven’t been checked"
         }
@@ -44,6 +46,10 @@ struct RecoveryStatus: Equatable {
         unchecked = saved.compactMap { known.contains($0.key) ? nil : $0.value }.sorted()
     }
 
+}
+
+#if os(macOS)
+extension RecoveryStatus {
     @MainActor init(library: ProjectLibrary) {
         let papers = CosetApp.shared.windows.compactMap { window -> Paper? in
             let p = window.project
@@ -75,3 +81,4 @@ extension ProjectLibrary {
         return excluded
     }
 }
+#endif

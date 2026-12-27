@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Check the service, storage pressure and fresh aggregate counters. No paper data."""
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import time
+
+MIB = 1024 * 1024
+
+
+def check(report, now, free, wal, min_space):
+    required = ("checked", "connections", "databaseBytes", "databaseLimit", "largestProjectBytes",
+                "projectLimit", "lastRefusal", "lastConnectionLimit")
+    if report.get("format") != 1 or any(type(report.get(k)) is not int or report[k] < 0 for k in required):
+        raise ValueError("Invalid relay status")
+    if not report["databaseLimit"] or not report["projectLimit"]:
+        raise ValueError("Missing storage limits")
+    warnings = []
+    if not -10 <= now - report["checked"] <= 100:
+        warnings.append("stale relay status")
+    for size, limit, label in (("databaseBytes", "databaseLimit", "database"),
+                               ("largestProjectBytes", "projectLimit", "project")):
+        if report[size] * 100 >= 80 * report[limit]:
+            warnings.append(label + " at 80% of budget or higher")
+    for key, label in (("lastRefusal", "write refused"), ("lastConnectionLimit", "connection limit reached")):
+        if report[key] and now - report[key] < 900:
+            warnings.append(label + " in the last 15 minutes")
+    if wal >= max(64 * MIB, report["databaseLimit"] // 5):
+        warnings.append("large SQLite write-ahead log")
+    # Leave room for a plaintext SQLite snapshot and encrypted output.
+    if free < max(min_space, report["databaseBytes"] * 2 + wal + 256 * MIB):
+        warnings.append("low space for snapshots")
+    return warnings
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--relay", type=Path, default=Path("/usr/local/libexec/coset-relay"))
+    parser.add_argument("--port", type=int, default=7654)
+    parser.add_argument("--report", type=Path, default=Path("/run/coset-relay/health.json"))
+    parser.add_argument("--store", type=Path, default=Path("/var/lib/coset-relay/relay.sqlite"))
+    parser.add_argument("--min-free-mib", type=int, default=1024)
+    args = parser.parse_args()
+    sp.run([args.relay, "probe", "--port", str(args.port)], timeout=12, check=True, stdout=sp.DEVNULL)
+    if not args.store.is_file():
+        raise ValueError("Missing relay database")
+    report = json.loads(args.report.read_bytes())
+    free = shutil.disk_usage(args.store.parent).free
+    try:
+        wal = Path(str(args.store) + "-wal").stat().st_size
+    except FileNotFoundError:
+        wal = 0
+    alerts = check(report, int(time.time()), free, wal, args.min_free_mib * MIB)
+    print(json.dumps({"ok": not alerts, "alerts": alerts, "freeMiB": free // MIB,
+                      "databaseMiB": round(report["databaseBytes"] / MIB, 2),
+                      "budgetMiB": report["databaseLimit"] // MIB, "walMiB": round(wal / MIB, 2)}))
+    return int(bool(alerts))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, AttributeError, sp.SubprocessError) as err:
+        print(f"Coset health check failed — {err}", file=sys.stderr)
+        sys.exit(2)

@@ -1,0 +1,4 @@
+module CWindowsTeX {
+    header "CWindowsTeX.h"
+    export *
+}

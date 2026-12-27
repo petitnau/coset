@@ -30,8 +30,8 @@ struct ParameterChoice: Equatable {
         guard arg.key.isEmpty, let site = arg.labelSite else { return [] }
         var kind = site.kind
         if let name = site.environment, let declared = index.theorems[name] {
-            guard !declared.isEmpty else { return [] }
-            kind = declared
+            guard let title = declared.labelKind else { return [] }
+            kind = title
         } else if ReferenceIndex.prefixes[kind.lowercased()] == nil {
             return []
         }

@@ -13,9 +13,13 @@ struct CitationIndex {
         var copy = value
         return copy.withUTF8 { bytes in
             guard bytes.count >= needle.count else { return false }
+            #if os(Windows)
+            return bytes.contains(needle)
+            #else
             return needle.withUnsafeBufferPointer {
                 memmem(bytes.baseAddress!, bytes.count, $0.baseAddress!, $0.count) != nil
             }
+            #endif
         }
     }
 

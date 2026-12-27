@@ -33,7 +33,10 @@ struct PageViewport: Equatable {
     }
 
     init?(_ stack: PaperStack, ready: ClosedRange<Int>) {
-        let view = stack.front
+        self.init(stack.front, in: stack, ready: ready)
+    }
+
+    init?(_ view: PaperView, in stack: NSView, ready: ClosedRange<Int>) {
         guard let window = stack.window, let document = view.document, view.currentSelection == nil,
             !stack.isHiddenOrHasHiddenAncestor, !stack.bounds.isEmpty
         else { return nil }

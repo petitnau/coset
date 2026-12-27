@@ -1,4 +1,8 @@
+#if os(Linux) || os(Windows)
+import Crypto
+#else
 import CryptoKit
+#endif
 import Foundation
 
 /// A speculative compiler. Its first run must agree with the canonical PDF
@@ -13,6 +17,7 @@ final class FastPreview {
     private let bibliography: Data?
     private let referenceWarnings: [String]
     private let arguments: [String]
+    private let recorderName: String?
     private var last: Scratch
     private var previous: BuildInput
     private var spare: (job: Scratch, snapshot: BuildInput)?
@@ -31,9 +36,20 @@ final class FastPreview {
         return Data(text[..<line.upperBound].utf8)
     }
 
+    /// ICU stops its multiline match before a CRLF pair. Keep the original
+    /// source bytes intact when positioning a page checkpoint or preview hook.
+    static func bodyStart(in source: Data, after header: Data) -> Int? {
+        guard source.count > header.count, source.starts(with: header) else { return nil }
+        var end = header.count
+        if source[end] == 13 { end += 1 }
+        guard source.count > end, source[end] == 10 else { return nil }
+        return end + 1
+    }
+
     static func key(_ input: BuildInput) -> Data {
         var hash = SHA256()
         hash.update(data: Data(input.master.utf8))
+        hash.update(data: Data([input.automaticBibTeX ? 1 : 0]))
         hash.update(data: preamble(input) ?? Data())
         for path in input.source.keys.sorted() where path != input.master {
             hash.update(data: Data(path.utf8))
@@ -128,11 +144,11 @@ final class FastPreview {
             // dependencies and read-ahead with the system format.
             guard
                 let path = files.first(where: {
-                    $0.hasSuffix("/pdflatex.fmt") && $0.hasPrefix("/usr/local/texlive/")
+                    $0.hasSuffix("/pdflatex.fmt") && Tool.installed($0)
                 })
             else { throw TypesetError("Missing TeX installation format.") }
             let original = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-            guard original.path.hasPrefix("/usr/local/texlive/") else { throw TypesetError("Unknown format.") }
+            guard Tool.installed(original.path) else { throw TypesetError("Unknown format.") }
             try FileManager.default.copyItem(at: original, to: format)
             dependencies = []
         }
@@ -141,7 +157,17 @@ final class FastPreview {
         let extra = fonts?.files(continuing: continuing) ?? []
         guard continuing() else { throw TypesetError("Preview canceled.") }
         try PreviewFiles.index(files, fonts: extra, in: folder)
-        arguments = Tool.flags + ["-synctex=-1", "-fmt=./CosetPre", "./" + input.master]
+        // Two different Windows paths can have the same legacy SyncTeX
+        // spelling. Only those projects need a fresh input trace on every
+        // preview. matches(_:) guarantees the set of paths stays the same.
+        #if os(Windows)
+        let names = SyncTeXIndex.RecordedNames(roots: [], source: input.source, spelling: WindowsTeX.spelling)
+        recorderName = names.hasAmbiguousNames ? input.job + ".fls" : nil
+        #else
+        recorderName = nil
+        #endif
+        let options = recorderName == nil ? ["-synctex=-1"] : ["-synctex=-1", "-recorder"]
+        arguments = Tool.flags + options + ["-fmt=./CosetPre", "./" + input.master]
         let result = try pass(input, continuing: continuing)
         guard let pdf = result.pdf, Self.equivalent(reference, pdf, continuing: continuing) else {
             throw TypesetError("Preview differs from the regular build.")
@@ -150,6 +176,7 @@ final class FastPreview {
 
     func matches(_ next: BuildInput) -> Bool {
         guard baseline.root == next.root, baseline.master == next.master, next.assets == baseline.assets,
+            baseline.automaticBibTeX == next.automaticBibTeX,
             next.source.count == baseline.source.count, Self.preamble(next) == header
         else { return false }
         for (path, data) in next.source {
@@ -174,6 +201,11 @@ final class FastPreview {
         for (path, data) in input.source where path != streaming && data != base.source[path] {
             try data.write(to: copy.url.appendingPathComponent(path), options: .atomic)
         }
+        if let recorderName {
+            // A recycled directory can contain a trace from a different edit.
+            let trace = copy.url.appendingPathComponent(recorderName)
+            if FileManager.default.fileExists(atPath: trace.path) { try FileManager.default.removeItem(at: trace) }
+        }
         for ext in ["pdf", "synctex", "synctex.gz"] {
             try? FileManager.default.removeItem(at: copy.url.appendingPathComponent(input.job + "." + ext))
         }
@@ -186,12 +218,12 @@ final class FastPreview {
     /// the package loader and TeX's file index need not run again on every
     /// cursor movement. Require a standalone begin line and an exact seed.
     func pageAnchor(_ input: BuildInput) -> ReadAhead.Boundary? {
-        guard let header, let bytes = input.source[input.master], bytes.count > header.count + 1,
-            bytes[header.count] == 10, bytes.starts(with: header),
+        guard let header, let bytes = input.source[input.master],
+            let start = Self.bodyStart(in: bytes, after: header), start < bytes.count,
             loaded.contains(input.master.lowercased()), previous.root == input.root,
-            previous.master == input.master, previous.source == input.source, previous.assets == input.assets
+            previous.master == input.master, previous.automaticBibTeX == input.automaticBibTeX, previous.source == input.source, previous.assets == input.assets
         else { return nil }
-        return ReadAhead.Boundary(path: input.master, count: header.count + 1)
+        return ReadAhead.Boundary(path: input.master, count: start)
     }
 
     /// Only checkpoint a file opened in the verified document. Never
@@ -199,7 +231,7 @@ final class FastPreview {
     func pageBoundary(_ input: BuildInput, focus: TypesetFocus) -> ReadAhead.Boundary? {
         guard loaded.contains(focus.path.lowercased()),
             focus.path == input.master || !dependencies.contains(focus.path.lowercased()),
-            previous.root == input.root, previous.master == input.master,
+            previous.root == input.root, previous.master == input.master, previous.automaticBibTeX == input.automaticBibTeX,
             previous.source == input.source, previous.assets == input.assets,
             let here = ReadAhead.Boundary(focus, in: input)
         else { return nil }
@@ -211,7 +243,7 @@ final class FastPreview {
         if let prior = ReadAhead.Boundary(earlier, in: input),
             prior.count >= minimum, here.count - prior.count <= 1024
         {
-            return prior
+            return prior.advanced(toward: here, in: input)
         }
         return here
     }
@@ -279,7 +311,11 @@ final class FastPreview {
             output = (0, String(decoding: try Data(contentsOf: log), as: UTF8.self))
         } else if let result = resume() {
             job = result.0
+            #if os(Windows)
+            resumed = false
+            #else
             resumed = true
+            #endif
             output = (result.1, result.2)
         } else {
             job = try workspace(for: input)
@@ -299,11 +335,12 @@ final class FastPreview {
         let log = output.1
         let issues = referenceWarnings.isEmpty && !log.contains("undefined") && !log.contains("multiply defined")
             ? [] : Compiler.parse(log, file: input.master, success: true)
+        let aux = Bibliography.auxiliary(input, in: job.url)
         guard output.0 == 0, log.contains("Output written on"), !Compiler.needsRerun(log),
             Self.allowedWarnings(issues) == referenceWarnings,
             !referenceWarnings.isEmpty || (!log.contains("undefined references") && !log.contains("undefined citations")),
             !log.contains("Missing character:"), !log.contains("not loadable"),
-            bibliography == Bibliography.signature(input, in: job.url)
+            bibliography == aux.signature
         else { throw TypesetError("Normal typeset required.") }
         let url = job.url.appendingPathComponent(input.job + ".pdf")
         let bytes = try Data(contentsOf: url)
@@ -316,12 +353,14 @@ final class FastPreview {
         settled = true
         let label = native ? "Fast preview · complete from saved TeX state"
             : resumed ? "Fast preview · resumed at the edit" : "Fast preview"
-        let navigation = SyncTeXIndex.Snapshot(pdf: url, input: input, previousRoots: job.navigationRoots)
-            .flatMap(indexing)
+        let recorder = recorderName.map { job.url.appendingPathComponent($0) }
+        let navigation = SyncTeXIndex.Snapshot(
+            pdf: url, input: input, previousRoots: job.navigationRoots, recorder: recorder
+        ).flatMap(indexing)
         return TypesetResult(
             pdf: bytes, log: label + "\n" + log, problems: issues, duration: timer.milliseconds, passes: passes,
             bibliography: false,
-            pdfFile: url, navigation: navigation,
+            pdfFile: url, navigation: navigation, labelNumbers: aux.numbers,
             accelerated: true, resumed: resumed, fromCheckpoint: native)
     }
 

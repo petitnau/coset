@@ -1,7 +1,13 @@
-import CoreGraphics
 import Foundation
+#if os(macOS)
+import CoreGraphics
 
 extension FastPreview {
+    static func pageCount(_ bytes: Data) -> Int? {
+        guard let provider = CGDataProvider(data: bytes as CFData) else { return nil }
+        return CGPDFDocument(provider)?.numberOfPages
+    }
+
     static func equivalent(
         _ reference: Data, _ preview: Data, pages: ClosedRange<Int>? = nil,
         continuing: () -> Bool = { true }
@@ -58,3 +64,4 @@ extension FastPreview {
         return true
     }
 }
+#endif

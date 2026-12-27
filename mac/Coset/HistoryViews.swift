@@ -36,6 +36,7 @@ struct ReviewNotice: View {
 struct FileHistoryPanel: View {
     @ObservedObject var p: Project
     @ObservedObject var history: FileHistory
+    @StateObject private var totals = SessionChanges()
     private typealias Display = FileHistory.Display
     @State private var confirming = false
     @State private var keepCurrent = false
@@ -169,8 +170,13 @@ struct FileHistoryPanel: View {
                             ForEach(history.pending) { row in revisionRow(row) }
                             Rule().padding(.vertical, 4)
                         }
-                        ForEach(history.revisions) { row in
-                            revisionRow(row).id(row.id)
+                        let rows = history.revisions
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                            if index == 0 || HistoryTime.day(rows[index - 1].recorded) != HistoryTime.day(row.recorded) {
+                                HistoryDay(row.recorded)
+                            }
+                            let before = index + 1 < rows.count ? rows[index + 1].seq : nil
+                            revisionRow(row, before: before).id(row.id)
                             if history.openGroups.contains(row.id) {
                                 ForEach(row.members) { step in
                                     revisionRow(step, nested: true)
@@ -178,6 +184,12 @@ struct FileHistoryPanel: View {
                                         .overlay(alignment: .leading) {
                                             Rule(vertical: true).padding(.leading, 12)
                                         }
+                                }
+                                if row.hasMoreSteps {
+                                    Button("Show Earlier Edits") { history.earlierSteps(row) }
+                                        .buttonStyle(HoverButton()).foregroundStyle(Color.accentColor)
+                                        .padding(.leading, 18)
+                                        .disabled(history.readingSteps.contains(row.id))
                                 }
                             }
                         }
@@ -195,20 +207,20 @@ struct FileHistoryPanel: View {
             }
             Rule()
             Toggle(
-                "Group edits", isOn: Binding(get: { !history.expanded }, set: { _ in history.toggleGrouping() })
+                "Group by session", isOn: Binding(get: { !history.expanded }, set: { _ in history.toggleGrouping() })
             )
             .toggleStyle(.switch).controlSize(.small)
             .font(.system(size: 12)).padding(.horizontal, 16).padding(.vertical, 10)
             .disabled(history.loading || history.applying)
-            .help("Show the net effect of related edits. Expand a group or turn this off to see each step.")
+            .help(HistoryTime.help)
         }
         .disabled(history.applying)
     }
 
-    private func revisionRow(_ row: FileRevision, nested: Bool = false) -> some View {
+    private func revisionRow(_ row: FileRevision, nested: Bool = false, before: Int? = nil) -> some View {
         let selected = row.id == history.selection
         let color = row.held ? Paint.orange : (selected ? Paint.accent : Paint.faint)
-        let latest = history.listCurrent && row.id == history.revisions.first?.id
+        let precise = nested || history.expanded
         let open = history.openGroups.contains(row.id)
         return HStack(spacing: 0) {
             if !row.members.isEmpty {
@@ -227,48 +239,27 @@ struct FileHistoryPanel: View {
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 4) {
-                            Text(row.held ? row.label : row.author.label)
+                            Text(row.held ? row.label : row.author.historyLabel(shared: p.shared))
                                 .font(.system(size: nested ? 12 : 12.5, weight: .semibold))
-                                .foregroundStyle(row.held ? Paint.orange : Color(nsColor: row.author.ink))
+                                .foregroundStyle(row.held ? Paint.orange : row.author.historyColor(shared: p.shared))
                                 .lineLimit(1)
                             Spacer(minLength: 0)
-                            if !row.held, row.count <= 1 {
+                            if !row.held, precise {
                                 Text("#\(String(row.seq))").font(.system(size: 11, weight: .medium))
                                     .monospacedDigit().foregroundStyle(selected ? Paint.accent : Paint.faint)
                                     .layoutPriority(1)
-                            }
-                            if latest {
-                                Text("Latest").font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(Paint.accent)
+                            } else if let before, row.unchangedSince == nil {
+                                HistoryTotals(changes: totals, project: p, request: .init(
+                                    file: history.fileID, branch: p.liveID, before: before, after: row.seq))
                             }
                         }
-                        if !row.held
-                            && (row.unchangedSince != nil || row.operation == "external"
-                                || row.operation == "restore")
-                        {
-                            Text(row.label).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Paint.body)
+                        if !row.held, let event = row.eventName {
+                            Text(event).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Paint.body)
                         }
-                        if row.count > 1 || row.recorded != nil || row.origin == "legacy" {
-                            HStack(spacing: 6) {
-                                if row.unchangedSince != nil {
-                                    Text("#\(String(row.first))–\(String(row.seq))")
-                                } else if let date = row.recorded {
-                                    Text(
-                                        date.formatted(.dateTime.month(.abbreviated).day().hour().minute().second())
-                                    )
-                                } else if row.origin == "legacy" {
-                                    Text(row.author.local ? "This Mac" : "From sync")
-                                }
-                                if row.count > 1 {
-                                    Text(
-                                        (row.recorded == nil && row.unchangedSince == nil && row.origin != "legacy"
-                                            ? "" : "· ")
-                                            + "\(row.count) edits"
-                                    )
-                                    .layoutPriority(1)
-                                }
-                            }
-                            .font(.system(size: 11)).foregroundStyle(Paint.faint).lineLimit(1)
+                        if !row.held && (!precise || row.recorded != nil) {
+                            Text(row.detail(precise: precise))
+                                .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                                .monospacedDigit()
                         }
                         if row.path != history.path {
                             Text(row.path).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
@@ -295,7 +286,7 @@ struct FileHistoryPanel: View {
                     get: { history.basis }, set: { history.compare(with: $0) }
                 )
             ) {
-                Text("Previous revision").tag(FileHistory.Basis.previous)
+                Text(pair.version.count > 1 ? "Before session" : "Previous revision").tag(FileHistory.Basis.previous)
                 Text("Current file").tag(FileHistory.Basis.current)
             }
             .labelsHidden().pickerStyle(.segmented).disabled(history.loading || history.applying)
@@ -519,6 +510,8 @@ struct HistoryChangeCard: View {
     let change: HistoryDiff.Change
     @Binding var selected: Bool
     var selectable = true
+    var passage: String?
+    var compact = false
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -530,11 +523,17 @@ struct HistoryChangeCard: View {
                     }
                 }
                 .font(.system(size: 12, weight: .medium))
+                if let passage {
+                    Text(verbatim: passage).font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary).lineLimit(1).help(passage)
+                }
                 Spacer()
-                Text(selectable ? change.action : change.summary)
-                    .font(.system(size: 11.5)).foregroundStyle(Paint.faint)
+                if !compact {
+                    Text(selectable ? change.action : change.summary)
+                        .font(.system(size: 11.5)).foregroundStyle(Paint.faint).fixedSize()
+                }
             }
-            .padding(.horizontal, 12).frame(height: 32).background(selected ? Paint.selected : Paint.bar)
+            .padding(.horizontal, 12).frame(height: compact ? 28 : 32).background(selected ? Paint.selected : Paint.bar)
             Rule()
             if !change.before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 line(change.before, "", Paint.faint)
@@ -574,7 +573,8 @@ struct HistoryChangeCard: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(.system(size: 12.5, design: .monospaced)).padding(.horizontal, 12).padding(.vertical, 6)
+        .font(.system(size: 12.5, design: .monospaced)).padding(.horizontal, 12)
+        .padding(.vertical, compact ? (context ? 3 : 4) : 6)
         .background(context ? Color.clear : color.opacity(0.09))
     }
 }

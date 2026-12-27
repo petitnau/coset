@@ -1,0 +1,4 @@
+module CosetPlatform {
+    header "CosetPlatform.h"
+    export *
+}

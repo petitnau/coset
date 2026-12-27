@@ -1,11 +1,10 @@
 import Foundation
 
-/// Each display shows a complete, editable TeX string. Deleted characters are
-/// painted separately. Search, copy, TeX, Vim and TextKit see the same offsets.
-enum ReviewView: String, CaseIterable {
-    case original = "Original"
-    case suggestions = "Suggestions"
-    case proposed = "Proposed"
+/// The editor shows approved TeX or includes suggested edits. Deleted
+/// characters are painted separately. PDF export chooses its own edition.
+enum ReviewView: Equatable {
+    case original
+    case suggestions
 }
 
 /// One of the replacements that still matches its original Automerge marks.

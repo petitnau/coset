@@ -41,8 +41,8 @@ fixture_sign() {
     signed=$((signed + 1))
 }
 coset_distribution_components "$app" fixture_sign
-expected=8
-if [[ -f "$app/Contents/Helpers/coset-tex" ]]; then expected=9; fi
+expected=7
+if [[ -f "$app/Contents/Helpers/coset-tex" ]]; then expected=8; fi
 [[ "$signed" == "$expected" ]] || fail "Incorrect number of signatures"
 codesign --verify --deep --strict --all-architectures "$app"
 check_fixture() {
@@ -54,7 +54,7 @@ coset_distribution_components "$app" check_fixture
 distribution_identity="$pin"
 if coset_verify_component "$app" 2>/dev/null; then fail "Ad hoc app passed Developer ID verification"; fi
 scripts/check-worker.sh .build/Checks/Coset.app/Contents/Helpers/coset "$app/Contents/Helpers/coset" "$stage/comparison"
-if scripts/check-worker.sh "$app/Contents/Helpers/coset" "$app/Contents/Helpers/CosetStatus" "$stage/different" >/dev/null 2>&1; then
+if scripts/check-worker.sh "$app/Contents/Helpers/coset" "$app/Contents/MacOS/Coset" "$stage/different" >/dev/null 2>&1; then
     fail "Changed worker accepted as a matching one"
 fi
 if [[ -f "$app/Contents/Helpers/coset-tex" ]]; then

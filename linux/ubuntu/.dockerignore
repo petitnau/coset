@@ -1,0 +1,8 @@
+*
+!coset/
+!coset/**
+!Containerfile
+coset/.git/
+coset/.build/
+coset/target/
+coset/artifacts/

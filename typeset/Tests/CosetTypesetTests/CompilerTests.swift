@@ -49,6 +49,53 @@ struct CompilerTests {
         return try FastPreview(input: input, from: engine.folder, reference: bytes)
     }
 
+    @Test func theoremNumbersFollowTheCompiledCounter() throws {
+        let engine = Typesetter()
+        defer { engine.close() }
+        let tex = #"""
+            \documentclass{article}
+            \usepackage{amsmath,amsthm,hyperref}
+            \newtheorem{lemma}{Lemma}[section]
+            \newtheorem{theorem}[lemma]{Theorem}
+            \begin{document}
+            \section{Cosets}
+            \begin{lemma}First.\end{lemma}
+            \begin{lemma}Second.\end{lemma}
+            \begin{theorem}[Lagrange]\label{thm:lagrange}Third.\end{theorem}
+            \end{document}
+            """#
+        let input = snapshot(master: tex)
+        let result = engine.build(input)
+        #expect(result.labelNumbers["thm:lagrange"] == "1.3")
+        let earlier = tex.replacingOccurrences(of: #"\begin{lemma}Second.\end{lemma}"#, with: "")
+        let revised = engine.build(snapshot(master: earlier))
+        #expect(revised.labelNumbers["thm:lagrange"] == "1.2")
+        let duplicate = tex.replacingOccurrences(of: "First.", with: #"\label{thm:lagrange}First."#)
+        #expect(engine.build(snapshot(master: duplicate)).labelNumbers["thm:lagrange"] == nil)
+    }
+
+    @Test func auxiliaryNumbersAreLiteralAndUnique() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let outer = #"""
+            \newlabel{literal}{{A.3}{1}}
+            \newlabel{nested}{{\protect \textup {3}}{1}}
+            \newlabel{thm:dup}{{1.1}{1}}
+            \@input{chapter.aux}
+            """#
+        let inner = #"""
+            \newlabel{thm:dup}{{1.2}{1}}
+            \newlabel{thm:ok}{{1.3}{1}{Lagrange}{theorem.1.3}{}}
+            \@input{main.aux}
+            """#
+        try outer.write(to: folder.appendingPathComponent("main.aux"), atomically: true, encoding: .utf8)
+        try inner.write(to: folder.appendingPathComponent("chapter.aux"), atomically: true, encoding: .utf8)
+        let aux = Bibliography.auxiliary(snapshot(), in: folder)
+        #expect(aux.numbers == ["literal": "A.3", "thm:ok": "1.3"])
+        #expect(aux.signature == nil)
+    }
+
     @Test func recordedPackagesComeOnlyFromTheSuccessfulPass() throws {
         let engine = Typesetter()
         let normal = engine.build(snapshot())
@@ -430,5 +477,19 @@ struct CompilerTests {
         #expect(session.build(input).pdf != nil)
         #expect(try Data(contentsOf: asset) == bytes)
         #expect(try FileManager.default.contentsOfDirectory(atPath: temp.path) == ["diagram.pdf"])
+        let held = Scratch.location("live-assets")
+        try FileManager.default.createDirectory(at: held, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: held) }
+        let live = held.appendingPathComponent(BuildInput.digest(bytes))
+        let external = Data("private external change".utf8)
+        try external.write(to: asset)
+        let reviewed = BuildInput(root: temp, master: original.master, source: original.source,
+                                  assets: input.assets, assetCopies: ["diagram.pdf": live], full: true)
+        #expect(session.build(reviewed).waitingForAsset)
+        try external.write(to: live)
+        #expect(session.build(reviewed).waitingForAsset)
+        try bytes.write(to: live)
+        #expect(session.build(reviewed).pdf != nil)
+        #expect(try Data(contentsOf: asset) == external)
     }
 }

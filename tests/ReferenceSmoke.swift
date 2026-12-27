@@ -231,6 +231,36 @@ import Foundation
             options.unlabelled.map(\.label.kind) == ["Section", "Lemma", "Equation", "Figure", "Assertion"],
             "offer only balanced, safe label sites \(options.unlabelled.map(\.title))")
         check(options.unlabelled.first?.key == "sec:graph-colourings-2", "unique generated key")
+        let outline = PaperOutline.build(options).map { $0.displayName([:]) }
+        check(outline.contains("Assertion (An aliased result)") && outline.contains("Aside")
+            && !outline.contains("Inactive"), "numbered and unnumbered user environments follow the active document")
+        let book = cache.build(input([
+            "main.tex": #"""
+            \newtheorem{thm}{Theorem}[section]\newtheorem*{note}{Note}
+            \section{Cosets}
+            \input{proofs}
+            \section{Actions}
+            \bibliography{works}
+            """#,
+            "proofs.tex": #"""
+            \begin{thm}% note and label may follow comments
+              [Lagrange]% adjacent label is below
+              \label{lagrange}A statement.\end{thm}
+            \begin{proof}By counting.\end{proof}
+            \begin{note}[History]\label{not-a-counter}Background.\end{note}
+            \begin{thm}An equation follows.\begin{equation}\label{inner}a=b\end{equation}\end{thm}
+            % \begin{thm}[Ignore]
+            \begin{verbatim}\begin{thm}[Literal]\end{thm}\end{verbatim}
+            \input{main}
+            """#,
+        ]))
+        let rows = PaperOutline.build(book)
+        let counters = ["lagrange": "1.3", "not-a-counter": "1.3", "inner": "2"]
+        check(rows.map { $0.displayName(counters) } == [
+            "Cosets", "Theorem 1.3 (Lagrange)", "Proof", "Note (History)", "Theorem", "Actions", "Bibliography",
+        ], "document order, literal theorem names, adjacent labels and cyclic inputs")
+        check(rows.map(\.level) == [0, 1, 2, 1, 1, 0, 0] && rows[1].file == "proofs.tex" && rows[1].line == 1
+            && rows[1].displayName([:]) == "Theorem (Lagrange)", "hierarchy, target and pre-build fallback")
         let found = options.matches("Given an", command: "ref")
         check(
             found.count == 2 && found.contains { $0.key == "thm:solution" } && found.contains { $0.needsLabel },

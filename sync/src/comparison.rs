@@ -25,6 +25,13 @@ struct Selection {
 
 impl Store {
     pub(crate) fn last_edit(&self, branch: &str) -> Result<i64> {
+        if branch.is_empty() {
+            return Ok(self.0.query_row(
+                "SELECT coalesce(max(seq),0) FROM events WHERE kind=1",
+                [],
+                |r| r.get(0),
+            )?);
+        }
         Ok(self.0.query_row(
             "SELECT coalesce(max(seq),0) FROM live_edits WHERE branch=?",
             [branch],
@@ -72,7 +79,7 @@ impl Request {
                 && !from.missing_dependencies()
                 && to.version_available(&fork)
                 && from.version_available(&fork),
-            "Some branch history is missing on this Mac. Reconnect and finish syncing."
+            "Some branch history is missing on this computer. Reconnect and finish syncing."
         );
         let eligible = |f: &File| f.is_text() && policy.allowed(&f.path);
         let index = |files: Vec<File>| {

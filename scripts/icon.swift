@@ -1,5 +1,5 @@
 // Coset's mark has one source of truth. Render its Bézier outlines at each
-// macOS scale, adjusting the letter weight at small optical sizes.
+// desktop scale, adjusting the letter weight at small optical sizes.
 import AppKit
 import CoreGraphics
 
@@ -99,12 +99,14 @@ func u32(_ i: Int) -> Data {
     return withUnsafeBytes(of: &n) { Data($0) }
 }
 var pieces = Data()
+var windowsIcons = [Int: Data]()
 for (logical, zoom, kind) in [
     (16, 1, "icp4"), (16, 2, "ic11"), (32, 1, "icp5"), (32, 2, "ic12"), (128, 1, "ic07"), (128, 2, "ic13"),
     (256, 1, "ic08"), (256, 2, "ic14"), (512, 1, "ic09"), (512, 2, "ic10"),
 ] {
     let px = logical * zoom
     let data = raster(px)
+    if px <= 256 { windowsIcons[px] = data }
     let name = "icon_\(logical)x\(logical)" + (zoom == 2 ? "@2x" : "") + ".png"
     try data.write(to: dst.appendingPathComponent(name))
     pieces += Data(kind.utf8) + u32(data.count + 8) + data
@@ -112,6 +114,22 @@ for (logical, zoom, kind) in [
 let base = dst.deletingLastPathComponent()
 let icns = Data("icns".utf8) + u32(pieces.count + 8) + pieces
 try icns.write(to: base.appendingPathComponent("Coset.icns"))
+// The ICO directory points at the same PNGs used in the Mac bundle.
+// A zero width or height represents 256 pixels in this format.
+func littleEndian<T: FixedWidthInteger>(_ value: T) -> Data {
+    var n = value.littleEndian
+    return withUnsafeBytes(of: &n) { Data($0) }
+}
+var directory = Data([0, 0, 1, 0]) + littleEndian(UInt16(windowsIcons.count))
+var payload = Data()
+for (pixels, png) in windowsIcons.sorted(by: { $0.key < $1.key }) {
+    let size = UInt8(truncatingIfNeeded: pixels)
+    directory += Data([size, size, 0, 0, 1, 0, 32, 0])
+    directory += littleEndian(UInt32(png.count))
+    directory += littleEndian(UInt32(6 + 16 * windowsIcons.count + payload.count))
+    payload += png
+}
+try (directory + payload).write(to: base.appendingPathComponent("Coset.ico"))
 try raster(72, template: true).write(to: base.appendingPathComponent("MenuTemplate.png"))
 let flat = paths.map { "<path d=\"\($0)\"/>" }.joined(separator: "\n")
 let svg = """

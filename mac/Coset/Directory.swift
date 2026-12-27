@@ -1,7 +1,8 @@
 import Foundation
 
+#if os(macOS)
 /// A one-operation connection keeps credentials out of URLs, HTTP logs, and cookies.
-private final class DirectoryConnection: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class DirectoryConnection: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let shared = DirectoryConnection()
     private static let endpoint: URL = {
         #if COSET_QA
@@ -51,11 +52,14 @@ private final class DirectoryConnection: NSObject, URLSessionTaskDelegate, @unch
         }
         guard reply.flag("ok") else {
             let error = reply.str("error")
-            throw CosetError(error.isEmpty ? "The service could not complete this request." : error)
+            throw CosetError(error.isEmpty ? "The service could not complete this request." : error,
+                             accessRemoved: reply.flag("accessRemoved"))
         }
         return reply.obj("result")
     }
 }
+
+#endif
 
 struct WorkspaceProject: Identifiable, Codable, Equatable {
     let id: String
@@ -64,6 +68,12 @@ struct WorkspaceProject: Identifiable, Codable, Equatable {
     let pending: Bool
     let updated: Int
     let invited: Int
+    var archived: Bool?
+    var reviewer: Bool?
+    var successor: String?
+    var offer: String?
+    var leaving: Bool?
+    var uploading: Bool?
     init(_ v: JSON) {
         id = v.str("id")
         name = v.str("name")
@@ -71,15 +81,23 @@ struct WorkspaceProject: Identifiable, Codable, Equatable {
         pending = v.flag("pending")
         updated = v.int("updated")
         invited = v.int("invited")
+        archived = v.flag("archived")
+        reviewer = v.flag("reviewer")
+        successor = v["successor"] as? String
+        offer = v["offer"] as? String
+        leaving = v.flag("leaving")
+        uploading = v.flag("uploading")
     }
 }
 struct Collaborator: Identifiable, Equatable {
     var id: String { username }
     let username: String
     let pending: Bool
+    let reviewer: Bool
     init(_ v: JSON) {
         username = v.str("username")
         pending = v.flag("pending")
+        reviewer = v.flag("reviewer")
     }
 }
 /// Only the per-project credential crosses the local editor/agent boundary.
@@ -89,8 +107,15 @@ struct FolderAccess {
     let username: String
     fileprivate let key: Data
     fileprivate let ticket: String
+    fileprivate let device: String?
+    fileprivate var previous: String?
+    var reviewer = false
     var request: JSON {
-        ["op": "attach", "username": username, "room": room, "key": key.web64, "ticket": ticket]
+        var fields: JSON = ["op": "attach", "username": username, "room": room, "key": key.web64, "ticket": ticket]
+        fields["reviewer"] = reviewer
+        if let device { fields["device"] = device }
+        if let previous { fields["previousTicket"] = previous }
+        return fields
     }
 }
 
@@ -99,12 +124,17 @@ struct DirectoryClient {
     init(_ account: Account) { self.account = account }
 
     func request(_ op: String, _ payload: JSON = [:]) async throws -> JSON {
+        guard account.pendingDevice == nil else {
+            throw CosetError("Finish setting up this computer in Account before connecting.")
+        }
         var request = payload
         request["type"] = "directory"
         request["version"] = 2
+        request["reviewClient"] = true
         request["op"] = op
         request["username"] = account.username.isEmpty ? account.pendingName : account.username
         request["token"] = account.token
+        request["device"] = account.device?.id
         return try await DirectoryConnection.shared.call(request)
     }
     func register() async throws -> Account {
@@ -190,23 +220,34 @@ struct DirectoryClient {
             ])
         return (room, result)
     }
-    func access(_ room: String) async throws -> FolderAccess {
-        let reply = try await request("open", ["room": room])
+    func access(_ room: String, rebind: Bool = false) async throws -> FolderAccess {
+        var fields: JSON = ["room": room]
+        if account.device != nil { fields["ticket"] = account.ticket(room) }
+        let reply = try await request("open", fields)
         let key = try account.unseal(reply, room: room)
-        return FolderAccess(room: room, username: account.username, key: key, ticket: account.ticket(room))
+        let reviewer = reply.array("members").first { $0.str("username") == account.username }?.flag("reviewer") == true
+        return FolderAccess(room: room, username: account.username, key: key, ticket: account.ticket(room),
+                            device: account.device?.id,
+                            previous: rebind && account.device?.first == true ? account.legacyTicket(room) : nil, reviewer: reviewer)
     }
     func people(_ room: String) async throws -> [Collaborator] {
         try await request("open", ["room": room]).array("members").map(Collaborator.init)
     }
-    func invite(_ target: String, to room: String) async throws -> [Collaborator] {
-        let target = Account.canonical(target)
-        guard Account.valid(target) else { throw CosetError("Enter a registered Coset username.") }
+    func invite(_ target: String, to room: String, reviewer: Bool = false) async throws -> [Collaborator] {
+        guard let recipient = InvitationTarget(target) else {
+            throw CosetError("Enter a Coset username or paste the complete public ID.")
+        }
+        let target = recipient.username
         let person = try await request("lookup", ["room": room, "target": target])
         guard person.str("username") == target else { throw CosetError("Check that username.") }
+        try recipient.check(person.str("public"))
         let access = try await access(room)
         let sealed = try account.seal(access.key, room: room, for: target, publicKey: person.str("public"))
+        // A pre-1.0 service ignores unknown fields on an editor invite.
+        // Use a distinct operation so a reviewer never gets editor rights.
         return try await request(
-            "invite", ["room": room, "target": target, "public": person.str("public"), "sealed": sealed]
+            reviewer ? "inviteReviewer" : "invite", ["room": room, "target": target, "public": person.str("public"), "sealed": sealed,
+                "role": reviewer ? "reviewer" : "editor"]
         )
         .array("members").map(Collaborator.init)
     }
@@ -217,5 +258,43 @@ struct DirectoryClient {
         var payload: JSON = ["room": room]
         if accept { payload["ticket"] = account.ticket(room) }
         return try await request(accept ? "accept" : "decline", payload)
+    }
+}
+
+extension DirectoryClient {
+    func publish(_ seed: JSON) async throws -> (JSON, JSON) {
+        let room = seed.str("room")
+        let key = try Data(web64: seed.str("key"), size: 32)
+        let envelope = try account.seal(key, room: room, for: account.username, publicKey: account.publicKey)
+        let grant = account.ticket(room)
+        let result = try await request("publish", [
+            "room": room, "name": seed.str("name"), "ticket": grant,
+            "sealed": envelope, "events": seed.int("events")
+        ])
+        var connect = FolderAccess(room: room, username: account.username, key: key, ticket: grant, device: account.device?.id).request
+        connect["op"] = "publish"
+        connect["through"] = seed.int("through")
+        return (result, connect)
+    }
+
+    /// The new owner authenticates every remaining member's envelope,
+    /// including pending invitations. The server verifies the roster and
+    /// installs all envelopes and the new ownership in one transaction.
+    func takeOwnership(_ project: WorkspaceProject) async throws -> JSON {
+        guard let offer = project.offer, project.successor == account.username else {
+            throw CosetError("Refresh the ownership request.")
+        }
+        let room = project.id
+        let latest = try await request("open", ["room": room])
+        let key = try account.unseal(latest, room: room)
+        let members: [JSON] = try latest.array("members").map { row in
+            let name = row.str("username")
+            let recipient = row.str("public")
+            let sealed = try account.seal(key, room: room, for: name, publicKey: recipient)
+            return ["username": name, "public": recipient, "sealed": sealed]
+        }
+        return try await request("acceptOwnership", [
+            "room": room, "owner": project.owner, "offer": offer, "members": members
+        ])
     }
 }

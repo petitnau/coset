@@ -11,6 +11,10 @@ use serde_json::{json, Value};
 pub const CHANGE: u8 = 1;
 pub const ASSET: u8 = 2;
 pub const PRESENCE: u8 = 3;
+// Only upgraded clients can join a room with constrained review records.
+// These authenticated kinds can never be interpreted as ordinary edits.
+pub const REVIEW: u8 = 4;
+pub const BRANCH_REVIEW: u8 = 5;
 pub const MAX_ASSET: usize = 24 * 1024 * 1024;
 pub const MAX_CHANGE: usize = 32 * 1024 * 1024;
 
@@ -87,8 +91,8 @@ impl RecordKey {
 pub fn validate_packet(b: &[u8]) -> Result<()> {
     ensure!(b.len() >= 73, "Truncated packet");
     let max = match b[0] {
-        CHANGE => MAX_CHANGE,
-        ASSET => MAX_ASSET,
+        CHANGE | REVIEW => MAX_CHANGE,
+        ASSET | BRANCH_REVIEW => MAX_ASSET,
         PRESENCE => 4096,
         _ => return Err(anyhow!("Unknown packet type")),
     };

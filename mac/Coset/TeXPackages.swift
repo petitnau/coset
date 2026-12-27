@@ -1,4 +1,7 @@
 import Foundation
+#if os(Windows)
+import CosetTypeset
+#endif
 
 /// Local catalogue of the LaTeX and generic files in MacTeX's filename
 /// database. Resolve only literal names in the distribution. No commands,
@@ -38,11 +41,25 @@ final class TeXPackages {
     private static let installed: [String: Resource] = {
         var entries = [String: Resource]()
         let manager = FileManager.default
-        for base in ["/Library/TeX/Local", "/Library/TeX/Root/texmf-dist"] {
+        #if os(Windows)
+        let roots = WindowsTeX.root.map { [$0.appendingPathComponent("texmf-dist").path] } ?? []
+        #elseif os(Linux)
+        let roots = ["/usr/share/texlive/texmf-dist", "/usr/share/texmf"]
+        #else
+        let roots = ["/Library/TeX/Local", "/Library/TeX/Root/texmf-dist"]
+        #endif
+        for base in roots {
             let dir = URL(fileURLWithPath: base, isDirectory: true).resolvingSymlinksInPath()
             let database = dir.appendingPathComponent("ls-R").resolvingSymlinksInPath()
-            guard dir.path.hasPrefix("/usr/local/texlive/"), database.path.hasPrefix(dir.path + "/"),
-                let size = (try? manager.attributesOfItem(atPath: database.path)[.size]) as? NSNumber,
+            #if os(Windows)
+            let trusted = WindowsTeX.installed(database.path)
+            #elseif os(Linux)
+            let index = base == roots.first ? "/var/lib/texmf/ls-R-TEXLIVEDIST" : "/var/lib/texmf/ls-R-TEXMFMAIN"
+            let trusted = dir.path == base && (database.path == index || database.path == base + "/ls-R")
+            #else
+            let trusted = dir.path.hasPrefix("/usr/local/texlive/") && database.path.hasPrefix(dir.path + "/")
+            #endif
+            guard trusted, let size = (try? manager.attributesOfItem(atPath: database.path)[.size]) as? NSNumber,
                 size.intValue <= 32 * 1024 * 1024,
                 let data = try? Data(contentsOf: database, options: .mappedIfSafe)
             else { continue }

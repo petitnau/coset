@@ -17,8 +17,9 @@ with tempfile.TemporaryDirectory(dir=root/".build",prefix="qa-service-") as dire
         port=service.stdout.readline().strip().split(":")[-1].split("/")[0]
         if not port.isdecimal():
             raise RuntimeError("Run scripts/build.sh --tests first")
-        key=b"".join(sp.check_output([tool,"issue-activation","--store",store]) for _ in range(2))
-        env=dict(os.environ,COSET_TEST_PORT=port,COSET_QA_GUEST=guest)
+        keys=1 if os.environ.get("COSET_QA_DEVICES_ONLY") else 3
+        key=b"".join(sp.check_output([tool,"issue-activation","--store",store]) for _ in range(keys))
+        env=dict(os.environ,COSET_TEST_PORT=port,COSET_QA_GUEST=guest,COSET_QA_STORE=str(store))
         if "COSET_HOME" not in env:
             env["COSET_HOME"]=str(Path(directory)/"home")
         env.pop("COSET_TOOL",None)

@@ -40,6 +40,11 @@ final class LivePages {
     init?(_ engine: URL?) {
         guard let engine, FileManager.default.isExecutableFile(atPath: engine.path) else { return nil }
         self.engine = engine
+        #if os(Linux)
+        // Overlap the once-per-process format build with the first regular
+        // typeset. Only page requests wait for it, never the first PDF.
+        queue.async(qos: .utility) { _ = Tool.linuxPageFormat }
+        #endif
     }
 
     var available: ClosedRange<Int>? { lock.withLock { checkpoint?.pages } }
@@ -101,6 +106,7 @@ final class LivePages {
             guard !closed, failed != boundary else { return false }
             if let old = checkpoint, old.cache == cache.id, old.boundary.path == boundary.path,
                 old.boundary.count <= boundary.count, boundary.count - old.boundary.count < 4096,
+                old.boundary.advanced(toward: boundary, in: input) == old.boundary,
                 ReadAhead.canResume(old.input, input, at: old.boundary)
             {
                 return true
@@ -142,7 +148,9 @@ final class LivePages {
                     }
                 }
                 self.expire(id)
+                #if !os(Windows)
                 self.qualify(entry, reference: worker.reference)
+                #endif
             } catch {
                 self.worker = nil
                 self.reject(id)
@@ -151,6 +159,11 @@ final class LivePages {
         return true
     }
 
+    #if os(Windows)
+    // The Windows page process can terminate at shipout. Only the normal
+    // complete pass is eligible to update navigation or become the document.
+    func finishDocument(_ input: BuildInput, cache: FastPreview) -> Scratch? { nil }
+    #else
     /// Validate the complete output once per admitted format, in addition
     /// to the visible-page check at each new location. A failed full pass
     /// leaves an independent, verified page checkpoint available.
@@ -216,6 +229,8 @@ final class LivePages {
         return nil
     }
 
+    #endif
+
     private func reject(_ id: UUID) {
         lock.withLock {
             guard checkpoint?.id == id else { return }
@@ -261,6 +276,9 @@ final class LivePages {
             return pending
         }
         guard let next, let worker, current(next.id) else { return }
+        #if os(Windows)
+        defer { if current(next.id) { worker.prepareNextPage() } }
+        #endif
         do {
             // A click followed by immediate typing can arrive before the
             // checkpoint has reported how many pages it already shipped.
@@ -292,6 +310,7 @@ final class LivePages {
         let candidate = lock.withLock { () -> (UUID, PagePreview)? in
             guard let last, let entry = checkpoint, last.input.root == input.root,
                 last.input.master == input.master, last.input.assets == input.assets,
+                last.input.automaticBibTeX == input.automaticBibTeX,
                 last.input.source == input.source
             else { return nil }
             self.last = nil

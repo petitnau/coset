@@ -1,4 +1,8 @@
+#if os(Linux)
+import Glibc
+#elseif os(macOS)
 import Darwin
+#endif
 import Foundation
 
 /// A one-shot pdfTeX invocation can read up to the likely edit while the
@@ -13,6 +17,29 @@ final class ReadAhead {
         init(path: String, count: Int) {
             self.path = path
             self.count = count
+        }
+
+        // A short span of source can expand to many pages. Keep the
+        // checkpoint after completed inputs and explicit breaks, even
+        // inside the usual few lines of room for backspacing. These are
+        // scheduling hints only; all normal validation still applies.
+        private static let breaks = [
+            #"\input"#, #"\include"#, #"\clearpage"#, #"\newpage"#, #"\end{tikzpicture}"#
+        ].map { Data($0.utf8) }
+
+        func advanced(toward next: Boundary, in input: BuildInput) -> Boundary {
+            guard path == next.path, count < next.count, let bytes = input.source[path],
+                next.count <= bytes.count,
+                let end = bytes[count..<next.count].lastIndex(of: 10) else { return self }
+            var start = count
+            for marker in Self.breaks where start < end {
+                if let hit = bytes.range(of: marker, options: .backwards, in: start..<end),
+                    let newline = bytes[hit.upperBound...end].firstIndex(of: 10)
+                {
+                    start = newline + 1
+                }
+            }
+            return Boundary(path: path, count: start)
         }
 
         init?(_ focus: TypesetFocus, in input: BuildInput) {
@@ -33,6 +60,7 @@ final class ReadAhead {
         }
     }
 
+    #if !os(Windows)
     let workspace: Scratch
     let snapshot: BuildInput
     let boundary: Boundary
@@ -53,6 +81,33 @@ final class ReadAhead {
         feed.begin(input.source[boundary.path]!, count: boundary.count)
     }
 
+    #else
+    // Win32 regular files have no POSIX FIFO semantics. Stage the next verified
+    // snapshot in advance. The format is reused, the engine starts on the edit.
+    let workspace: Scratch
+    let snapshot: BuildInput
+    let boundary: Boundary
+    private let arguments: [String]
+    private let age = Stopwatch()
+    var live: Bool { age.milliseconds < 8000 }
+
+    init(_ input: BuildInput, at boundary: Boundary, workspace: Scratch, arguments: [String]) throws {
+        self.workspace = workspace
+        snapshot = input
+        self.boundary = boundary
+        self.arguments = arguments
+    }
+
+    func finish(_ next: BuildInput, continuing: () -> Bool) throws -> (Int32, String) {
+        guard live, Self.canResume(snapshot, next, at: boundary), let updated = next.source[boundary.path] else {
+            throw TypesetError("The prepared input has changed.")
+        }
+        try updated.write(to: workspace.url.appendingPathComponent(boundary.path), options: .atomic)
+        return try Tool.run("pdflatex", arguments, folder: workspace.url, timeout: 10,
+                            environment: PreviewFiles.environment, continuing: continuing)
+    }
+    #endif
+
     /// Check every input, including files TeX might have read indirectly.
     /// The new suffix may have any length. An earlier edit, another source,
     /// or a changed asset requires a new job.
@@ -66,6 +121,7 @@ final class ReadAhead {
         return old.source.allSatisfy { path, bytes in path == boundary.path || bytes == next.source[path] }
     }
 
+    #if !os(Windows)
     func finish(_ next: BuildInput, continuing: () -> Bool) throws -> (Int32, String) {
         guard live, Self.canResume(snapshot, next, at: boundary), let updated = next.source[boundary.path] else {
             throw TypesetError("The prepared input has changed.")
@@ -82,8 +138,10 @@ final class ReadAhead {
             tool.cancel()
         }
     }
+    #endif
 }
 
+#if !os(Windows)
 /// Limit pipe writes to small non-blocking chunks. A job that never reads
 /// this file (a conditional input, early error, or moved cursor) must be
 /// discardable immediately, including when the pipe is full.
@@ -105,7 +163,7 @@ private final class Feed {
         // Keep the FIFO open through LaTeX's preliminary file-existence probes.
         reader = open(file.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         writer = open(file.path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
-        guard reader >= 0, writer >= 0, fcntl(writer, F_SETNOSIGPIPE, 1) == 0 else {
+        guard reader >= 0, writer >= 0, Tool.preparePipe(writer) else {
             closeHandles()
             throw TypesetError("Cannot open the preview stream.")
         }
@@ -133,7 +191,7 @@ private final class Feed {
                     if stop { break }
                 }
                 guard timer.milliseconds < (preparing ? 8000 : 1500) else { break }
-                let n = write(writer, start.advanced(by: sent), min(end - sent, 16384))
+                let n = Tool.writePipe(writer, start.advanced(by: sent), min(end - sent, 16384))
                 if n > 0 {
                     sent += n
                 } else if errno == EAGAIN {
@@ -188,3 +246,4 @@ private final class Feed {
 
     deinit { closeHandles() }
 }
+#endif

@@ -19,13 +19,13 @@ final class Compiler {
         return dest
     }
     private func prepare(_ input: BuildInput) throws {
-        if input.full || input.master != previous?.master || input.root != previous?.root {
+        if input.full || input.master != previous?.master || input.root != previous?.root
+            || input.automaticBibTeX != previous?.automaticBibTeX {
             if fm.fileExists(atPath: folder.path) { try fm.removeItem(at: folder) }
             previous = nil
             bibSignature = nil
         }
-        guard input.source[input.master] != nil, BuildInput.validPath(input.master),
-            !input.job.hasPrefix("-"), !input.job.isEmpty,
+        guard input.hasMaster,
             input.assets.keys.allSatisfy({ BuildInput.validPath($0) && input.source[$0] == nil })
         else { throw TypesetError("Choose a main .tex file to typeset.") }
         try fm.createDirectory(
@@ -40,11 +40,22 @@ final class Compiler {
             try data.write(to: local(name), options: .atomic)
         }
         for (name, hash) in input.assets where previous?.assets[name] != hash {
-            let from = input.root.appendingPathComponent(name)
+            let from: URL
+            let root: URL
+            if let privateCopy = input.assetCopies[name] {
+                guard privateCopy.isFileURL, privateCopy.lastPathComponent == hash,
+                    hash.utf8.count == 64, hash.allSatisfy(\.isHexDigit)
+                else { throw TypesetError("Check the project asset \(name).") }
+                from = privateCopy
+                root = privateCopy.deletingLastPathComponent()
+            } else {
+                from = input.root.appendingPathComponent(name)
+                root = input.root
+            }
             let path = from.resolvingSymlinksInPath().path
             guard fm.fileExists(atPath: path) else { throw TypesetError("Waiting for the local copy of \(name).") }
             let meta = try from.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            guard path.hasPrefix(input.root.resolvingSymlinksInPath().path + "/"), meta.isRegularFile == true,
+            guard path.hasPrefix(root.resolvingSymlinksInPath().path + "/"), meta.isRegularFile == true,
                 meta.isSymbolicLink != true, (meta.fileSize ?? 0) <= 24 * 1024 * 1024
             else { throw TypesetError("Check the project asset \(name).") }
             let bytes = try Data(contentsOf: from)
@@ -66,7 +77,8 @@ final class Compiler {
         }
         func retryClean() -> TypesetResult {
             let fresh = BuildInput(
-                root: input.root, master: input.master, source: input.source, assets: input.assets, full: true)
+                root: input.root, master: input.master, source: input.source, assets: input.assets,
+                assetCopies: input.assetCopies, full: true, automaticBibTeX: input.automaticBibTeX)
             var clean = build(fresh, continuing: continuing)
             clean.duration = timer.milliseconds
             clean.log = "Restarted without draft passes.\n" + clean.log
@@ -77,13 +89,14 @@ final class Compiler {
             // auxiliary files from the preliminary passes will be consumed.
             // A clean build/export always runs unmodified normal passes.
             let initial =
-                !input.full && previous == nil
+                input.automaticBibTeX && !input.full && previous == nil
                 && input.source[input.master]?.range(of: Data("\\bibliography{".utf8)) != nil
             try prepare(input)
             let jobname = input.job
             let pdf = folder.appendingPathComponent(jobname + ".pdf")
             var last = ""
             var rerun = true
+            var labelNumbers = [String: String]()
             while rerun && passes < 4 {
                 passes += 1
                 guard continuing() else { return result(nil) }
@@ -109,7 +122,9 @@ final class Compiler {
                     return result(nil, Self.parse(log, file: input.master, success: false))
                 }
                 rerun = draft || Self.needsRerun(log)
-                let signature = Bibliography.signature(input, in: folder)
+                let aux = Bibliography.auxiliary(input, in: folder)
+                let signature = aux.signature
+                labelNumbers = aux.numbers
                 // A package can branch on \pdfdraftmode. A bibliography
                 // produced for a different citation order is not usable.
                 if initial, !draft, ranBib, signature != bibSignature { return retryClean() }
@@ -163,11 +178,15 @@ final class Compiler {
             let navigation = SyncTeXIndex(pdf: pdf, input: input)
             var success = result(data, file: pdf, Self.parse(last, file: input.master, success: true))
             success.navigation = navigation
+            success.labelNumbers = labelNumbers
             success.installedPackages = PreviewFiles.installedPackages(
                 folder.appendingPathComponent(jobname + ".fls"))
             return success
         } catch {
             previous = nil
+            if let log = (error as? TypesetError)?.log, !log.isEmpty {
+                output += "\n" + log
+            }
             output += "\n" + error.localizedDescription
             var failure = result(
                 nil, [Diagnostic(path: input.master, line: 1, message: error.localizedDescription)])

@@ -73,6 +73,7 @@ import Foundation
                 "wo", "work9999", "Author92", "author9256 2000", "index 998", "group actions", "unmatched",
                 "cosets 7777",
             ]
+            var outlineTimes = [Double]()
             var ranking = [Double]()
             var rebuild = [Double]()
             var total = [Double]()
@@ -101,6 +102,13 @@ import Foundation
                 let began = clock.now
                 let index = cache.build(input, focus: ("main.tex", caret))
                 let updated = elapsed(began)
+                let outlineStart = clock.now
+                let outline = PaperOutline.build(index)
+                outlineTimes.append(elapsed(outlineStart))
+                check(
+                    outline.count == 721 && outline[719].label == "lem:finite-359"
+                        && outline.last?.title == "Bibliography",
+                    "Expected the full multi-file outline in reading order")
                 check(
                     index.citations.targets.count == 10_000 && index.targets.count == 720,
                     "Indexed \(index.citations.targets.count) entries and \(index.targets.count) labels")
@@ -134,6 +142,7 @@ import Foundation
             stats(label + " · typing gate", keyGate)
             if tracked { stats(label + " · project changes", projection) }
             stats(label + " · index refresh", rebuild)
+            stats(label + " · outline", outlineTimes)
             stats(label + " · citation ranking", ranking)
             stats(label + " · index + citation", total)
             stats(label + " · index + label", labelTime)

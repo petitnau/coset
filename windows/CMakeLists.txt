@@ -1,0 +1,246 @@
+cmake_minimum_required(VERSION 3.22)
+project(CosetWindows VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+set(COSET_BUILD "rc3" CACHE STRING "Use rcN, devN or an empty string for a stable release")
+set(COSET_VERSION "${PROJECT_VERSION}")
+set(COSET_RC_FLAGS 0)
+# Windows compares the four numeric fields, ignoring the display suffix.
+# Keep dev < rc < stable in both the executable and the installer.
+set(COSET_REVISION 65535)
+if(NOT COSET_BUILD STREQUAL "")
+    if(NOT COSET_BUILD MATCHES "^(dev|rc)[1-9][0-9]*$")
+        message(FATAL_ERROR "Invalid Coset version suffix")
+    endif()
+    string(REGEX MATCH "[0-9]+$" COSET_REVISION "${COSET_BUILD}")
+    if(COSET_REVISION GREATER 32767)
+        message(FATAL_ERROR "Prerelease build number must fit in 15 bits")
+    endif()
+    if(COSET_BUILD MATCHES "^rc")
+        math(EXPR COSET_REVISION "32767 + ${COSET_REVISION}")
+    endif()
+    string(APPEND COSET_VERSION "-${COSET_BUILD}")
+    set(COSET_RC_FLAGS VS_FF_PRERELEASE)
+endif()
+option(COSET_STAGE_RUNTIME "Copy runtime libraries and helpers next to the executable" ON)
+option(COSET_LOCAL_PREVIEW "Build only the offline folder preview" OFF)
+option(COSET_LOOPBACK_TESTS "Build an isolated client for the loopback test relay" OFF)
+if(COSET_LOCAL_PREVIEW)
+    find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Pdf PdfWidgets)
+else()
+    if(NOT WIN32)
+        message(FATAL_ERROR "The desktop host requires a Windows Qt kit. Use linux/ on Linux.")
+    endif()
+    find_package(Qt6 6.12 REQUIRED COMPONENTS Widgets Pdf PrintSupport Concurrent Network)
+endif()
+get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+set(QT_SOURCE "${ROOT}/linux/src")
+
+if(WIN32 AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    # Keep development paths out of QtTest assertions and other __FILE__ references.
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-ffile-prefix-map=${ROOT}=.>")
+endif()
+
+# The native and offscreen test builds use the same Rust C ABI. A cross
+# build may supply the engine for the *target*, including its import library.
+set(COSET_ENGINE_DIR "" CACHE PATH "Directory containing a prebuilt coset-desktop cdylib")
+set(COSET_RUST_TARGET "" CACHE STRING "Cargo target triple (defaults to the host)")
+set(RUST_DIR "${CMAKE_BINARY_DIR}/cargo" CACHE PATH "Cargo target directory")
+if(COSET_ENGINE_DIR)
+    set(engine_dir "${COSET_ENGINE_DIR}")
+else()
+    find_program(CARGO cargo REQUIRED)
+    set(engine_dir "${RUST_DIR}")
+    if(COSET_RUST_TARGET)
+        set(cargo_target --target "${COSET_RUST_TARGET}")
+        string(APPEND engine_dir "/${COSET_RUST_TARGET}")
+    endif()
+    string(APPEND engine_dir "/release")
+endif()
+if(WIN32)
+    set(engine_file "${engine_dir}/coset_desktop.dll")
+else()
+    set(engine_file "${engine_dir}/${CMAKE_SHARED_LIBRARY_PREFIX}coset_desktop${CMAKE_SHARED_LIBRARY_SUFFIX}")
+endif()
+add_library(coset-session SHARED IMPORTED)
+set_target_properties(coset-session PROPERTIES IMPORTED_LOCATION "${engine_file}")
+if(WIN32)
+    if(MSVC)
+        set(engine_import "${engine_dir}/coset_desktop.dll.lib")
+    else()
+        set(engine_import "${engine_dir}/libcoset_desktop.dll.a")
+    endif()
+    set_target_properties(coset-session PROPERTIES IMPORTED_IMPLIB "${engine_import}")
+endif()
+if(COSET_LOCAL_PREVIEW)
+    set(cargo_options --features local-folder)
+else()
+    set(cargo_options -p coset)
+    if(COSET_LOOPBACK_TESTS)
+        list(APPEND cargo_options --features coset/loopback-tests)
+    endif()
+    if(COSET_ENGINE_DIR)
+        set(service_file "${engine_dir}/coset-service.exe")
+    else()
+        set(service_file "${engine_dir}/coset.exe")
+    endif()
+endif()
+if(NOT COSET_ENGINE_DIR)
+    add_custom_target(coset-rust
+        COMMAND "${CARGO}" build --locked --release --target-dir "${RUST_DIR}"
+                -p coset-desktop ${cargo_options} ${cargo_target}
+        WORKING_DIRECTORY "${ROOT}"
+        BYPRODUCTS "${engine_file}" ${engine_import} ${service_file}
+        VERBATIM)
+    add_dependencies(coset-session coset-rust)
+endif()
+
+if(COSET_LOCAL_PREVIEW)
+    add_library(coset-ui STATIC
+        "${QT_SOURCE}/ui.h" "${QT_SOURCE}/controls.cpp" "${QT_SOURCE}/symbol.cpp" "${QT_SOURCE}/style.cpp"
+        "${QT_SOURCE}/editor.h" "${QT_SOURCE}/editor.cpp"
+        "${QT_SOURCE}/reviewmarkup.h" "${QT_SOURCE}/reviewmarkup.cpp"
+        src/workspace.h src/workspace.cpp src/paper.h src/paper.cpp)
+    target_include_directories(coset-ui PUBLIC src "${QT_SOURCE}" "${ROOT}/desktop")
+    target_link_libraries(coset-ui PUBLIC Qt6::Widgets Qt6::Pdf Qt6::PdfWidgets)
+    set(entry src/main.cpp)
+else()
+    set(flavor release)
+    if(COSET_LOOPBACK_TESTS)
+        set(flavor qa)
+    endif()
+    set(COSET_FEATURES_DIR "${ROOT}/.build/winswift/${flavor}" CACHE PATH
+        "Directory containing CosetFeatures.dll, its import library and Swift dependencies")
+    add_library(coset-features SHARED IMPORTED)
+    set_target_properties(coset-features PROPERTIES
+        IMPORTED_LOCATION "${COSET_FEATURES_DIR}/CosetFeatures.dll"
+        IMPORTED_IMPLIB "${COSET_FEATURES_DIR}/CosetFeatures.lib")
+    include("${QT_SOURCE}/desktop.cmake")
+    target_sources(coset-ui PRIVATE src/portal.cpp src/print.cpp src/fileio.cpp)
+    target_include_directories(coset-ui PRIVATE src)
+    target_link_libraries(coset-ui PUBLIC coset-features Qt6::PrintSupport shell32)
+    option(OPENSSL_USE_STATIC_LIBS "Link OpenSSL Crypto statically" ON)
+    if(CMAKE_CROSSCOMPILING AND OPENSSL_ROOT_DIR)
+        list(PREPEND CMAKE_FIND_ROOT_PATH "${OPENSSL_ROOT_DIR}")
+    endif()
+    include("${QT_SOURCE}/updates.cmake")
+    target_sources(coset-updates PRIVATE src/download.cpp)
+    target_include_directories(coset-updates PRIVATE src)
+    target_link_libraries(coset-updates PRIVATE bcrypt ole32 uuid Qt6::Concurrent)
+    if(COSET_LOOPBACK_TESTS)
+        target_compile_definitions(coset-ui PUBLIC COSET_QA)
+    endif()
+    set(entry "${QT_SOURCE}/main.cpp")
+endif()
+target_link_libraries(coset-ui PUBLIC coset-session)
+if(MSVC)
+    target_compile_options(coset-ui PUBLIC /utf-8 /permissive-)
+else()
+    target_compile_options(coset-ui PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(coset-windows WIN32 "${entry}" "${ROOT}/linux/assets.qrc")
+set_target_properties(coset-windows PROPERTIES OUTPUT_NAME Coset)
+target_compile_definitions(coset-windows PRIVATE COSET_VERSION="${COSET_VERSION}")
+target_link_libraries(coset-windows PRIVATE coset-ui)
+if(WIN32)
+    enable_language(RC)
+    configure_file(src/Coset.rc.in Coset.rc @ONLY)
+    target_sources(coset-windows PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/Coset.rc")
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/Coset.rc" PROPERTIES
+        OBJECT_DEPENDS "${ROOT}/brand/Coset.ico")
+    set(bin "$<TARGET_FILE_DIR:coset-windows>")
+endif()
+if(WIN32 AND COSET_STAGE_RUNTIME)
+    # Copy on Rust-only and Swift-only rebuilds, even if no C++ is relinked.
+    add_custom_target(coset-runtime
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${bin}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${engine_file}" "${bin}"
+        DEPENDS "${engine_file}" VERBATIM)
+    if(TARGET coset-rust)
+        add_dependencies(coset-runtime coset-rust)
+    endif()
+    if(EXISTS "${engine_dir}/libunwind.dll")
+        add_custom_command(TARGET coset-runtime POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${engine_dir}/libunwind.dll" "${bin}"
+            VERBATIM)
+    endif()
+    if(NOT COSET_LOCAL_PREVIEW)
+        file(GLOB swift_runtime CONFIGURE_DEPENDS "${COSET_FEATURES_DIR}/*.dll")
+        list(FILTER swift_runtime EXCLUDE REGEX "/(CosetFeatures|coset_desktop)[.]dll$")
+        add_custom_command(TARGET coset-runtime POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${service_file}" "${bin}/coset-service.exe"
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory "${ROOT}/demo" "${bin}/Example"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${COSET_FEATURES_DIR}/CosetFeatures.dll" ${swift_runtime} "${bin}"
+            VERBATIM)
+    endif()
+    add_dependencies(coset-windows coset-runtime)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Qt6 6.4 REQUIRED COMPONENTS Test)
+    set(COSET_TEST_PLATFORM -platform offscreen)
+    # QtTest otherwise embeds the host's absolute source and build directories
+    # independently of the compiler's __FILE__ remapping.
+    function(coset_private_test target)
+        set_property(TARGET ${target} PROPERTY QT_SKIP_DEFAULT_TESTCASE_DIRS ON)
+    endfunction()
+    if(COSET_LOCAL_PREVIEW)
+        add_executable(coset-windows-check tests/workspace.cpp)
+        target_link_libraries(coset-windows-check PRIVATE coset-ui Qt6::Test)
+        coset_private_test(coset-windows-check)
+        add_test(NAME windows-workspace COMMAND coset-windows-check ${COSET_TEST_PLATFORM})
+        set_tests_properties(windows-workspace PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+    else()
+        coset_update_checks()
+        coset_private_test(coset-update-check)
+
+        # Exercise the native vault and TeX launcher only in the isolated
+        # test executable. The app uses the production code in CosetFeatures.
+        add_executable(coset-native-check tests/platform.cpp native/CosetPlatform.cpp
+            "${ROOT}/typeset/Sources/CWindowsTeX/WindowsTeX.cpp")
+        set_target_properties(coset-native-check PROPERTIES AUTOMOC OFF)
+        target_compile_definitions(coset-native-check PRIVATE COSET_NATIVE_CHECKS
+            _WIN32_WINNT=0x0A00 UNICODE _UNICODE)
+        if(MSVC)
+            target_compile_options(coset-native-check PRIVATE /utf-8 /permissive-)
+        endif()
+        target_link_libraries(coset-native-check PRIVATE userenv uuid crypt32 shell32 ole32 advapi32)
+        add_test(NAME windows-platform COMMAND coset-native-check platform)
+        add_test(NAME windows-tex COMMAND coset-native-check tex)
+        set_tests_properties(windows-tex PROPERTIES TIMEOUT 300)
+
+        # These checks can run without an account, TeX, Rust or Swift.
+        add_executable(coset-windows-check tests/native.cpp
+            "${QT_SOURCE}/launch.h" "${QT_SOURCE}/launch.cpp" "${QT_SOURCE}/pdfbackend.cpp"
+            src/fileio.cpp src/print.cpp)
+        target_include_directories(coset-windows-check PRIVATE src "${QT_SOURCE}" "${ROOT}/desktop" "${ROOT}/linux/tests")
+        target_compile_definitions(coset-windows-check PRIVATE COSET_QA COSET_VERSION="${COSET_VERSION}")
+        if(MSVC)
+            target_compile_options(coset-windows-check PRIVATE /utf-8 /permissive-)
+        endif()
+        target_link_libraries(coset-windows-check PRIVATE coset-updates Qt6::Widgets Qt6::Network Qt6::PrintSupport
+            Qt6::Test Qt6::Pdf advapi32)
+        coset_private_test(coset-windows-check)
+        add_test(NAME windows-native COMMAND coset-windows-check ${COSET_TEST_PLATFORM})
+        set_tests_properties(windows-native PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
+
+        # Only the loopback service honors the temporary state directory.
+        if(COSET_LOOPBACK_TESTS)
+            coset_desktop_checks(coset-windows)
+            coset_private_test(coset-check)
+            coset_private_test(coset-library-check)
+            target_include_directories(coset-check PRIVATE tests)
+            target_link_libraries(coset-check PRIVATE advapi32)
+            if(TARGET coset-runtime)
+                add_dependencies(coset-library-check coset-runtime)
+            endif()
+            target_include_directories(coset-library-check PRIVATE tests)
+            target_link_libraries(coset-library-check PRIVATE advapi32)
+        endif()
+    endif()
+endif()

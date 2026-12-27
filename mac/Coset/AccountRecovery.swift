@@ -1,5 +1,9 @@
+#if os(Linux) || os(Windows)
+import Crypto
+#else
 import CryptoKit
 import Darwin
+#endif
 import Foundation
 
 /// A random secret, never a user-chosen password. Each byte supplies five
@@ -40,11 +44,11 @@ struct RecoveryCode: CustomStringConvertible, CustomDebugStringConvertible {
             }
             .joined(separator: "-")
     }
-    fileprivate func key(salt: Data) -> SymmetricKey {
+    fileprivate func key(salt: Data, version: UInt8) -> SymmetricKey {
         HKDF<SHA256>
             .deriveKey(
                 inputKeyMaterial: SymmetricKey(data: digits), salt: salt,
-                info: Data("Coset account recovery/v1/coset.petitnau.com".utf8), outputByteCount: 32)
+                info: Data("Coset account recovery/v\(version)/coset.petitnau.com".utf8), outputByteCount: 32)
     }
 }
 
@@ -58,17 +62,19 @@ struct AccountRecovery {
     private static let header = magic + Data([1])
     private static let saltSize = 16
     static let size = header.count + saltSize + 12 + 56 + 16
+    static let deviceSize = size + 32
     let file: Data
     let code: RecoveryCode
 
     init(sealing payload: Data) throws {
-        guard payload.count == 56 else { throw Self.mismatch }
+        let version: UInt8 = payload.count == 88 ? 2 : 1
+        guard payload.count == 56 || payload.count == 88 else { throw Self.mismatch }
         code = RecoveryCode()
         let salt = SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
-        let prefix = Self.header + salt
-        let box = try ChaChaPoly.seal(payload, using: code.key(salt: salt), authenticating: prefix)
+        let prefix = Self.magic + Data([version]) + salt
+        let box = try ChaChaPoly.seal(payload, using: code.key(salt: salt, version: version), authenticating: prefix)
         file = prefix + box.combined
-        guard file.count == Self.size else { throw Self.invalid }
+        try Self.validate(file)
     }
     static var invalid: CosetError {
         CosetError("Choose an intact Coset recovery file. This file is incomplete or in a different format.")
@@ -77,20 +83,21 @@ struct AccountRecovery {
         CosetError("The recovery code and file don’t match. Check the code or choose another file.")
     }
     static func validate(_ file: Data) throws {
-        guard file.count == size, file.starts(with: magic) else { throw invalid }
-        guard file.starts(with: header) else {
+        guard (file.count == size || file.count == deviceSize), file.starts(with: magic) else { throw invalid }
+        guard file.starts(with: file.count == size ? header : magic + Data([2])) else {
             throw CosetError("This recovery file uses a different version. Check for a Coset update.")
         }
     }
     static func unlock(_ file: Data, code raw: String) throws -> Data {
         try validate(file)
         guard let code = RecoveryCode(raw) else { throw mismatch }
+        let version: UInt8 = file.count == deviceSize ? 2 : 1
         let prefix = file.prefix(header.count + saltSize)
         let salt = Data(prefix.suffix(saltSize))
         let sealed = Data(file.dropFirst(prefix.count))
         guard let box = try? ChaChaPoly.SealedBox(combined: sealed),
-            let payload = try? ChaChaPoly.open(box, using: code.key(salt: salt), authenticating: prefix),
-            payload.count == 56
+            let payload = try? ChaChaPoly.open(box, using: code.key(salt: salt, version: version), authenticating: prefix),
+            payload.count == (version == 2 ? 88 : 56)
         else { throw mismatch }
         return payload
     }
@@ -98,6 +105,11 @@ struct AccountRecovery {
     /// Check the exact file selected by the user. This works offline and
     /// does not use a remembered code, path or locally cached account file.
     static func verify(_ file: Data, code: String, for current: Account) throws {
+        if let device = current.device {
+            let kit = try DeviceKit(file: file, code: code)
+            try kit.check(current, credential: device)
+            return
+        }
         let recovered = try Account(recovering: file, code: code)
         guard current.matches(recovered) else {
             throw CosetError("This recovery file belongs to a different Coset account.")

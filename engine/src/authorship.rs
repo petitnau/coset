@@ -74,6 +74,7 @@ impl Authorship {
                 Some(crate::history::EXTERNAL) => Some("external"),
                 Some(crate::history::RESTORE) => Some("restore"),
                 Some(crate::history::ACCEPT) => Some("accept"),
+                Some(m) if crate::merge::Link::read(m).is_some() => Some("merge"),
                 _ => None,
             },
         })

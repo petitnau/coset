@@ -3,20 +3,22 @@ use anyhow::Context;
 use anyhow::{bail, ensure, Result};
 use clap::{Parser, Subcommand};
 use coset::agent::{Paths, LINE_LIMIT};
+use coset::transport::{connect, Client};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Local-first collaboration for ordinary project folders"
-)]
+#[cfg_attr(not(feature = "loopback-tests"), command(version))]
+#[cfg_attr(feature = "loopback-tests", command(version = concat!(env!("CARGO_PKG_VERSION"), " (loopback only)")))]
+#[command(about = "Local-first collaboration for ordinary project folders")]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -24,6 +26,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Exchange one directory request on stdin with the configured Coset service.
+    #[cfg(any(target_os = "linux", windows, feature = "loopback-tests"))]
+    #[command(hide = true)]
+    Directory,
     /// Run a foreground folder service until interrupted.
     Agent {
         folder: PathBuf,
@@ -32,6 +38,10 @@ enum Action {
     },
     /// Stream JSON lines to an editor. Starts a user-owned service if needed.
     Connect { folder: PathBuf },
+    /// Ask already running legacy helpers to exit with their last editor.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    RetireLegacy,
     /// Print project status as JSON.
     Status { folder: PathBuf },
     /// Flush outstanding filesystem operations.
@@ -40,11 +50,17 @@ enum Action {
     Pause { folder: PathBuf },
     /// Reconnect to Coset’s project service.
     Resume { folder: PathBuf },
-    /// Keep a shared folder running after the editor exits, or turn this off.
-    Background {
-        folder: PathBuf,
-        #[arg(value_parser=["on","off"])]
-        mode: String,
+    /// Follow a moved directory, preserving the original private journal.
+    Relink { previous: PathBuf, folder: PathBuf },
+    /// Unpack a project ZIP into a new local folder.
+    ImportPaper {
+        archive: PathBuf,
+        destination: PathBuf,
+    },
+    /// Pack a private snapshot as a paper ZIP.
+    PackPaper {
+        snapshot: PathBuf,
+        destination: PathBuf,
     },
     /// Stop the local process for this project.
     Stop { folder: PathBuf },
@@ -59,16 +75,52 @@ enum Action {
         store: PathBuf,
         #[arg(long)]
         max_store_mib: Option<u32>,
+        /// Encrypted history and assets per project. Existing data is never evicted.
+        #[arg(long, default_value_t = 512)]
+        max_project_mib: u32,
+        /// Optional private aggregate report. Never contains account or project identifiers.
+        #[arg(long)]
+        health_file: Option<PathBuf>,
+    },
+    /// Check the relay and its database without an account or a paper.
+    #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
+    Probe {
+        /// Check the configured HTTPS gateway instead of loopback.
+        #[arg(long, conflicts_with = "port")]
+        gateway: bool,
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Mint a single-use registration credential on the server.
     #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
     IssueActivation {
         #[arg(long)]
         store: PathBuf,
+        /// Lifetime for this unused key, in hours. Existing keys are unaffected.
+        #[arg(long, default_value_t = 168)]
+        valid_hours: u32,
+    },
+    /// After verifying the owner separately, approve exactly this first computer for 30 minutes.
+    #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
+    ApproveDevice {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        code: String,
+    },
+    /// Suspend all access for one account. No keys or content are deleted.
+    #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
+    SuspendAccount {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        username: String,
     },
 }
-fn attach(paths: &Paths, start: bool) -> Result<UnixStream> {
-    if let Ok(link) = UnixStream::connect(&paths.socket) {
+async fn attach(paths: &Paths, start: bool) -> Result<Client> {
+    if let Ok(link) = connect(&paths.socket).await {
         return Ok(link);
     }
     ensure!(start, "No active service");
@@ -76,23 +128,27 @@ fn attach(paths: &Paths, start: bool) -> Result<UnixStream> {
         .create(true)
         .append(true)
         .open(paths.home.join("agent.log"))?;
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .arg("agent")
         .arg("--automatic")
         .arg(&paths.root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(log)
-        .process_group(0)
-        .spawn()?;
+        .stderr(log);
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let mut child = command.spawn()?;
     for _ in 0..800 {
-        if let Ok(link) = UnixStream::connect(&paths.socket) {
+        if let Ok(link) = connect(&paths.socket).await {
             return Ok(link);
         }
         if child.try_wait()?.is_some() {
             // Another editor may have won the launch race.
-            std::thread::sleep(Duration::from_millis(120));
-            if let Ok(link) = UnixStream::connect(&paths.socket) {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if let Ok(link) = connect(&paths.socket).await {
                 return Ok(link);
             }
             let log = std::fs::read_to_string(paths.home.join("agent.log")).unwrap_or_default();
@@ -101,38 +157,86 @@ fn attach(paths: &Paths, start: bool) -> Result<UnixStream> {
                 log.lines().rev().take(4).collect::<Vec<_>>().join(" ")
             );
         }
-        std::thread::sleep(Duration::from_millis(25));
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     bail!("Service timed out")
 }
-fn stream(folder: &Path) -> Result<()> {
-    let mut input = attach(&Paths::new(folder)?, true)?;
-    let mut output = input.try_clone()?;
+async fn stream(folder: &Path) -> Result<()> {
+    let (mut input, mut output) = tokio::io::split(attach(&Paths::new(folder)?, true).await?);
+    // A real thread can remain blocked in a terminal read when the service
+    // disconnects. Do not make runtime shutdown wait for another keypress.
+    let (tx, mut stdin) = tokio::sync::mpsc::channel(4);
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
-        let _ = std::io::copy(&mut stdin, &mut output);
-        let _ = output.shutdown(Shutdown::Write);
-    });
-    let mut stdout = std::io::stdout().lock();
-    let mut b = [0_u8; 32768];
-    loop {
-        let n = input.read(&mut b)?;
-        if n == 0 {
-            break;
+        let mut buffer = [0; 32768];
+        loop {
+            let item = match stdin.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => Ok(buffer[..n].to_vec()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => Err(e),
+            };
+            let failed = item.is_err();
+            if tx.blocking_send(item).is_err() || failed {
+                break;
+            }
         }
-        stdout.write_all(&b[..n])?;
-        stdout.flush()?;
+    });
+    let send = async move {
+        #[cfg(windows)]
+        let mut newline = true;
+        while let Some(chunk) = stdin.recv().await {
+            let chunk = chunk?;
+            #[cfg(windows)]
+            {
+                newline = chunk.ends_with(b"\n");
+            }
+            output.write_all(&chunk).await?;
+        }
+        #[cfg(windows)]
+        {
+            if !newline {
+                output.write_all(b"\n").await?;
+            }
+            output.write_all(coset::transport::END.as_bytes()).await?;
+            output.write_all(b"\n").await?;
+        }
+        output.shutdown().await
+    };
+    let receive = async move {
+        let mut stdout = std::io::stdout().lock();
+        let mut buffer = [0; 32768];
+        loop {
+            let n = input.read(&mut buffer).await?;
+            if n == 0 {
+                break;
+            }
+            stdout.write_all(&buffer[..n])?;
+            stdout.flush()?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    tokio::pin!(receive);
+    tokio::select! {
+        result = send => { result?; receive.await?; }
+        result = &mut receive => result?,
     }
     Ok(())
 }
-fn one(folder: &Path, mut cmd: Value) -> Result<()> {
-    let mut link = attach(&Paths::new(folder)?, cmd["op"] != "stop")?;
-    link.set_read_timeout(Some(Duration::from_secs(30)))?;
+
+fn one(folder: &Path, cmd: Value) -> Result<()> {
+    runtime()?.block_on(request(folder, cmd))
+}
+
+async fn request(folder: &Path, mut cmd: Value) -> Result<()> {
+    use futures_util::StreamExt;
+    use tokio_util::codec::{FramedRead, LinesCodec};
+    let mut link = attach(&Paths::new(folder)?, cmd["op"] != "stop").await?;
     cmd["rid"] = json!(1);
-    writeln!(&mut link, "{cmd}")?;
-    for line in BufReader::new(link).lines() {
+    link.write_all(format!("{cmd}\n").as_bytes()).await?;
+    let mut lines = FramedRead::new(link, LinesCodec::new_with_max_length(LINE_LIMIT));
+    while let Some(line) = tokio::time::timeout(Duration::from_secs(30), lines.next()).await? {
         let line = line?;
-        ensure!(line.len() <= LINE_LIMIT, "Oversized response");
         let v: Value = serde_json::from_str(&line)?;
         if v["type"] == "reply" && v["rid"] == 1 {
             if v["ok"] != true {
@@ -150,27 +254,105 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()?)
 }
+#[cfg(any(target_os = "linux", windows, feature = "loopback-tests"))]
+async fn directory() -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let mut body = Vec::new();
+    std::io::stdin()
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut body)?;
+    ensure!(body.len() <= LIMIT, "Directory request too large");
+    let packet: Value = serde_json::from_slice(&body)?;
+    ensure!(
+        packet["type"] == "directory" && packet["version"] == 2,
+        "Unexpected request"
+    );
+    let config = coset::wire::websocket_config()
+        .max_message_size(Some(LIMIT))
+        .max_frame_size(Some(LIMIT));
+    let (mut socket, _) =
+        connect_async_with_config(coset::wire::endpoint(), Some(config), true).await?;
+    socket
+        .send(Message::Text(String::from_utf8(body)?.into()))
+        .await?;
+    while let Some(frame) = socket.next().await {
+        let msg = frame?;
+        if msg.is_ping() || msg.is_pong() {
+            continue;
+        }
+        ensure!(msg.is_text() || msg.is_binary(), "Directory closed");
+        let value: Value = serde_json::from_slice(&msg.into_data())?;
+        serde_json::to_writer(std::io::stdout(), &value)?;
+        return Ok(());
+    }
+    bail!("Directory closed")
+}
+
 fn main() -> Result<()> {
+    #[cfg(unix)]
     unsafe {
         libc::umask(0o077);
     }
     match Cli::parse().command {
+        #[cfg(any(target_os = "linux", windows, feature = "loopback-tests"))]
+        Action::Directory => runtime()?
+            .block_on(async { tokio::time::timeout(Duration::from_secs(16), directory()).await? }),
         Action::Agent { folder, automatic } => {
             runtime()?.block_on(coset::agent::run(Paths::new(&folder)?, !automatic))
         }
-        Action::Connect { folder } => stream(&folder),
+        Action::Connect { folder } => runtime()?.block_on(stream(&folder)),
+        #[cfg(unix)]
+        Action::RetireLegacy => coset::agent::retire_legacy(),
         Action::Status { folder } => one(&folder, json!({"op":"status"})),
         Action::Stop { folder } => one(&folder, json!({"op":"stop"})),
         Action::Flush { folder } => one(&folder, json!({"op":"flush"})),
-        Action::Background { folder, mode } => {
-            one(&folder, json!({"op":"background","enabled":mode=="on"}))
-        }
+        Action::Relink { previous, folder } => coset::agent::relink(&previous, &folder),
+        Action::ImportPaper {
+            archive,
+            destination,
+        } => coset::paper::import(&archive, &destination),
+        Action::PackPaper {
+            snapshot,
+            destination,
+        } => coset::paper::pack(&snapshot, &destination),
         Action::Pause { folder } => one(&folder, json!({"op":"pause"})),
         Action::Resume { folder } => one(&folder, json!({"op":"resume"})),
         Action::Disconnect { folder } => one(&folder, json!({"op":"disconnect"})),
         #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
-        Action::IssueActivation { store } => {
-            println!("{}", coset::directory::issue_on_server(&store)?);
+        Action::IssueActivation { store, valid_hours } => {
+            println!(
+                "{}",
+                coset::directory::issue_on_server(&store, valid_hours)?
+            );
+            Ok(())
+        }
+        #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
+        Action::ApproveDevice {
+            store,
+            username,
+            code,
+        } => {
+            coset::directory::approve_on_server(&store, &username, &code)?;
+            println!("Approved this setup request for 30 minutes. Finish setup on that computer.");
+            Ok(())
+        }
+        #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
+        Action::SuspendAccount { store, username } => {
+            coset::directory::suspend_on_server(&store, &username)?;
+            println!("Account suspended. Existing copies remain on each computer.");
+            Ok(())
+        }
+        #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
+        Action::Probe { gateway, port } => {
+            let url = if gateway {
+                coset::wire::endpoint()
+            } else {
+                format!("ws://127.0.0.1:{}/sync", port.unwrap_or(7654))
+            };
+            runtime()?.block_on(coset::relay::probe(&url))?;
+            println!("Coset relay ready");
             Ok(())
         }
         #[cfg(any(target_os = "linux", feature = "loopback-tests"))]
@@ -178,8 +360,11 @@ fn main() -> Result<()> {
             port,
             store,
             max_store_mib,
+            max_project_mib,
+            health_file,
         } => runtime()?.block_on(async move {
             let relay = coset::relay::Relay::open(&store).context("Opening project store")?;
+            relay.limit_project_mib(max_project_mib)?;
             if let Some(size) = max_store_mib {
                 relay.limit_mib(size)?;
             }
@@ -187,7 +372,7 @@ fn main() -> Result<()> {
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
             println!("Coset listening at ws://{}/sync", listener.local_addr()?);
             std::io::stdout().flush()?;
-            relay.run(listener).await
+            relay.run_with_health(listener, health_file).await
         }),
     }
 }

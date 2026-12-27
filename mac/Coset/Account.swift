@@ -1,6 +1,10 @@
-import CryptoKit
 import Foundation
+#if os(Linux) || os(Windows)
+import Crypto
+#else
+import CryptoKit
 import Security
+#endif
 
 extension Data {
     var web64: String {
@@ -17,10 +21,48 @@ extension Data {
     }
 }
 
+/// A bare username retains the normal directory lookup. If a fingerprint
+/// was pasted, keep it all the way to the key used to seal the invitation.
+struct InvitationTarget {
+    let username: String
+    let fingerprint: String?
+    var address: String { username + (fingerprint.map { "#" + $0 } ?? "") }
+
+    init?(_ input: String) {
+        let pieces = Account.canonical(input).split(separator: "#", omittingEmptySubsequences: false)
+        guard (1...2).contains(pieces.count), Account.valid(String(pieces[0])) else { return nil }
+        username = String(pieces[0])
+        if pieces.count == 2 {
+            let code = String(pieces[1])
+            guard code.range(of: #"^[a-f0-9]{64}\z"#, options: .regularExpression) != nil else { return nil }
+            fingerprint = code
+        } else {
+            fingerprint = nil
+        }
+    }
+
+    static func identifier(username: String, key: String) throws -> String {
+        guard Account.valid(username) else { throw CosetError("Activate your account first.") }
+        let raw = try Data(web64: key, size: 32)
+        let digest = SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined()
+        return "@\(username)#\(digest)"
+    }
+
+    func check(_ key: String) throws {
+        if fingerprint != nil, try Self.identifier(username: username, key: key) != "@" + address {
+            throw CosetError("The public ID for @\(username) doesn’t match. Check it with them before inviting.")
+        }
+    }
+}
+
 /// One local account per macOS login. A lost activation reply can be retried
 /// with the same seed. The seed never crosses the network or enters preferences.
-struct Account: Codable {
+struct Account: Codable, Equatable {
     private let seed: Data
+    // Both are local Keychain data. The independent recovery credential
+    // is never a property of Account, including while setup is pending.
+    var device: DeviceCredential?
+    var pendingDevice: DeviceEnrollment?
     var username = ""
     var pendingKey = ""
     var pendingName = ""
@@ -30,6 +72,7 @@ struct Account: Codable {
     }
     var activated: Bool {
         seed.count == 32 && Self.valid(username) && pendingName.isEmpty && pendingKey.isEmpty
+            && (device?.valid ?? true) && (pendingDevice?.credential.valid ?? true)
     }
     func matches(_ other: Account) -> Bool {
         activated && other.activated && username == other.username && seed == other.seed
@@ -38,13 +81,22 @@ struct Account: Codable {
     /// The recovery format is independent of the Keychain's Codable
     /// representation. Never export activation details or local state.
     func recovery() throws -> AccountRecovery {
+        guard device == nil, pendingDevice == nil else {
+            throw CosetError("Use the recovery file you verified when you set up devices.")
+        }
+        return try AccountRecovery(sealing: recoveryPayload())
+    }
+    func recoveryPayload() throws -> Data {
         guard activated else { throw CosetError("Finish activating your account before creating a recovery file.") }
         var payload = seed + Data(username.utf8)
         payload.append(Data(repeating: 0, count: 56 - payload.count))
-        return try AccountRecovery(sealing: payload)
+        return payload
     }
     init(recovering file: Data, code: String) throws {
-        let bytes = try AccountRecovery.unlock(file, code: code)
+        try self.init(recoveryPayload: AccountRecovery.unlock(file, code: code))
+    }
+    init(recoveryPayload bytes: Data) throws {
+        guard bytes.count == 56 else { throw AccountRecovery.mismatch }
         let field = bytes.suffix(24)
         let name = field.prefix { $0 != 0 }
         guard field.dropFirst(name.count).allSatisfy({ $0 == 0 }),
@@ -68,12 +120,30 @@ struct Account: Codable {
     func reviewDraftKey(_ scope: String) -> SymmetricKey {
         SymmetricKey(data: derive("private-review/v1/" + scope))
     }
-    var token: String { derive("authenticate").web64 }
-    func ticket(_ room: String) -> String { derive("folder/" + room).web64 }
+    var token: String { device?.login ?? derive("authenticate").web64 }
+    func legacyTicket(_ room: String) -> String { derive("folder/" + room).web64 }
+    func ticket(_ room: String) -> String { device?.ticket(room) ?? legacyTicket(room) }
     private var agreement: Curve25519.KeyAgreement.PrivateKey {
         get throws { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: derive("box")) }
     }
     var publicKey: String { get throws { try agreement.publicKey.rawRepresentation.web64 } }
+
+    // A public ID can travel over a separate, trusted conversation. It is
+    // stable across computers and contains no login or recovery credential.
+    var publicID: String {
+        get throws { try InvitationTarget.identifier(username: username, key: publicKey) }
+    }
+
+    func preparingRegistration(name: String, key: String) throws -> Account {
+        guard username.isEmpty else { throw CosetError("Check your account in Coset.") }
+        var pending = self
+        pending.pendingName = Account.canonical(name)
+        pending.pendingKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Account.valid(pending.pendingName), !pending.pendingKey.isEmpty else {
+            throw CosetError("Use 3–24 letters, numbers or underscores, starting with a letter.")
+        }
+        return pending
+    }
 
     static func canonical(_ input: String) -> String {
         let s = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -128,6 +198,17 @@ enum AccountStore {
         }
         static func save(_ account: Account) throws { testLock.withLock { testAccount = account } }
         static func resetForTest() { testLock.withLock { testAccount = nil } }
+    #elseif os(Linux) || os(Windows)
+        static func read() throws -> Account? { try SecretVault.read() }
+        static func save(_ account: Account) throws {
+            try SecretVault.write(account) { existing in
+                guard let existing else { return true }
+                return existing.token == account.token &&
+                    (existing.username.isEmpty || existing.username == account.username) &&
+                    existing.pendingDevice == account.pendingDevice &&
+                    (!existing.activated || existing == account)
+            }
+        }
     #else
         private static var query: [String: Any] {
             // The nightly is a separate app but connects to the same Coset
@@ -179,6 +260,49 @@ enum AccountStore {
         }
     #endif
 
+    /// Two explicit transitions, before the network change and after its
+    /// receipt. Do not overwrite another account or a concurrent setup.
+    static func transition(from expected: Account?, to next: Account) throws {
+        let changed = CosetError("The account on this Mac changed. Reopen Projects before continuing.")
+        guard next.activated, expected?.matches(next) ?? true else { throw changed }
+        if let setup = next.pendingDevice {
+            guard expected?.pendingDevice == nil, !setup.credential.first || expected != nil,
+                next.device == expected?.device else { throw changed }
+        } else {
+            guard let expected, let pending = expected.pendingDevice,
+                try pending.candidate(expected) == next else { throw changed }
+        }
+        #if COSET_QA
+            try testLock.withLock {
+                guard !testDenied, testAccount == expected else { throw changed }
+                testAccount = next
+            }
+        #elseif os(Linux) || os(Windows)
+            try SecretVault.write(next) { $0 == expected }
+        #else
+            // Stable and Nightly share this account. Serialize device changes
+            // between the two executables, including Keychain readback.
+            let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                     appropriateFor: nil, create: true)
+            let root = support.appendingPathComponent("Coset", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let lock = Darwin.open(root.appendingPathComponent("Account.lock").path,
+                                   O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard lock >= 0 else { throw changed }
+            defer { Darwin.close(lock) }
+            guard flock(lock, LOCK_EX | LOCK_NB) == 0, try read() == expected else { throw changed }
+            if expected == nil {
+                try addRestored(next)
+            } else {
+                let value = try JSONEncoder().encode(next)
+                guard SecItemUpdate(query as CFDictionary, [kSecValueData as String: value] as CFDictionary) == errSecSuccess else {
+                    throw CosetError("Couldn’t update your login Keychain. Unlock it and try again.")
+                }
+            }
+            guard try read() == next else { throw changed }
+        #endif
+    }
+
     /// Adding is atomic. Another copy of Coset can start an activation or
     /// finish an import after the restore sheet was opened. Never take the
     /// update path, even if a duplicate looks like the same username.
@@ -192,6 +316,8 @@ enum AccountStore {
                 guard testAccount == nil else { throw occupied }
                 testAccount = account
             }
+        #elseif os(Linux) || os(Windows)
+            try SecretVault.write(account) { $0 == nil }
         #else
             var attributes = query
             attributes[kSecAttrLabel as String] = "Coset · Account"
@@ -206,7 +332,12 @@ enum AccountStore {
 
     /// A one-time activation may be preloaded from a secure pipe on this Mac.
     static func provision() throws {
-        guard isatty(STDIN_FILENO) == 0, let value = readLine(),
+        #if os(Windows)
+        let terminal = _isatty(STDIN_FILENO)
+        #else
+        let terminal = isatty(STDIN_FILENO)
+        #endif
+        guard terminal == 0, let value = readLine(),
             value.range(of: "^COSET(-[A-HJ-NP-Z2-9]{5}){6}$", options: .regularExpression) != nil
         else {
             throw CosetError("Expected a single activation key on standard input.")

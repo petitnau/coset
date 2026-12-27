@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Build the Intel/AMD .deb without installing compiler packages on the host.
+set -euo pipefail
+cd "$(dirname "$0")"
+case "$(uname -m)" in x86_64|amd64) ;; *) echo "Use a 64-bit Intel or AMD Linux PC." >&2; exit 1 ;; esac
+if command -v podman >/dev/null 2>&1; then
+    tool=podman
+elif command -v docker >/dev/null 2>&1; then
+    tool=docker
+else
+    echo "Install Podman (sudo apt install podman) or use Docker, then run this script again." >&2
+    exit 1
+fi
+tag=coset-linux-local:@REVISION@
+"$tool" build -t "$tag" -f Containerfile .
+id=$("$tool" create "$tag" /bin/true)
+trap '"$tool" rm "$id" >/dev/null' EXIT
+"$tool" cp "$id:/out/." ./
+sha256sum -c SHA256SUMS
+echo "Install with sudo apt install ./coset-linux_@DEB_VERSION@_amd64.deb"

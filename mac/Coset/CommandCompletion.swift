@@ -71,8 +71,12 @@ struct CommandSlot: Equatable {
         } else {
             hasBrace = end < text.length && text.character(at: end) == 125
             if !hasBrace {
-                // In the middle of prose only consume the typed prefix.
-                guard end == pos, end == text.length || [9, 10, 13, 32, 37].contains(text.character(at: end)) else {
+                // In front of prose there may be no separator at all. The
+                // typed prefix ends at the caret, never inside the next word.
+                if kind == .begin {
+                    end = pos
+                } else if end != pos || end < text.length && ![9, 10, 13, 32, 37].contains(text.character(at: end))
+                {
                     return nil
                 }
             }
@@ -89,8 +93,8 @@ struct CommandSlot: Equatable {
             !doc.ignored.contains(where: { NSLocationInRange(slot.start, $0) })
         else { return nil }
 
-        // If a line contains anything but this new opening, leave the rest
-        // alone. A later unpaired closing token also prevents a second end.
+        // A later unpaired closing token prevents a second end even when
+        // the opening is being renamed halfway through an existing paragraph.
         var stack = [String]()
         var nested = [String]()
         var next: String?
@@ -131,18 +135,12 @@ struct CommandSlot: Equatable {
         let line = text.lineRange(for: NSRange(location: slot.start, length: 0))
         let after = NSMaxRange(slot.token) + (slot.hasBrace ? 1 : 0)
         guard after <= NSMaxRange(line), !slot.matched, next == nil || next == slot.parent else { return slot }
-        let left = text.substring(with: NSRange(location: line.location, length: slot.start - line.location))
-        let right = text.substring(with: NSRange(location: after, length: NSMaxRange(line) - after))
-        guard left.utf8.allSatisfy({ $0 == 32 || $0 == 9 }),
-            right.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return slot }
-        slot.prefix = left
-        if right.hasSuffix("\r\n")
-            || (right.isEmpty && line.location >= 2
-                && text.substring(with: NSRange(location: line.location - 2, length: 2)) == "\r\n")
-        {
-            slot.newline = "\r\n"
-        }
+        // Existing arguments belong to the opener. Leave them in place
+        // rather than moving them after a generated closing command.
+        if after < text.length, [91, 123].contains(text.character(at: after)) { return slot }
+        let layout = BlockLayout(in: text, at: slot.start, after: after)
+        slot.prefix = layout.margin
+        slot.newline = layout.newline
         slot.buildBlock = true
         return slot
     }
@@ -187,11 +185,21 @@ struct CommandSlot: Equatable {
                 let fields = parent == "description" ? [after - 2, after] : []
                 return Expansion(edit: SourceEdit(token, marker), caret: fields.first ?? after, fields: fields)
             }
-            let count = hasBrace ? 0 : item.fieldCount
+            // A word immediately after the cursor can happen to finish
+            // "begin" (for instance, "in particular"). Keep it unless the
+            // complete token already has its own environment argument.
+            // A command typed directly before prose must not consume the
+            // next word. Complete a partially written name only if the
+            // suffix is actually part of the selected command.
+            let keepTail = query != fragment && (item.name == "begin"
+                ? !(fragment == item.name && hasBrace) : !item.name.hasPrefix(fragment))
+            let count = hasBrace && !keepTail ? 0 : item.fieldCount
             let fields = (0..<count).map { afterName + 2 * $0 + 1 }
             let text = item.name + String(repeating: "{}", count: count)
+            var replacement = token
+            if keepTail { replacement.length = query.utf16.count }
             return Expansion(
-                edit: SourceEdit(token, text), caret: fields.first ?? afterName,
+                edit: SourceEdit(replacement, text), caret: fields.first ?? afterName,
                 fields: count > 1 ? fields + [afterName + 2 * count] : [],
                 handoff: count > 0
                     && (["begin", "end"].contains(item.name) || TeXReferences.commands.contains(item.name)
@@ -204,18 +212,39 @@ struct CommandSlot: Equatable {
             return Expansion(edit: SourceEdit(token, item.name + (hasBrace ? "" : "}")), caret: afterName + 1)
         }
         let tokenAndBrace = NSRange(location: token.location, length: token.length + (hasBrace ? 1 : 0))
-        let marker = LaTeXList.names.contains(item.name) ? LaTeXList.marker(item.name) : ""
-        let body = prefix + (item.name == "document" ? "" : indent) + marker
-        let arguments = String(repeating: "{}", count: item.fieldCount)
         let opening = item.name + "}"
-        let content = opening + arguments + newline + body
-        let insertion = content + newline + prefix + "\\end{" + item.name + "}"
-        let bodyCaret = token.location + content.utf16.count
-        var positions = (0..<(arguments.utf16.count / 2)).map { afterName + 2 + 2 * $0 }
-        if item.name == "description" { positions.append(bodyCaret - 2) }
+        let tail = environmentBody(item.name, at: afterName + 1, fields: item.fieldCount, indent: indent)
         return Expansion(
-            edit: SourceEdit(tokenAndBrace, insertion), caret: positions.first ?? bodyCaret,
+            edit: SourceEdit(tokenAndBrace, opening + tail.edit.text), caret: tail.caret, fields: tail.fields)
+    }
+
+    private func environmentBody(_ name: String, at caret: Int, fields: Int, indent: String) -> LaTeXList.Insertion
+    {
+        let marker = LaTeXList.names.contains(name) ? LaTeXList.marker(name) : ""
+        let body = prefix + (name == "document" ? "" : indent) + marker
+        let content = String(repeating: "{}", count: fields) + newline + body
+        let insertion = content + newline + prefix + "\\end{" + name + "}"
+        let bodyCaret = caret + content.utf16.count
+        var positions = (0..<fields).map { caret + 1 + 2 * $0 }
+        if name == "description" { positions.append(bodyCaret - 2) }
+        return .init(
+            edit: SourceEdit(at: caret, insertion), caret: positions.first ?? bodyCaret,
             fields: positions.isEmpty ? [] : positions + [bodyCaret])
+    }
+
+    /// Return after a manually typed opening should work just like accepting
+    /// a completion. Only insert the body so the opener keeps its authorship.
+    static func afterOpening(
+        in source: String, at caret: Int, indent: String, lists: Bool, cached: TeXReferences? = nil
+    ) -> LaTeXList.Insertion? {
+        let text = source as NSString
+        guard caret > 1, caret <= text.length, text.character(at: caret - 1) == 125,
+            let parsed = parse(text, at: caret - 1, automatic: false), parsed.kind == .begin,
+            parsed.hasBrace, !parsed.fragment.isEmpty, lists || !LaTeXList.names.contains(parsed.fragment)
+        else { return nil }
+        let doc = cached.flatMap { $0.text.sameSource(as: source) ? $0 : nil } ?? TeXReferences(source)
+        guard let slot = find(doc, at: caret - 1, automatic: false), slot.buildBlock else { return nil }
+        return slot.environmentBody(slot.fragment, at: caret, fields: 0, indent: indent)
     }
 }
 
@@ -245,5 +274,52 @@ struct CompletionFields {
         guard ranges.indices.contains(n) else { return nil }
         index = n
         return (NSMaxRange(ranges[n]), n == ranges.count - 1)
+    }
+}
+
+/// Preserve indentation and the line ending of the insertion site. An
+/// environment ends immediately before the untouched suffix of the line.
+struct BlockLayout {
+    let margin: String
+    let newline: String
+    private let contentEnd: Int
+
+    init(in text: NSString, at opening: Int, after: Int) {
+        var start = 0
+        var end = 0
+        var content = 0
+        text.getLineStart(&start, end: &end, contentsEnd: &content, for: NSRange(location: after, length: 0))
+        contentEnd = content
+        var offset = start
+        while offset < opening && [9, 32].contains(text.character(at: offset)) { offset += 1 }
+        margin = text.substring(with: NSRange(location: start, length: offset - start))
+        if end > content {
+            newline = text.substring(with: NSRange(location: content, length: end - content))
+        } else if start >= 2 && text.character(at: start - 2) == 13 && text.character(at: start - 1) == 10 {
+            newline = "\r\n"
+        } else {
+            newline = start > 0 && text.character(at: start - 1) == 13 ? "\r" : "\n"
+        }
+    }
+
+    /// Only Return immediately after an unmatched \[ expands display math.
+    /// Use the same parsed tokens as hover matching and Vim's % motion.
+    static func display(in source: String, at caret: Int, indent: String, cached: TeXPairs? = nil)
+        -> LaTeXList.Insertion?
+    {
+        let text = source as NSString
+        guard caret >= 2, caret <= text.length,
+            text.character(at: caret - 1) == 91, text.character(at: caret - 2) == 92,
+            (cached ?? TeXPairs(source)).unmatchedDisplay(at: caret - 2)
+        else { return nil }
+        let layout = BlockLayout(in: text, at: caret - 2, after: caret)
+        let body = layout.newline + layout.margin + indent
+        var close = layout.newline + layout.margin + "\\]"
+        var tail = caret
+        while tail < layout.contentEnd && [9, 32].contains(text.character(at: tail)) { tail += 1 }
+        if tail < layout.contentEnd {
+            close += layout.newline + (tail == caret ? layout.margin : "")
+        }
+        return .init(edit: SourceEdit(at: caret, body + close), caret: caret + body.utf16.count)
     }
 }

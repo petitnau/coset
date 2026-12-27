@@ -6,13 +6,20 @@ coset.petitnau.com {
     handle @session {
         reverse_proxy 127.0.0.1:7654
     }
-    handle /sync {
+    @plainSync path /sync /sync/
+    handle @plainSync {
         respond "WebSocket upgrade required" 426
     }
     handle /healthz {
         respond "Coset gateway" 200
     }
     handle {
-        redir https://github.com/petitnau/coset 302
+        root * /usr/local/share/coset/site
+        header {
+            X-Content-Type-Options nosniff
+            Referrer-Policy no-referrer
+            Content-Security-Policy "default-src 'none'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        }
+        file_server
     }
 }

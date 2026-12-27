@@ -35,9 +35,24 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     weak var project: Project?
     private(set) var fileID = ""
     private var applying = false
-    private var modelText = ""
+    private var prose: TeXProse?
+    private var modelText = "" { didSet { prose = nil } }
+    func textView(_ textView: NSTextView, shouldSetSpellingState value: Int, range affectedCharRange: NSRange) -> Int {
+        guard value != 0, isContinuousSpellCheckingEnabled, let file = project?.file(fileID) else { return 0 }
+        if ["md", "markdown", "txt"].contains(file.ext) { return value }
+        guard file.isTeX, !applying, !hasMarkedText(), textStorage?.length == modelText.utf16.count else { return 0 }
+        if prose == nil { prose = TeXProse(modelText, pairs: pairs) }
+        return prose?.contains(affectedCharRange) == true ? value : 0
+    }
+
+    override func toggleContinuousSpellChecking(_ sender: Any?) {
+        let value = !isContinuousSpellCheckingEnabled
+        UserDefaults.standard.set(value, forKey: WorkspaceUI.Option.spelling.binding.key)
+        for window in CosetApp.shared.windows { window.project.spelling = value }
+    }
     func matchesSource(_ text: String) -> Bool { !applying && modelText.sameSource(as: text) }
-    var reviewDrawing = ReviewDrawing()
+    let reviewDrawing = ReviewDrawing()
+    let discussion = InlineDiscussion()
     private(set) var codeFont = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
     private(set) var paragraph = NSMutableParagraphStyle()
     private let fallbackHistory = UndoManager()
@@ -125,7 +140,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         return result
     }
     var highlightedPair: TeXPairs.Pair? {
-        guard !applying, !hasMarkedText(), let pairCache else { return nil }
+        guard project?.highlightPairs != false, !applying, !hasMarkedText(), let pairCache else { return nil }
         if let hovered, hoverOrigin == visibleRect.origin { return hovered }
         let selection = selectedRange()
         guard selection.length == 0, selection.location != NSNotFound else { return nil }
@@ -199,7 +214,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         v.isAutomaticDataDetectionEnabled = false
         v.isAutomaticLinkDetectionEnabled = false
         v.isAutomaticTextCompletionEnabled = false
-        v.isContinuousSpellCheckingEnabled = false
+        v.isContinuousSpellCheckingEnabled = project.spelling
         v.smartInsertDeleteEnabled = false
         v.usesFindBar = true
         v.isIncrementalSearchingEnabled = true
@@ -223,22 +238,25 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             if let container = v.textContainer { v.layoutManager?.ensureLayout(for: container) }
             v.restore(project.scrollPositions[v.fileID] ?? .zero)
             project.reading.sourceReady(v)
+            v.discussion.refresh(v, reveal: true)
         }
         return scroll
     }
 
     override func setFrameSize(_ newSize: NSSize) {
         let previous = frame.size.width
-        super.setFrameSize(newSize)
+        super.setFrameSize(NSSize(width: newSize.width, height: max(discussion.minimumHeight, newSize.height)))
         if newSize.width != previous && project != nil {
             if project?.editor === self { project?.references.dismiss() }
             reviewDrawing.resized(self)
+            discussion.refresh(self)
         }
     }
     func updateReviewDecorations(change: SourceEdit? = nil, ifNeeded: Bool = false) {
         let wasApplying = applying
         applying = true
         reviewDrawing.update(self, change: change, ifNeeded: ifNeeded)
+        discussion.refresh(self)
         typingAttributes = standard
         applying = wasApplying
         needsDisplay = true
@@ -613,23 +631,10 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         return true
     }
     func wrap(_ command: String) {
-        let sel = selectedRange()
-        let selected = (string as NSString).substring(with: sel)
-        let (pre, post) = command == "$" ? ("$", "$") : ("\\" + command + "{", "}")
-        replace(
-            sel, with: pre + selected + post,
-            select: NSRange(location: sel.location + (pre as NSString).length, length: sel.length))
+        guard let plan = SourceFormat.plan(command, in: string, at: selectedRange()) else { return }
+        replace(plan.edit.range, with: plan.edit.text, select: plan.selection)
     }
-    func toggleComment() {
-        let text = string as NSString
-        var r = text.lineRange(for: selectedRange())
-        if r.length > 0 && text.character(at: NSMaxRange(r) - 1) == 10 { r.length -= 1 }
-        let lines = text.substring(with: r).components(separatedBy: "\n")
-        let strip = lines.allSatisfy { $0.hasPrefix("%") }
-        let out = lines.map { s in strip ? String(s.dropFirst(s.hasPrefix("% ") ? 2 : 1)) : "% " + s }
-            .joined(separator: "\n")
-        replace(r, with: out, select: NSRange(location: r.location, length: (out as NSString).length))
-    }
+    func toggleComment() { wrap("comment") }
     override func keyDown(with event: NSEvent) {
         hovered = nil
         if hasMarkedText() {
@@ -664,7 +669,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             item.title = "View Discussion…"
             item.action = #selector(viewDiscussion(_:))
             item.representedObject = row
-            if !row.isComment && !row.diverged && !project.held(row) && row.anchor.range(in: project) != nil {
+            if !project.reviewer && !row.isComment && !row.diverged && !project.held(row) && row.anchor.range(in: project) != nil {
                 let accept = NSMenuItem(
                     title: "Accept Suggestion", action: #selector(acceptInline(_:)), keyEquivalent: "")
                 accept.target = self
@@ -719,6 +724,25 @@ final class SourceView: NSTextView, NSTextViewDelegate {
             && event.modifierFlags.intersection([.command, .option, .control, .shift]) == .shift
     }
     override func insertNewline(_ sender: Any?) { insertSourceLine(plain: false) }
+
+    private func blockOnReturn(_ project: Project, at caret: Int, indent: String, newline: String)
+        -> LaTeXList.Insertion?
+    {
+        let cached = project.references.index?.documents[fileID]
+        if project.automaticCommands {
+            if let display = BlockLayout.display(in: modelText, at: caret, indent: indent, cached: pairCache) {
+                return display
+            }
+            if let environment = CommandSlot.afterOpening(
+                in: modelText, at: caret, indent: indent, lists: project.continueLists, cached: cached)
+            {
+                return environment
+            }
+        }
+        guard project.continueLists else { return nil }
+        return LaTeXList.insertion(in: modelText, at: caret, indent: indent, newline: newline, cached: cached)
+    }
+
     func insertSourceLine(plain: Bool) {
         guard isEditable else { return }
         project?.references.dismiss()
@@ -726,11 +750,9 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         let sel = selectedRange()
         let separator = VimText(text: text, starts: starts).newline
         let autoIndent = !vim.enabled || vim.options.autoIndent
-        if !plain, !hasMarkedText(), sel.length == 0, let project, project.continueLists,
+        if !plain, !hasMarkedText(), sel.length == 0, let project,
             project.active?.isTeX == true, project.activeID == fileID, !vim.enabled || vim.mode == .insert,
-            let next = LaTeXList.insertion(
-                in: modelText, at: sel.location, indent: autoIndent ? indentUnit : "", newline: separator,
-                cached: project.references.index?.documents[fileID])
+            let next = blockOnReturn(project, at: sel.location, indent: autoIndent ? indentUnit : "", newline: separator)
         {
             guard applyEdits([next.edit], cursor: next.caret) else { return }
             if next.edit.range.length == 0 && next.edit.text.isEmpty {
@@ -796,7 +818,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
     }
     func updatePairHover(at point: NSPoint?) {
         var result: TeXPairs.Pair?
-        if let point, visibleRect.contains(point), let lm = layoutManager, let tc = textContainer,
+        if project?.highlightPairs != false, let point, visibleRect.contains(point), let lm = layoutManager, let tc = textContainer,
             lm.numberOfGlyphs > 0
         {
             let local = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
@@ -820,6 +842,7 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         hovered = nil
         if vim.enabled { vim.flushMapping() }
         let location = convert(event.locationInWindow, from: nil)
+        if !event.modifierFlags.contains(.command), openReviewMarker(at: location) { return }
         if !event.modifierFlags.contains(.command), let project, let row = reviewHit(at: location),
             !isEditable || !row.tracked || !project.suggesting || row.note.username != project.sync.str("username")
                 || event.modifierFlags.contains(.option) || reviewDrawing.hitDeletion(location) != nil
@@ -844,6 +867,17 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         hovered = nil
         super.scrollWheel(with: event)
     }
+    func jumpToMatchingDelimiter() {
+        let offset = selectedRange().location
+        guard !hasMarkedText(), let storage = textStorage, offset <= storage.length, !starts.isEmpty else { return }
+        let text = VimText(text: storage.mutableString, starts: starts)
+        guard let pair = pairs.jump(at: offset, before: text.end(text.row(offset))) else {
+            project?.notify("No matching delimiter here")
+            return
+        }
+        vimScroll.stop()
+        showRange(pair.other(at: offset), select: true)
+    }
     func jump(to line: Int) {
         vimScroll.stop()
         guard !starts.isEmpty else { return }
@@ -865,8 +899,8 @@ final class SourceView: NSTextView, NSTextViewDelegate {
         guard let r = position(offset) else { return offset }
         let b = VimText(text: textStorage!.mutableString, starts: starts)
         let bottom = position(b.last(b.lastRow))?.midY ?? bounds.maxY
-        let y = max(
-            textContainerOrigin.y + r.height / 2, min(bottom, r.midY + CGFloat(direction * count) * r.height))
+        let targetY = discussion.displayTarget(from: r.midY, to: r.midY + CGFloat(direction * count) * r.height)
+        let y = max(textContainerOrigin.y + r.height / 2, min(bottom, targetY))
         let target = characterIndexForInsertion(at: NSPoint(x: x ?? r.minX, y: y))
         return target == NSNotFound ? offset : target
     }
@@ -1125,5 +1159,8 @@ struct SourceEditor: NSViewRepresentable {
                 id: project.activeID, text: project.activeText, selection: project.savedPosition(project.activeID))
         }
         v.configureLineAuthors(in: scroll)
+    }
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: ()) {
+        if let editor = scroll.documentView as? SourceView { editor.discussion.remove(from: editor) }
     }
 }

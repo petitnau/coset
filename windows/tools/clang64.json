@@ -1,0 +1,102 @@
+{
+  "brotli": {
+    "file": "mingw-w64-clang-x86_64-brotli-1.2.1-2-any.pkg.tar.zst",
+    "sha": "82f0f2814b3c3465979d52096cdbd399e9f5def79c1601fd87a4962b7e962a12"
+  },
+  "bzip2": {
+    "file": "mingw-w64-clang-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst",
+    "sha": "bee14f4d52c1d58b59a17eb8953f1f4361689798d15709966a3d35ef7ce52dcf"
+  },
+  "double-conversion": {
+    "file": "mingw-w64-clang-x86_64-double-conversion-3.4.0-1-any.pkg.tar.zst",
+    "sha": "869db033159c2e2acd6248dffbefe714e38e51d3ccbfaaad96131f69b3e4b442"
+  },
+  "freetype": {
+    "file": "mingw-w64-clang-x86_64-freetype-2.15.0-1-any.pkg.tar.zst",
+    "sha": "8ed71c4dd4d7b1f99b53ed2c3cf29516a7f0a60006c9d28b0af3e10f8a2c0c3f"
+  },
+  "gettext-runtime": {
+    "file": "mingw-w64-clang-x86_64-gettext-runtime-1.0-1-any.pkg.tar.zst",
+    "sha": "6f22a64727816c9d9c8289bac9493a3c50691da678de22489d0545114568bb90"
+  },
+  "glib2": {
+    "file": "mingw-w64-clang-x86_64-glib2-2.90.3-1-any.pkg.tar.zst",
+    "sha": "1219e0ecb6af88c2464d4e69771f762bac9b938f2ae48499b5ec623d4ed496d6"
+  },
+  "graphite2": {
+    "file": "mingw-w64-clang-x86_64-graphite2-1.3.15-1-any.pkg.tar.zst",
+    "sha": "1933e839670e5c94084c2f7ec7a9c1a6c47c3cac5992a610d2dd2af0a006ad3e"
+  },
+  "harfbuzz": {
+    "file": "mingw-w64-clang-x86_64-harfbuzz-15.2.0-3-any.pkg.tar.zst",
+    "sha": "7383577236d7189df71eb404bd378146b84ea2a41b45a4c0b95a674680be0bc8"
+  },
+  "icu": {
+    "file": "mingw-w64-clang-x86_64-icu-79.1-1-any.pkg.tar.zst",
+    "sha": "bfa21419a813e5fdee999b2880f404642ca2df329fc546ce3865a9953dd4f96e"
+  },
+  "libb2": {
+    "file": "mingw-w64-clang-x86_64-libb2-0.98.1-3-any.pkg.tar.zst",
+    "sha": "6f2c69f1ea27abbdb84c1e991e94dadae17a5e6d6e64859dc783f5b037edc2e2"
+  },
+  "libc++-runtime": {
+    "file": "mingw-w64-clang-x86_64-libc++-runtime-23.1.8-1-any.pkg.tar.zst",
+    "sha": "4a5930642e2763b04c2d217d2c65fd07cf803ea5e99c4c190a7f73ecc14bc7c1"
+  },
+  "libffi": {
+    "file": "mingw-w64-clang-x86_64-libffi-3.8.3-1-any.pkg.tar.zst",
+    "sha": "854c20a5567c631a2b8535e4cadef0a34ac2e7cd01e71dcc3101eec7f915f5ad"
+  },
+  "libiconv": {
+    "file": "mingw-w64-clang-x86_64-libiconv-1.19.1-1-any.pkg.tar.zst",
+    "sha": "8d16ca846553838f36ea4098dc543e0261bc248f77228d6765f3419a2dfd48da"
+  },
+  "libjpeg-turbo": {
+    "file": "mingw-w64-clang-x86_64-libjpeg-turbo-3.2.2-1-any.pkg.tar.zst",
+    "sha": "b154f4c7a86768888ef3f8e14326a5b3577dd6ca57af3420f27815f6a2028bed"
+  },
+  "libpng": {
+    "file": "mingw-w64-clang-x86_64-libpng-1.6.59-2-any.pkg.tar.zst",
+    "sha": "eea741fa4751aed64b8b2b45aec8b6107b2ef11c43293c2d326924fee82f07b2"
+  },
+  "libunwind": {
+    "file": "mingw-w64-clang-x86_64-libunwind-23.1.8-1-any.pkg.tar.zst",
+    "sha": "8d4c687167cb1d9662b8c8e86e927c832204fe634a5af588645a790065c7970b"
+  },
+  "libwinpthread": {
+    "file": "mingw-w64-clang-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst",
+    "sha": "efa4606076def1de5c1da2da34fe1e7a3bd9b0332d0db9e019ee48efc915c417"
+  },
+  "md4c": {
+    "file": "mingw-w64-clang-x86_64-md4c-0.6.0-1-any.pkg.tar.zst",
+    "sha": "1caeb679b3569aee51ec3990a67d6bd22096361bdb8aaa162d8cc74903d61971"
+  },
+  "openssl": {
+    "file": "mingw-w64-clang-x86_64-openssl-4.1.1-3-any.pkg.tar.zst",
+    "sha": "4ff13a0e5ad79d59eedf49024ac1cfd2bf6ed909e6ab994bf0a318528c3d044e"
+  },
+  "pcre2": {
+    "file": "mingw-w64-clang-x86_64-pcre2-10.50-2-any.pkg.tar.zst",
+    "sha": "5a18722c26a3b6ec4a133b9df8501c334acce02817023492ce2f653dc84f1fe7"
+  },
+  "qt6-base": {
+    "file": "mingw-w64-clang-x86_64-qt6-base-6.12.1-3-any.pkg.tar.zst",
+    "sha": "8b7bbd436028ad495b8210126f180b3810c40024f474d866afc96c3eeb801193"
+  },
+  "qt6-pdf": {
+    "file": "mingw-w64-clang-x86_64-qt6-pdf-6.140.1-1-any.pkg.tar.zst",
+    "sha": "3c911a7adfa5f163d373067d7669d96f74e111ee265eabd55fb25d2f5ba06631"
+  },
+  "vulkan-headers": {
+    "file": "mingw-w64-clang-x86_64-vulkan-headers-1~1.4.370.0-1-any.pkg.tar.zst",
+    "sha": "ed7e0a87a3292d1665a1c41202d1227679e85bf80aca40b9ad653e0de1a95113"
+  },
+  "zlib": {
+    "file": "mingw-w64-clang-x86_64-zlib-1.4-3-any.pkg.tar.zst",
+    "sha": "7aa94952f051c8fc18af1d0eb893f29935fba83fc9f1a5dc7714e77ad64dac0d"
+  },
+  "zstd": {
+    "file": "mingw-w64-clang-x86_64-zstd-1.6.0-1-any.pkg.tar.zst",
+    "sha": "2b277df2602e6e862800c261b0bc7fd479b00cc51e20bb2123191536ab10605e"
+  }
+}

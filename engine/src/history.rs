@@ -266,9 +266,14 @@ pub enum Activity {
     Accepted,
     Closed,
     Reopened,
+    Merge(String),
     Named(Bookmark),
 }
 impl Activity {
+    pub fn names_version(data: &[u8]) -> bool {
+        matches!(Self::read(data), Self::Named(_))
+    }
+
     fn read(data: &[u8]) -> Self {
         if let Ok(change) = Change::try_from(data) {
             match change.message().map(String::as_str) {
@@ -280,6 +285,11 @@ impl Activity {
                 Some(ACCEPT) => return Self::Accepted,
                 Some(CLOSE) => return Self::Closed,
                 Some(REOPEN) => return Self::Reopened,
+                Some(message) if message.starts_with(crate::merge::PREFIX) => {
+                    if let Some(link) = crate::merge::Link::read(message) {
+                        return Self::Merge(link.name);
+                    }
+                }
                 Some(message) if change.is_empty() && message.len() <= 20_000 => {
                     if let Some(value) = message.strip_prefix(NAME) {
                         if let Ok(bookmark) = serde_json::from_str::<Bookmark>(value) {

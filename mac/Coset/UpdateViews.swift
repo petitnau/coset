@@ -39,7 +39,7 @@ import SwiftUI
     struct UpdateOptions: View {
         @ObservedObject var updates = Updates.shared
         var version: String {
-            Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+            Bundle.main.cosetDisplayVersion
         }
         var body: some View {
             if updates.enabled {

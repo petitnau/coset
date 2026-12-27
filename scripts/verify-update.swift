@@ -6,6 +6,20 @@ enum VerificationError: Error {
     case usage, malformedFeed, invalidFeedSignature, invalidArchiveSignature
 }
 
+if CommandLine.arguments.count == 5, ["--linux", "--windows"].contains(CommandLine.arguments[1]) {
+    let args = CommandLine.arguments
+    let platform = args[1] == "--windows" ? "Windows" : "Linux"
+    let plist = try Data(contentsOf: URL(fileURLWithPath: args[2]))
+    let message = try Data(contentsOf: URL(fileURLWithPath: args[3]))
+    guard let info = try PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any],
+        let encoded = info["SUPublicEDKey"] as? String, let raw = Data(base64Encoded: encoded),
+        let signature = Data(base64Encoded: args[4]),
+        message.starts(with: Data("Coset \(platform) updates v1\n".utf8)),
+        try Curve25519.Signing.PublicKey(rawRepresentation: raw).isValidSignature(signature, for: message)
+    else { throw VerificationError.invalidFeedSignature }
+    print("Verified the \(platform) manifest with the pinned public key.")
+    exit(0)
+}
 guard CommandLine.arguments.count == 4 else { throw VerificationError.usage }
 let arguments = CommandLine.arguments
 let info = try Data(contentsOf: URL(fileURLWithPath: arguments[1]))

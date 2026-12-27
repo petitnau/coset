@@ -64,6 +64,7 @@ struct SourceEdit: Equatable {
 /// Older undo entries that started at that exact text must follow the new ID.
 /// Only an explicit inverse may rebind a point. Remote edits never do this,
 /// even if an adjacent character happens to spell the same delimiter.
+#if os(macOS)
 final class UndoPositions {
     final class Point {
         fileprivate(set) var mark: AnchorPair
@@ -124,5 +125,44 @@ final class UndoPositions {
         let point = Point(mark)
         points.setObject(point, forKey: id)
         return point
+    }
+}
+#endif
+
+/// A toolbar command returns one exact edit and a UTF-16 selection in its
+/// result. It goes through the normal editor pipeline (including Suggesting).
+struct SourceFormat {
+    let edit: SourceEdit
+    let selection: NSRange
+
+    static func plan(_ command: String, in source: String, at selected: NSRange) -> Self? {
+        let text = source as NSString
+        guard selected.location >= 0, selected.length >= 0, selected.location <= text.length,
+              selected.length <= text.length - selected.location else { return nil }
+        switch command {
+        case "textbf", "emph", "$":
+            let (prefix, suffix) = command == "$" ? ("$", "$") : ("\\" + command + "{", "}")
+            return Self(edit: SourceEdit(selected, prefix + text.substring(with: selected) + suffix),
+                        selection: NSRange(location: selected.location + prefix.utf16.count, length: selected.length))
+        case "comment":
+            var range = text.lineRange(for: selected)
+            var contentEnd = 0
+            text.getLineStart(nil, end: nil, contentsEnd: &contentEnd, for: selected)
+            range.length = max(0, contentEnd - range.location)
+            // Swift treats CRLF as a single grapheme. Split on the UTF-16
+            // newline so the preceding carriage return stays with each line.
+            let lines = (text.substring(with: range) as NSString).components(separatedBy: "\n")
+            let strip = lines.allSatisfy { $0.hasPrefix("%") }
+            let replacement = lines.map {
+                strip ? String($0.dropFirst($0.hasPrefix("% ") ? 2 : 1)) : "% " + $0
+            }.joined(separator: "\n")
+            return Self(edit: SourceEdit(range, replacement),
+                        selection: NSRange(location: range.location, length: replacement.utf16.count))
+        default: return nil
+        }
+    }
+
+    static func wordCount(_ text: String) -> Int {
+        text.split(whereSeparator: \.isWhitespace).count
     }
 }

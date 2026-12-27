@@ -129,6 +129,45 @@ struct SyncTeXIndexTests {
         }
     }
 
+    @Test func legacyNamesStayWithinTheRecordedProject() throws {
+        let folder = try Scratch(empty: "recorded-names")
+        let log = folder.url.appendingPathComponent("main.fls")
+        let paths = ["main.tex", "part α.ltx", "中文.tex", "∂♪.tex", "part a.ltx"]
+        let files = Dictionary(uniqueKeysWithValues: paths.map { ($0, Data()) })
+        let projected = [
+            "/Étude β/": "/Étude ß/", "part α.ltx": "part a.ltx", "中文.tex": "??.tex", "∂♪.tex": "??.tex",
+        ]
+        func names(_ content: String? = nil) throws -> SyncTeXIndex.RecordedNames {
+            if let content { try Data(content.utf8).write(to: log) }
+            return SyncTeXIndex.RecordedNames(
+                roots: ["/Étude β/"], source: files, recorder: content == nil ? nil : log,
+                spelling: { projected[$0] })
+        }
+        let first = try names("INPUT ./main.tex\r\nINPUT ./part α.ltx\r\nINPUT ./中文.tex\r\n")
+        #expect(!first.hasAmbiguousNames)
+        #expect(first.resolve("/Étude ß/./part a.ltx") == "part α.ltx")
+        #expect(first.resolve("./??.tex") == "中文.tex")
+        #expect(first.resolve("part α.ltx") == "part α.ltx")
+        #expect(first.resolve("/outside/part a.ltx") == nil)
+        #expect(first.resolve("../part a.ltx") == nil)
+        #expect(first.resolve("outside.tex") == nil)
+        let both = try names("INPUT ./part α.ltx\nINPUT ./part a.ltx\nINPUT ./中文.tex\nINPUT ./∂♪.tex\n")
+        #expect(both.resolve("./part a.ltx") == nil)
+        #expect(both.resolve("??.tex") == nil)
+        #expect(both.resolve("main.tex") == "main.tex")
+        let plain = try names("INPUT ./part a.ltx\n")
+        #expect(plain.resolve("part a.ltx") == "part a.ltx")
+        let fast = try names()
+        #expect(fast.hasAmbiguousNames)
+        let unique = SyncTeXIndex.RecordedNames(
+            roots: [], source: ["part α.ltx": Data(), "main.tex": Data()], spelling: { projected[$0] })
+        #expect(!unique.hasAmbiguousNames)
+        #expect(unique.resolve("part a.ltx") == "part α.ltx")
+        #expect(fast.resolve("part a.ltx") == nil)
+        #expect(fast.resolve("??.tex") == nil)
+        #expect(first.resolve("part a.ltx") == "part α.ltx")
+    }
+
     @Test func movedWorkerRootAndUnrelatedInputs() throws {
         let folder = try Scratch(empty: "moved-worker")
         let input = BuildInput(

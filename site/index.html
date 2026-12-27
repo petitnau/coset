@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Coset is a native LaTeX editor for Mac. Work offline in your own folder and share a paper with coauthors by invitation.">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" type="image/png" href="icon.png">
+  <link rel="stylesheet" href="coset.css">
+  <title>Coset · Collaborative LaTeX for Mac</title>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <a class="brand" href="index.html" aria-label="Coset home"><img src="icon.png" alt="" width="42" height="42">Coset</a>
+    <nav aria-label="Main"><a href="#start">Get started</a><a href="#privacy">Privacy</a><a href="https://github.com/petitnau/coset">GitHub</a></nav>
+  </header>
+  <main id="main">
+    <section class="intro">
+      <h1>Write LaTeX together<br>on your Mac.</h1>
+      <div>
+        <p>Keep your paper in an ordinary folder. Write offline, see the PDF as you type and pick up where your coauthors left off.</p>
+        <a class="download" href="https://github.com/petitnau/coset/releases/latest/download/Coset-macOS.zip">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2v11m-4-4 4 4 4-4M2 14v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+          Download for Mac
+        </a>
+        <a class="version" href="https://github.com/petitnau/coset/releases/latest">0.9.0 preview</a>
+        <small>macOS 14+ · Apple silicon and Intel · <a href="#install">Installation notes</a></small>
+      </div>
+    </section>
+    <figure>
+      <div class="paper"><img src="writing.png" width="2424" height="1512" alt="The example chapter on cosets in Coset, with LaTeX source on the left and the typeset proof on the right."></div>
+      <figcaption>Source and PDF in the <a href="nightly.html">1.0 Nightly</a></figcaption>
+    </figure>
+    <section id="start" class="chapter">
+      <h2>Get started</h2>
+      <div>
+        <article id="install">
+          <h3>Install the preview</h3>
+          <p>Unzip the <a href="https://github.com/petitnau/coset/releases/latest">GitHub release</a> and drag Coset to Applications. This preview lacks Apple notarization. macOS may block it. Check the release notes and checksums, read <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a> or <a href="https://github.com/petitnau/coset#build-and-test">build from source</a>.</p>
+          <p>Install <a href="https://tug.org/mactex/">MacTeX</a> for PDF preview and classic BibTeX. You can edit locally without an account. Keep a separate backup of your work while using the preview.</p>
+        </article>
+        <article>
+          <h3>Try the example paper</h3>
+          <p>Open <strong>Example Paper</strong>. Change a sentence and watch the PDF update. Command-click a line to find it in the PDF, or double-click the PDF to find the source. Turn on <strong>View → Link Scrolling</strong> to keep the two in step.</p>
+        </article>
+        <article>
+          <h3>Invite a coauthor</h3>
+          <p>Collaboration is by invitation. Each writer needs a single-use activation key from the operator. Choose a username, create a shared project and invite your coauthor in <strong>People</strong>. Each of you chooses a folder on your own Mac.</p>
+          <p>In 0.9, start with a new shared project and copy your files into it. The <a href="nightly.html">1.0 Nightly</a> adds sharing from an existing folder on an updated server.</p>
+        </article>
+      </div>
+    </section>
+    <section id="privacy" class="chapter">
+      <h2>Privacy</h2>
+      <div>
+        <h3>What leaves your Mac?</h3>
+        <p>Local papers stay in their folders. Shared source files, figures, discussions and history are encrypted on your Mac before sync. People you invite can read the shared history after joining. Removing someone ends server access. It can’t recall copies they already have.</p>
+        <p>The service manages accounts, keys for invitations and membership. It can see usernames, project names, membership, connection information and the timing, uploader and size of encrypted updates. You rely on the service to associate each username with the right public key.</p>
+        <p>Save your <a href="https://github.com/petitnau/coset/blob/main/docs/AccountRecovery.md">account recovery file</a> outside your papers and store its code separately. Back up your folders, private drafts and Git repositories independently.</p>
+      </div>
+    </section>
+    <section class="chapter" id="help">
+      <h2>Help</h2>
+      <div>
+        <h3>Questions about the editor?</h3>
+        <p>Choose <strong>Help → Coset Guide</strong> on your Mac. For an update, choose <strong>Coset → Check for Updates</strong> in the regular app.</p>
+        <p>Describe a reproducible problem in <a href="https://github.com/petitnau/coset/issues">GitHub Issues</a>. Issues are public. Leave out personal details, papers, credentials and logs.</p>
+      </div>
+    </section>
+  </main>
+  <footer><span>Coset for Mac</span><a href="https://github.com/petitnau/coset/releases/latest">Release notes</a><a href="https://github.com/petitnau/coset">Source</a></footer>
+</body>
+</html>

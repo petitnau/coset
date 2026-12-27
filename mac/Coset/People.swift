@@ -5,18 +5,16 @@ struct SharePanel: View {
     @ObservedObject var p: Project
     @ObservedObject var library = ProjectLibrary.shared
     var body: some View {
-        if let remote = library.project(p.sync.str("room")) ?? p.remote, p.shared {
+        if !p.shared {
+            PublishProjectPanel(project: p, library: library)
+        } else if let remote = library.project(p.sync.str("room")) ?? p.remote, !p.computerRemoved {
             PeoplePanel(library: library, project: remote, editor: p) { p.sheet = nil }
         } else {
             VStack(alignment: .leading, spacing: 18) {
-                PanelHeading(icon: "folder", title: p.name, detail: p.shared ? "Saved on this Mac" : "Local folder")
-                Text(
-                    p.shared
-                        ? "Check your account in Projects. Your local copy remains available."
-                        : "To collaborate, create a project in Coset and add the files you want to share to its working folder."
-                )
+                PanelHeading(icon: "folder", title: p.name, detail: "Saved on this Mac")
+                Text("Check your account in Projects. Your local copy remains available.")
                 .fixedSize(horizontal: false, vertical: true)
-                if p.shared { SyncOptions(p: p) } else if !p.syncError.isEmpty { SyncIssue(p: p) }
+                SyncOptions(p: p)
                 HStack {
                     Spacer()
                     Button("Close") { p.sheet = nil }.keyboardShortcut(.cancelAction)
@@ -39,28 +37,42 @@ struct PeoplePanel: View {
     let dismiss: () -> Void
     @State private var members = [Collaborator]()
     @State private var username = ""
+    @State private var reviewer = false
     @State private var busy = false
     @State private var error = ""
     @State private var success = ""
     @State private var removing: Collaborator?
-    private var owner: Bool { library.username == project.owner }
+    private var access: ProjectAccessUI {
+        ProjectAccessUI(project: library.project(project.id) ?? project, viewer: library.username, members: members)
+    }
+    private var owner: Bool { access.owner }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             PanelHeading(icon: "person.2", title: "People", detail: project.name)
-            if owner {
+            if access.waitingForUpload {
+                Label(ProjectAccessUI.uploadNotice, systemImage: "icloud.and.arrow.up")
+                    .font(.callout)
+            } else if owner {
                 HStack(spacing: 9) {
                     HStack(spacing: 4) {
-                        Text("@").foregroundStyle(Paint.faint)
-                        TextField("Username", text: $username).textFieldStyle(.plain).autocorrectionDisabled()
+                        TextField("Username or public ID", text: $username).textFieldStyle(.plain).autocorrectionDisabled()
+                            .accessibilityLabel("Invite by username or public ID")
+                            .disabled(busy)
                             .onSubmit(invite)
                     }
                     .padding(.horizontal, 10).frame(height: 32)
                     .background(Paint.panel, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Paint.line))
+                    if library.projectSupport {
+                        Picker("Access", selection: $reviewer) {
+                            Text("Editor").tag(false)
+                            Text("Reviewer").tag(true)
+                        }.labelsHidden().frame(width: 105).accessibilityLabel("Access")
+                    }
                     Button("Invite") { invite() }.buttonStyle(MainButton())
-                        .disabled(busy || !Account.valid(Account.canonical(username)))
+                        .disabled(busy || !access.canInvite(username))
                 }
-                Text("Invited members can edit all files and read project history after they accept.")
+                Text(ProjectAccessUI.invitation(reviewer: reviewer, target: InvitationTarget(username)))
                     .font(.callout).foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("Project owner @\(project.owner) can invite other members.").foregroundStyle(Paint.faint)
@@ -88,10 +100,10 @@ struct PeoplePanel: View {
                                 Spacer()
                                 Text(
                                     member.pending
-                                        ? "Invited" : (member.username == project.owner ? "Owner" : "Editor")
+                                        ? (member.reviewer ? "Invited to review" : "Invited") : (member.username == project.owner ? "Owner" : (member.reviewer ? "Reviewer" : "Editor"))
                                 )
                                 .font(.callout).foregroundStyle(member.pending ? Paint.orange : Paint.faint)
-                                if owner && member.username != project.owner {
+                                if access.canRemove(member.username) {
                                     Button(member.pending ? "Cancel" : "Remove") { removing = member }
                                         .buttonStyle(OutlineButton()).disabled(busy)
                                 }
@@ -104,12 +116,22 @@ struct PeoplePanel: View {
             }
             if let editor { SyncOptions(p: editor) }
             HStack {
+                if library.projectSupport {
+                    AccessActions(library: library, original: project, members: members, dismissed: dismiss) { error = $0 }
+                        .disabled(busy)
+                }
                 Spacer()
                 Button("Done", action: dismiss).keyboardShortcut(.cancelAction).buttonStyle(OutlineButton())
                     .disabled(busy)
             }
         }
-        .frame(width: 420).padding(24).font(.system(size: 13)).interactiveDismissDisabled(busy)
+        .frame(width: 460).padding(24).font(.system(size: 13)).interactiveDismissDisabled(busy || library.busy)
+        .task(id: project.uploading) {
+            while !Task.isCancelled && library.project(project.id)?.uploading == true {
+                try? await Task.sleep(for: .milliseconds(ProjectAccessUI.uploadRefreshMilliseconds))
+                if !Task.isCancelled { library.refresh() }
+            }
+        }
         .onAppear { load() }
         .alert(item: $removing) { member in
             Alert(
@@ -150,11 +172,14 @@ struct PeoplePanel: View {
     }
     private func load() { run { api in try await api.people(project.id) } }
     private func invite() {
-        let name = Account.canonical(username)
-        guard owner, Account.valid(name) else { return }
-        run(message: "Invited @" + name) { api in try await api.invite(name, to: project.id) }
+        guard !busy, access.canInvite(username), let target = InvitationTarget(username) else { return }
+        let review = reviewer
+        run(message: "Invited @" + target.username) { api in
+            try await api.invite(target.address, to: project.id, reviewer: review)
+        }
     }
     private func remove(_ member: Collaborator) {
+        guard !busy, members.contains(member), access.canRemove(member.username) else { return }
         run { api in try await api.remove(member.username, from: project.id) }
     }
 }
@@ -190,11 +215,21 @@ struct SyncOptions: View {
             .foregroundStyle(!p.reviews.isEmpty ? Paint.orange : p.online ? Paint.accent : Paint.faint)
             Text(p.saveLabel).fontWeight(.medium)
             Spacer()
-            Button(p.paused ? "Resume" : "Pause") { p.sharing(["op": p.paused ? "resume" : "pause"]) }
-                .buttonStyle(OutlineButton()).disabled(!p.isConnected)
+            if p.computerRemoved {
+                Button("Save Private Copy", action: p.exportPrivateCopy).buttonStyle(OutlineButton())
+                    .disabled(p.dirty || !p.isConnected)
+            } else {
+                Button(p.paused ? "Resume" : "Pause") { p.sharing(["op": p.paused ? "resume" : "pause"]) }
+                    .buttonStyle(OutlineButton()).disabled(!p.isConnected)
+            }
         }
         if !p.syncError.isEmpty {
             SyncIssue(p: p)
+        } else if p.computerRemoved {
+            Text("This copy stays on this Mac. Open the shared paper in a new folder after restoring your account.")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+        } else if !p.externalChanges.isEmpty {
+            Text("External changes are private until you review them.").font(.callout).foregroundStyle(.secondary)
         } else if let held = p.reviews.first {
             Text("An external save of \(held.path) is private. Compare it in File History.")
                 .font(.callout).foregroundStyle(Paint.orange).fixedSize(horizontal: false, vertical: true)
@@ -216,11 +251,5 @@ struct SyncOptions: View {
             Text(detail).font(.callout).foregroundStyle(Paint.faint).lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        Toggle(
-            "Keep syncing after Coset quits",
-            isOn: Binding(
-                get: { p.sync.flag("background") }, set: { v in p.sharing(["op": "background", "enabled": v]) })
-        )
-        .disabled(!p.isConnected)
     }
 }

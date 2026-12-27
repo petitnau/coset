@@ -1,166 +1,7 @@
 import AppKit
 import SwiftUI
 
-struct SuggestionTools: View {
-    @ObservedObject var p: Project
-    var body: some View {
-        HStack(spacing: 2) {
-            if let back = p.branchReturn {
-                ToolButton("arrow.uturn.backward", "Back to writing in \(back.name)", small: true) {
-                    p.returnToWriting()
-                }
-            }
-            Menu {
-                Picker("Writing mode", selection: Binding(get: { p.suggesting }, set: p.setSuggesting)) {
-                    Label("Editing", systemImage: "pencil").tag(false)
-                    Label("Suggesting", systemImage: "pencil.line").tag(true)
-                }
-                .pickerStyle(.inline)
-                Divider()
-                Button("Add Comment…") { p.composeComment() }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: p.suggesting ? "pencil.line" : "pencil")
-                    Text(p.suggesting ? "Suggesting" : "Editing")
-                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-                }
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(p.suggesting ? Paint.accent : Paint.body)
-                .padding(.horizontal, 7).frame(height: 24)
-                .background(p.suggesting ? Paint.selected : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-            }
-            .menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize()
-            .help("Choose Editing or Suggesting  ⇧⌘K")
-            .disabled(p.switchingBranch || p.checkoutBlocked)
-            Button {
-                if p.suggestionPanel != nil { p.closeReview() } else { p.openSuggestions() }
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "bubble.left.and.text.bubble.right")
-                        .overlay(alignment: .topTrailing) {
-                            if !p.unreadReviewIDs.isEmpty {
-                                Circle().fill(Paint.blue).frame(width: 7, height: 7)
-                                    .overlay(Circle().strokeBorder(Paint.bar, lineWidth: 1)).offset(x: 2, y: -2)
-                            }
-                        }
-                    if p.openSuggestionsCount > 0 {
-                        Text("\(p.openSuggestionsCount)").monospacedDigit().fontWeight(.semibold)
-                    }
-                }
-                .font(.system(size: 12))
-                .foregroundStyle(p.openSuggestionsCount > 0 ? Paint.accent : Paint.body)
-            }
-            .buttonStyle(HoverButton(selected: p.suggestionPanel != nil, compact: true))
-            .help(
-                p.unreadReviewIDs.isEmpty
-                    ? "Review suggestions" : "Review discussions · \(p.unreadReviewIDs.count) unread"
-            )
-            .accessibilityLabel("Discussions, \(p.openSuggestionsCount) open, \(p.unreadReviewIDs.count) unread")
-        }
-    }
-}
-
-struct ReviewSteppers: View {
-    @ObservedObject var p: Project
-    var index: Int?
-    var count: Int?
-    var body: some View {
-        HStack(spacing: 1) {
-            ToolButton("chevron.up", "Previous discussion  ⌃⌘↑", small: true) { p.stepReview(-1) }
-            if let index, let count {
-                Text("\(index+1) of \(count)").font(.system(size: 11, weight: .medium))
-                    .monospacedDigit().foregroundStyle(Paint.faint).fixedSize()
-            }
-            ToolButton("chevron.down", "Next discussion  ⌃⌘↓", small: true) { p.stepReview(1) }
-        }
-        .disabled(p.switchingBranch)
-    }
-}
-
-struct ReviewStrip: View {
-    @ObservedObject var p: Project
-    var body: some View {
-        HStack(spacing: 6) {
-            ViewThatFits(in: .horizontal) {
-                picker.pickerStyle(.segmented).fixedSize()
-                picker.pickerStyle(.menu).frame(width: 108)
-            }
-            .help("Original shows approved text. Suggestions marks edits. Proposed shows the clean draft.")
-            Spacer(minLength: 0)
-            if p.excludedSuggestions > 0 {
-                Button {
-                    p.showReviewList(ReviewFilter(kind: .held))
-                } label: {
-                    Label("\(p.excludedSuggestions) held", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(Paint.orange).font(.system(size: 11, weight: .medium)).fixedSize()
-                }
-                .buttonStyle(HoverButton(compact: true))
-                .help("Review changes excluded from the proposed text and PDF.")
-            } else if p.suggesting && p.reviewView == .original {
-                Label("Read only", systemImage: "lock").font(.system(size: 11)).foregroundStyle(Paint.faint)
-                    .fixedSize()
-                    .help("Switch to Suggestions or Proposed to keep suggesting.")
-            }
-            if p.openSuggestionsCount > 0 && p.suggestionPanel == nil { ReviewSteppers(p: p) }
-            ToolButton("text.bubble", "Add comment  ⌥⌘K", small: true) { p.composeComment() }
-                .disabled(p.active?.isSource != true || p.checkoutBlocked)
-        }
-        .padding(.horizontal, 10).frame(height: 34).background(Paint.bar)
-    }
-    private var picker: some View {
-        Picker("Review display", selection: Binding(get: { p.reviewView }, set: p.setReviewView)) {
-            ForEach(ReviewView.allCases, id: \.self) { style in
-                Text(style.rawValue).tag(style)
-            }
-        }
-        .labelsHidden().controlSize(.small)
-    }
-}
-
-struct ReviewDivider: View {
-    @Binding var height: CGFloat
-    let visible: CGFloat
-    let range: ClosedRange<CGFloat>
-    @State private var anchor: CGFloat?
-    @State private var hovering = false
-    var body: some View {
-        ZStack {
-            Paint.line.frame(height: 1)
-            Capsule().fill(hovering || anchor != nil ? Paint.accent : Paint.subtle.opacity(0.55))
-                .frame(width: 32, height: 3)
-        }
-        .frame(height: 9).contentShape(Rectangle())
-        .onHover { on in
-            guard on != hovering else { return }
-            hovering = on
-            if on { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
-        }
-        .onDisappear {
-            if hovering {
-                NSCursor.pop()
-                hovering = false
-            }
-        }
-        .onTapGesture(count: 2) { height = 260 }
-        .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .onChanged { v in
-                    if anchor == nil { anchor = visible }
-                    height = min(
-                        range.upperBound, max(range.lowerBound, (anchor ?? visible) - v.translation.height))
-                }
-                .onEnded { _ in anchor = nil }
-        )
-        .frame(height: 1).zIndex(9)
-        .help("Drag to resize the discussion. Double-click to reset.")
-        .accessibilityLabel("Discussion height")
-        .accessibilityAdjustableAction { direction in
-            height = min(range.upperBound, max(range.lowerBound, visible + (direction == .increment ? 24 : -24)))
-        }
-    }
-}
-
-struct SuggestionDrawer: View {
+struct DiscussionPane: View {
     @ObservedObject var p: Project
     let panel: SuggestionPanelMode
     var body: some View {
@@ -173,11 +14,13 @@ struct SuggestionDrawer: View {
                     SuggestionDetail(p: p, row: row, book: p.reviewNotebook, branch: p.liveID).id(row.id)
                 }
             case .privateDraft(let id):
-                if let draft = p.reviewNotebook.find(id, p.liveID) { DetachedReviewDraft(p: p, draft: draft) }
+                if let draft = p.reviewNotebook.find(id, p.liveID) {
+                    DetachedReviewDraft(p: p, draft: draft)
+                }
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .font(.system(size: 12.5))
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .font(.system(size: 13)).foregroundStyle(Paint.ink).tint(Paint.accent)
     }
 }
 
@@ -196,35 +39,66 @@ struct ReviewWhen: View {
     }
 }
 
-private struct SuggestionList: View {
+struct SuggestionList: View {
     @ObservedObject var p: Project
     @ObservedObject var book: ReviewNotebook
     var body: some View {
         let filter = p.reviewFilter
-        let drafts = book.items(p.liveID)
+        let search = DesktopSearch(filter.query)
+        let drafts = filter.scope == .drafts ? book.items(p.liveID).filter { draft in
+            search.empty || search.matches([draft.text, p.file(draft.anchor.file)?.path ?? draft.path])
+        } : []
         let rows = p.reviewRows(filter)
         let isDrafts = filter.scope == .drafts
         VStack(spacing: 7) {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        Text("Review").font(.headline)
-                        scopePicker(drafts.count).pickerStyle(.segmented).fixedSize()
-                    }
-                    scopePicker(drafts.count).pickerStyle(.segmented).fixedSize()
-                    scopePicker(drafts.count).pickerStyle(.menu).frame(width: 110)
+                    statusTabs.controlSize(.small)
+                    statusTabs.controlSize(.mini)
                 }
-                Spacer(minLength: 0)
-                if !isDrafts { filters }
-                ToolButton("text.bubble", "Add comment  ⌥⌘K", small: true) { p.composeComment() }
-                    .disabled(p.active?.isSource != true || p.checkoutBlocked)
-                ToolButton("xmark", "Close review", small: true) { p.closeReview() }
+                HStack(spacing: 2) {
+                    ToolButton("highlighter", DiscussionUI.showSuggestions, selected: p.showingMarkup, small: true) {
+                        p.setReviewView(p.showingMarkup ? .original : .suggestions)
+                    }
+                    .accessibilityAddTraits(p.showingMarkup ? .isSelected : [])
+                    .disabled(p.switchingBranch || (p.showingMarkup && !p.hasReviewEdits))
+                    ToolButton("text.bubble", DiscussionUI.add + "  ⌥⌘K", small: true) { p.composeComment() }
+                        .disabled(p.active?.isSource != true || p.checkoutBlocked)
+                }
+                .fixedSize()
             }
-            if filter.filtered && !isDrafts {
+            .frame(maxWidth: .infinity)
+            HStack(spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField(isDrafts ? DiscussionUI.searchDrafts : DiscussionUI.search, text: $p.reviewFilter.query)
+                        .textFieldStyle(.plain)
+                        .onSubmit {
+                            if isDrafts {
+                                if let first = drafts.first { p.openDraft(first) }
+                            } else if let first = rows.first { p.showSuggestion(first) }
+                        }
+                        .onExitCommand {
+                            if filter.query.isEmpty { p.window?.makeFirstResponder(p.editor) }
+                            else { p.reviewFilter.query = "" }
+                        }
+                    if !filter.query.isEmpty {
+                        Button { p.reviewFilter.query = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(.horizontal, 7).frame(height: 27)
+                .background(.background, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Paint.line))
+                if !isDrafts { filters }
+            }
+            if hasFilter && !isDrafts {
                 HStack(spacing: 5) {
                     Text(filterLabel).font(.caption).lineLimit(1).foregroundStyle(Paint.accent)
                     Spacer(minLength: 4)
-                    Button("Clear filters") { p.reviewFilter = ReviewFilter(scope: filter.scope) }
+                    Button("Clear filters", action: clearFilters)
                         .buttonStyle(.plain).foregroundStyle(Paint.accent).font(.caption)
                 }
             }
@@ -236,71 +110,49 @@ private struct SuggestionList: View {
                             Button {
                                 p.openDraft(draft)
                             } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        Image(systemName: "lock.fill").foregroundStyle(Paint.faint)
-                                        Text(draft.thread == nil ? "Unsent comment" : "Unsent reply")
-                                            .fontWeight(.semibold)
-                                        Spacer()
-                                        Text(p.file(draft.anchor.file)?.path ?? draft.path).lineLimit(1)
-                                            .foregroundStyle(Paint.faint).font(.caption)
-                                    }
-                                    Text(verbatim: draft.text).lineLimit(2).foregroundStyle(Paint.body)
-                                }
-                                .padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
+                                draftLabel(draft)
                             }
-                            .buttonStyle(HoverButton())
+                            .buttonStyle(
+                                HoverButton(
+                                    selected: p.suggestionPanel?.composer?.id == draft.id
+                                        || p.currentSuggestion?.id == draft.id)
+                            )
+                            .contextMenu {
+                                Button("Discard Draft", role: .destructive) { p.discardDraft(draft) }
+                            }
                             Rule()
                         }
                     }
                 }
-                Text(
-                    book.persistent
-                        ? "Private drafts saved on this Mac" : "Private drafts kept until you close this project"
-                )
-                .font(.caption).foregroundStyle(Paint.faint)
+                if !book.persistent {
+                    Text("Drafts disappear when you close this project.")
+                        .font(.caption).foregroundStyle(Paint.faint)
+                }
             } else if rows.isEmpty {
                 Spacer()
-                Image(systemName: filter.filtered ? "line.3.horizontal.decrease.circle" : "checkmark.circle")
+                Image(systemName: filter.filtered || !search.empty ? "line.3.horizontal.decrease.circle" : "checkmark.circle")
                     .font(.system(size: 20)).foregroundStyle(Paint.accent)
-                Text(
-                    filter.filtered
-                        ? "No matches"
-                        : isDrafts
-                            ? "No unsent drafts"
-                            : filter.scope == .unread
-                                ? "You’re all caught up"
-                                : filter.scope == .closed ? "No closed discussions" : "No open discussions"
-                )
+                Text(DiscussionUI.empty(filter))
                 .fontWeight(.semibold)
-                if filter.scope == .open && !filter.filtered {
-                    Text(
-                        p.suggesting
-                            ? "Type in the source to suggest a change."
-                            : "Choose Suggesting to propose edits, or select a passage and add a comment."
-                    )
-                    .foregroundStyle(Paint.faint).multilineTextAlignment(.center)
-                    if !p.suggesting {
-                        Button("Start Suggesting") {
-                            p.closeReview()
-                            p.setSuggesting(true)
-                        }
-                        .buttonStyle(OutlineButton())
-                    }
-                }
                 Spacer()
             } else {
                 ScrollView {
                     LazyVStack(spacing: 1) {
                         ForEach(rows) { row in
                             Button {
-                                p.showSuggestion(row)
+                                if p.discussionOpen(row.id), p.activeID == row.anchor.file,
+                                    let frame = p.editor?.discussion.frame(for: "thread/" + row.id),
+                                    p.editor?.visibleRect.intersects(frame) == true
+                                {
+                                    p.dismissDiscussion(.thread(row.id))
+                                } else {
+                                    p.showSuggestion(row)
+                                }
                             } label: {
                                 listItem(row)
                             }
-                            .buttonStyle(HoverButton())
-                            Rule()
+                            .buttonStyle(HoverButton(selected: p.discussionOpen(row.id)))
+                            .accessibilityAddTraits(p.discussionOpen(row.id) ? .isSelected : [])
                         }
                     }
                 }
@@ -313,13 +165,10 @@ private struct SuggestionList: View {
         let location = p.reviewLocation(row)
         let unread = p.unreadReviewIDs.contains(row.id)
         let me = p.sync.str("username")
-        let mentions = p.reviewFilter.kind == .mentions
-        let replies = unread ? p.reviewInbox.newReplies(row) : []
-        let addressed = replies.last { $0.addresses(me) }
-        let latest = addressed ?? (mentions ? row.replies.last { $0.addresses(me) } : replies.last)
-        let direct = addressed != nil || (unread && row.note.addresses(me))
-        let snippet =
-            row.isComment ? row.note.text : row.replacement.isEmpty ? row.anchor.original : row.replacement
+        let preview = DiscussionUI.Preview(
+            row, viewer: me, unread: unread, incoming: unread ? p.reviewInbox.newReplies(row) : [],
+            mentions: p.reviewFilter.kind == .mentions, search: DesktopSearch(p.reviewFilter.query))
+        let direct = preview.direct
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 if unread {
@@ -342,20 +191,15 @@ private struct SuggestionList: View {
                     Label("\(row.replies.count)", systemImage: "bubble.left")
                         .font(.caption).foregroundStyle(Paint.accent)
                 }
-                ReviewWhen(time: latest?.time ?? row.lastActivity)
+                if !p.compactWindow { ReviewWhen(time: preview.time) }
             }
             HStack(spacing: 4) {
-                if let latest {
-                    Text(verbatim: latest.author + " replied “" + String(latest.text.prefix(200)) + "”")
-                        .lineLimit(1)
-                        .font(.system(size: 12.5, weight: .medium))
-                } else {
-                    Text(verbatim: String(snippet.prefix(240))).lineLimit(1)
-                        .font(row.isComment ? .system(size: 12.5) : .system(size: 12, design: .monospaced))
-                        .fontWeight(unread ? .medium : .regular)
-                }
+                Text(verbatim: preview.snippet).lineLimit(1)
+                    .font(row.isComment || preview.isReply ? .system(size: 12.5) : .system(size: 12, design: .monospaced))
+                    .fontWeight(unread || preview.isReply ? .medium : .regular)
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium))
+                Image(systemName: p.discussionOpen(row.id) ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(Paint.faint)
             }
             Text(verbatim: location).font(.caption).lineLimit(1).truncationMode(.middle)
@@ -364,80 +208,112 @@ private struct SuggestionList: View {
         .padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
     }
 
-    private func scopePicker(_ drafts: Int) -> some View {
-        Picker(
-            "Review status",
-            selection: Binding(
-                get: { p.reviewFilter.scope },
-                set: { scope in
-                    p.reviewFilter = ReviewFilter(scope: scope)
-                })
-        ) {
-            Text("Open \(p.openSuggestionsCount)").tag(ReviewScope.open)
-            if !p.unreadReviewIDs.isEmpty || p.reviewFilter.scope == .unread {
-                Text("Unread \(p.unreadReviewIDs.count)").tag(ReviewScope.unread)
-            }
-            Text("Closed").tag(ReviewScope.closed)
-            if drafts > 0 || p.reviewFilter.scope == .drafts {
-                Text("Drafts \(drafts)").tag(ReviewScope.drafts)
-            }
+    private func draftLabel(_ draft: ReviewDraft) -> some View {
+        let path = p.file(draft.anchor.file)?.path ?? draft.path
+        var location = path
+        if let editor = p.editor, editor.fileID == draft.anchor.file,
+            let range = p.resolve(draft.anchor.file, draft.anchor.mark),
+            range.location <= (editor.textStorage?.length ?? 0)
+        {
+            location = DiscussionUI.location(path, line: editor.row(containing: range.location) + 1)
         }
-        .labelsHidden().controlSize(.small)
+        let reply = draft.thread != nil
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: draft.text).lineLimit(2).multilineTextAlignment(.leading).foregroundStyle(Paint.ink)
+            HStack(spacing: 5) {
+                Image(systemName: reply ? "arrowshape.turn.up.left" : "text.bubble")
+                    .accessibilityLabel(reply ? DiscussionUI.Composer.reply.title : DiscussionUI.Composer.comment.title)
+                Text(verbatim: location).lineLimit(1).truncationMode(.middle)
+            }
+            .foregroundStyle(Paint.faint).font(.caption)
+        }
+        .padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle()).help(location)
+    }
+
+    private var statusTabs: some View {
+        Picker(
+            NavigationPane.discussions.title,
+            selection: Binding(
+                get: { p.reviewFilter.tab },
+                set: { scope in p.reviewFilter = p.reviewFilter.switching(to: scope) })
+        ) {
+            ForEach(DiscussionUI.tabs, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        .labelsHidden().pickerStyle(.segmented)
+    }
+
+    private var hasFilter: Bool { p.reviewFilter.hasFilters }
+
+    private func clearFilters() {
+        p.reviewFilter = ReviewFilter(scope: p.reviewFilter.tab, query: p.reviewFilter.query)
     }
 
     private var filterLabel: String {
         var labels = [String]()
         let filter = p.reviewFilter
+        if filter.scope == .unread { labels.append(ReviewScope.unread.rawValue) }
+        if filter.mine { labels.append(DiscussionUI.Filter.mine.title) }
         if filter.kind != .all { labels.append(filter.kind.rawValue) }
-        if let writer = filter.author { labels.append(writer.isEmpty ? "Local" : "@" + writer) }
+        if let writer = filter.author { labels.append(DiscussionUI.author(writer)) }
         if let file = filter.file { labels.append(p.file(file)?.path ?? "Unavailable file") }
         return labels.joined(separator: " · ")
     }
 
     private var filters: some View {
-        let people = Set(p.suggestions.map(\.note.username)).sorted()
-        let files = Set(p.suggestions.map(\.anchor.file))
-        return Menu {
-            Picker("Show", selection: $p.reviewFilter.kind) {
-                ForEach(ReviewFilter.Kind.allCases, id: \.self) { k in
-                    if (k != .held || p.reviewFilter.scope == .open)
-                        && (k != .mentions || !p.sync.str("username").isEmpty)
-                    {
-                        Text(k.rawValue).tag(k)
-                    }
-                }
-            }
-            .pickerStyle(.inline)
-            Divider()
-            Picker("Author", selection: $p.reviewFilter.author) {
-                Text("Everyone").tag(nil as String?)
-                ForEach(people, id: \.self) { writer in
-                    Text(writer.isEmpty ? "Local" : "@" + writer).tag(writer as String?)
-                }
-            }
-            Picker("File", selection: $p.reviewFilter.file) {
-                Text("All files").tag(nil as String?)
-                ForEach(p.files.filter { files.contains($0.id) }, id: \.id) { f in
-                    Text(verbatim: f.path).tag(f.id as String?)
-                }
-            }
-            if !p.unreadReviewIDs.isEmpty {
-                Divider()
-                Button("Mark All Discussions Read") { p.markDiscussionsRead() }
-            }
-            if p.reviewFilter.filtered {
-                Divider()
-                Button("Clear Filters") { p.reviewFilter = ReviewFilter(scope: p.reviewFilter.scope) }
-            }
+        Menu {
+            discussionFilters
         } label: {
             Image(
-                systemName: p.reviewFilter.filtered
+                systemName: hasFilter
                     ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle"
             )
-            .font(.system(size: 15)).foregroundStyle(p.reviewFilter.filtered ? Paint.accent : Paint.body)
-            .frame(width: 24, height: 24)
+            .font(.system(size: 14, weight: .medium)).frame(width: 22, height: 22)
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .accessibilityLabel("Filter discussions").help("Filter by author, file, kind or mentions")
+        .quietMenu()
+        .tint(hasFilter ? Color.accentColor : Paint.body)
+        .accessibilityLabel("Filter discussions").help("Filter discussions")
+    }
+
+    @ViewBuilder private var discussionFilters: some View {
+        let people = Set(p.suggestions.map(\.note.username)).sorted()
+        let files = Set(p.suggestions.map(\.anchor.file))
+        let viewer = p.sync.str("username")
+        Picker("Show", selection: Binding(
+            get: { p.reviewFilter.choice },
+            set: { p.reviewFilter = p.reviewFilter.matching($0) }
+        )) {
+            ForEach(DiscussionUI.Filter.allCases, id: \.self) { option in
+                if option.available(in: p.reviewFilter.scope, signedIn: !viewer.isEmpty) {
+                    Text(option == .unread && !p.unreadReviewIDs.isEmpty
+                        ? "\(option.title) (\(p.unreadReviewIDs.count))" : option.title).tag(option)
+                }
+            }
+        }
+        .pickerStyle(.inline)
+        Divider()
+        Picker("Author", selection: Binding(
+            get: { p.reviewFilter.mine ? viewer : p.reviewFilter.author },
+            set: { p.reviewFilter.mine = false; p.reviewFilter.author = $0 }
+        )) {
+            Text("Everyone").tag(nil as String?)
+            ForEach(people, id: \.self) { writer in
+                Text(DiscussionUI.author(writer)).tag(writer as String?)
+            }
+        }
+        Picker("File", selection: $p.reviewFilter.file) {
+            Text("All files").tag(nil as String?)
+            ForEach(p.files.filter { files.contains($0.id) }, id: \.id) { f in
+                Text(verbatim: f.path).tag(f.id as String?)
+            }
+        }
+        if !p.unreadReviewIDs.isEmpty {
+            Divider()
+            Button(DiscussionUI.readAll) { p.markDiscussionsRead() }
+        }
+        if hasFilter {
+            Divider()
+            Button(DiscussionUI.clear, action: clearFilters)
+        }
     }
 }

@@ -237,8 +237,8 @@ extension QA {
         }
         alice.setReviewView(.original)
         try await wait("Original reference scope") { refs.index?.definitions("lem:lagremote").isEmpty == true }
-        alice.setReviewView(.proposed)
-        try await wait("Proposed reference scope") {
+        alice.setReviewView(.suggestions)
+        try await wait("References with suggestions visible") {
             refs.index?.definitions("lem:lagremote").first?.proposed == true
         }
         let remote = #"\ref{lagrem"#
@@ -252,7 +252,6 @@ extension QA {
         try await wait("inspect proposal") { writer.fileID == chapter && writer.string.contains("lem:lagremote") }
         refs.back()
         try clearTrial(remote)
-        alice.setReviewView(.suggestions)
         alice.setSuggesting(true)
         put(remote)
         try await waitForPicker("lem:lagremote")

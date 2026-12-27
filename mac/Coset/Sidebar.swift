@@ -1,191 +1,158 @@
 import AppKit
 import SwiftUI
 
-private struct TreeItem: Identifiable {
-    let path: String
-    let level: Int
-    let file: ProjectFile?
-    var id: String { file?.id ?? "/" + path }
-    var name: String { (path as NSString).lastPathComponent }
+extension NavigationPane {
+    var icon: String {
+        switch self {
+        case .files: return "folder"
+        case .outline: return "list.bullet.indent"
+        case .search: return "magnifyingglass"
+        case .references: return "link"
+        case .issues: return "exclamationmark.triangle"
+        case .discussions: return "bubble.left.and.bubble.right"
+        case .history: return "clock.arrow.circlepath"
+        case .git: return "arrow.triangle.branch"
+        }
+    }
 }
 
 struct Sidebar: View {
     @ObservedObject var p: Project
     @State private var closed = Set<String>()
-    @State private var outlineOpen = true
-    @State private var projectOpen = true
+    @State private var folded = Set<String>()
     @State private var hover: String?
     @FocusState private var searching: Bool
 
-    private var tree: [TreeItem] {
-        var rows = [TreeItem]()
-        func add(_ prefix: String, _ depth: Int, _ files: [ProjectFile]) {
-            var folders = [String: [ProjectFile]]()
-            var leaves = [ProjectFile]()
-            for f in files {
-                let rest = f.path.dropFirst(prefix.count)
-                if let slash = rest.firstIndex(of: "/") {
-                    folders[String(rest[..<slash]), default: []].append(f)
-                } else {
-                    leaves.append(f)
-                }
-            }
-            if depth == 0, let master = leaves.first(where: { $0.id == p.masterID }) {
-                rows.append(TreeItem(path: master.path, level: 0, file: master))
-                leaves.removeAll { $0.id == master.id }
-            }
-            for dir in folders.keys.sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
-                let path = prefix + dir
-                rows.append(TreeItem(path: path, level: depth, file: nil))
-                if !closed.contains(path) { add(path + "/", depth + 1, folders[dir]!) }
-            }
-            rows.append(contentsOf: leaves.map { TreeItem(path: $0.path, level: depth, file: $0) })
-        }
-        add("", 0, p.files)
-        return rows
-    }
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                tab(.files, "folder", "Files")
-                tab(.search, "magnifyingglass", "Search")
-                tab(.references, "link", "References")
-                tab(.git, "arrow.triangle.branch", "Git")
+            HStack(spacing: 0) {
+                ForEach(NavigationPane.allCases, id: \.self) { pane in
+                    tab(pane)
+                }
             }
-            .padding(.horizontal, 9).frame(height: 40)
-            Rule()
-            switch p.pane {
-            case .files: browser
-            case .search: search
-            case .references: ReferencePane(p: p, navigation: p.references)
-            case .git: GitPane(project: p, git: p.git)
+            .frame(maxWidth: 250).padding(.horizontal, 6).frame(height: 38)
+            Divider().padding(.horizontal, 11)
+            Group {
+                switch p.pane {
+                case .files: browser
+                case .outline: OutlinePane(p: p, folded: $folded)
+                case .search: search
+                case .references: ReferencePane(p: p, navigation: p.references)
+                case .issues: IssuePane(p: p, navigation: p.references)
+                case .discussions:
+                    if p.unplacedDiscussion, let panel = p.suggestionPanel {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Button("All Discussions") { p.showReviewList(p.reviewFilter) }
+                                    .buttonStyle(.plain).foregroundStyle(Color.accentColor)
+                                Text("Original passage unavailable").font(.caption).foregroundStyle(.secondary)
+                                DiscussionPane(p: p, panel: panel)
+                            }.padding(9)
+                        }
+                    } else {
+                        SuggestionList(p: p, book: p.reviewNotebook).padding(.horizontal, 9).padding(.vertical, 10)
+                            .font(.system(size: 12.5))
+                    }
+                case .history: HistoryPane(p: p)
+                case .git: GitPane(project: p, git: p.git)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .background(Paint.panel, ignoresSafeAreaEdges: [])
+        .font(.system(size: 13)).foregroundStyle(Paint.ink).tint(.accentColor).padding(.bottom, 5)
     }
-    func tab(_ pane: NavigationPane, _ icon: String, _ title: String) -> some View {
+    private func tab(_ pane: NavigationPane) -> some View {
         let on = p.pane == pane
+        let indicator = pane.indicator(
+            open: pane == .discussions ? p.openSuggestionsCount : 0,
+            unread: p.unreadReviewIDs.count, errors: p.errorCount)
+        let label = indicator.label
         return Button {
             p.choosePane(pane)
             if pane == .search { searching = true }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: icon).font(.system(size: 12.5, weight: on ? .medium : .regular))
-                if on { Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1).minimumScaleFactor(0.86) }
-            }
-            .foregroundStyle(on ? Paint.accent : Paint.faint)
-            .frame(minWidth: on ? (pane == .references ? 82 : 63) : 20, maxWidth: .infinity, minHeight: 26)
-            .background(on ? Paint.paper : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(on ? Paint.line : Color.clear))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).help(title).accessibilityLabel(title)
-    }
-    var browser: some View {
-        GeometryReader { proxy in
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 4) {
-                    heading("Project", isOn: $projectOpen)
-                    Spacer()
-                    ToolButton("clock.arrow.circlepath", "Project history  ⇧⌘H", small: true) {
-                        p.showProjectHistory()
+            Image(systemName: pane.icon).font(.system(size: 13.5, weight: on ? .semibold : .regular))
+                .foregroundStyle(on ? Paint.accent : Paint.body)
+                .frame(maxWidth: .infinity, minHeight: 27)
+                .contentShape(Rectangle())
+                .background(
+                    on ? Paint.selected : hover == pane.title ? Paint.hover : .clear,
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .overlay(alignment: .topTrailing) {
+                    if !on && indicator.badge != .none {
+                        Circle().fill(indicator.badge == .error ? Color.red : Color.accentColor)
+                            .frame(width: 6, height: 6).allowsHitTesting(false)
                     }
-                    .disabled(!p.isConnected)
-                    Menu {
-                        Button("New File…") {
-                            p.targetID = ""
-                            p.sheet = .newFile
-                        }
-                        Button("Add Files…") { CosetApp.shared.addFiles(p) }
-                        Button("Show Folder in Finder") { p.reveal() }
-                    } label: {
-                        Image(systemName: "plus").font(.system(size: 13)).foregroundStyle(Paint.faint)
-                            .frame(width: 22, height: 22)
-                    }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Add files")
                 }
-                .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 5)
-                if projectOpen {
-                    ScrollViewReader { reader in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 1) {
-                                ForEach(tree) { node in row(node).id(node.id) }
-                                if p.files.isEmpty && p.ready {
-                                    Button("New File…") {
-                                        p.targetID = ""
-                                        p.sheet = .newFile
-                                    }
-                                    .buttonStyle(OutlineButton()).padding(14)
-                                }
-                            }
-                            .padding(.horizontal, 8).padding(.bottom, 12)
-                        }
-                        .onChange(of: p.activeID) { _, new in
-                            if let f = p.file(new) {
-                                closed = closed.filter { !f.path.hasPrefix($0 + "/") }
-                            }
-                            DispatchQueue.main.async { reader.scrollTo(new) }
-                        }
-                    }
-                    .frame(maxHeight: .infinity)
-                }
-                Rule()
-                HStack {
-                    heading("Outline", isOn: $outlineOpen)
-                    Spacer()
-                }
-                .padding(.horizontal, 12).padding(.vertical, 11)
-                if outlineOpen {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 1) {
-                            if p.outline.isEmpty {
-                                Text("No sections yet").font(.system(size: 12)).foregroundStyle(Paint.faint)
-                                    .padding(10)
-                            }
-                            ForEach(p.outline) { l in
-                                Button {
-                                    p.navigate(l.file, line: l.line)
-                                } label: {
-                                    HStack(spacing: 7) {
-                                        Image(systemName: l.level < 0 ? "textformat" : "number")
-                                            .font(.system(size: 10.5, weight: .medium)).frame(width: 14)
-                                            .foregroundStyle(l.level < 0 ? Paint.accent : Paint.subtle)
-                                        Text(l.title)
-                                            .font(.system(size: 12.4, weight: l.level < 0 ? .medium : .regular))
-                                            .foregroundStyle(Paint.body).lineLimit(1).truncationMode(.tail)
-                                        Spacer(minLength: 0)
-                                    }
-                                    .padding(.leading, CGFloat(max(0, l.level)) * 11 + 3)
-                                }
-                                .buttonStyle(HoverButton()).help(l.title)
-                            }
-                        }
-                        .padding(.horizontal, 7)
-                    }
-                    .frame(height: projectOpen ? min(285, max(128, proxy.size.height * 0.32)) : nil)
-                }
-                if !projectOpen && !outlineOpen { Spacer() }
-            }
-        }
-    }
-    func heading(_ title: String, isOn: Binding<Bool>) -> some View {
-        Button {
-            isOn.wrappedValue.toggle()
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: isOn.wrappedValue ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .bold)).foregroundStyle(Paint.faint).frame(width: 11)
-                Subheading(title)
-            }
-            .frame(height: 18)
         }
         .buttonStyle(.plain)
+        .onHover { hover = $0 ? pane.title : nil }
+        .help(label + "  ⌥⌘\(pane.shortcut)").accessibilityLabel(label)
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
-    @ViewBuilder private func row(_ node: TreeItem) -> some View {
+    private var browser: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        // Lazy rows may outlive a file list change. Read their indices
+                        // against the same snapshot used to build the tree.
+                        let files = p.files
+                        ForEach(SidebarUI.visible(p.fileTree, collapsed: closed)) { node in
+                            row(node, file: node.fileIndex.map { files[$0] }).id(node.id)
+                        }
+                        if p.files.isEmpty && p.ready && !p.reviewer && !p.shared {
+                            Button("New File…") {
+                                p.targetID = ""
+                                p.sheet = .newFile
+                            }
+                            .padding(14)
+                        }
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 9)
+                }
+                .onChange(of: p.activeID, initial: true) { _, new in
+                    if let f = p.file(new) { closed = closed.filter { !f.path.hasPrefix($0 + "/") } }
+                    DispatchQueue.main.async { reader.scrollTo(new) }
+                }
+            }
+            Divider().padding(.horizontal, 12)
+            HStack(spacing: 4) {
+                Spacer()
+                ForEach(SidebarUI.FileTool.allCases, id: \.self) { action in
+                    switch action {
+                    case .history:
+                        Glyph("clock.arrow.circlepath", action.title + "  ⇧⌘H", false, 14) { p.showProjectHistory() }
+                            .disabled(!p.isConnected || p.switchingBranch)
+                    case .settings:
+                        Glyph("gearshape", action.title, false, 14) { p.sheet = .settings }
+                    case .add:
+                        Menu {
+                            Button("New File…") {
+                                p.targetID = ""
+                                p.sheet = .newFile
+                            }
+                            .disabled(p.reviewer || p.checkoutBlocked)
+                            Button("Add Files…") { CosetApp.shared.addFiles(p) }
+                                .disabled(p.reviewer || p.checkoutBlocked)
+                            Divider()
+                            Button("Show Folder in Finder") { p.reveal() }
+                        } label: {
+                            Image(systemName: "plus").font(.system(size: 14)).frame(width: 28, height: 27)
+                        }
+                        .quietMenu().help(action.title).accessibilityLabel(action.title)
+                    }
+                }
+            }
+            .padding(.horizontal, 10).frame(height: 36)
+        }
+    }
+    @ViewBuilder private func row(_ node: SidebarUI.FileNode, file: ProjectFile?) -> some View {
         let selected = node.id == p.activeID
         Button {
-            if let file = node.file {
-                p.select(file.id)
+            if let file {
+                p.visitFile(file.id)
             } else if closed.contains(node.path) {
                 closed.remove(node.path)
             } else {
@@ -193,7 +160,7 @@ struct Sidebar: View {
             }
         } label: {
             HStack(spacing: 5) {
-                if let f = node.file {
+                if let f = file {
                     FileIcon(file: f, selected: selected).padding(.leading, 14)
                 } else {
                     Image(systemName: closed.contains(node.path) ? "chevron.right" : "chevron.down")
@@ -201,12 +168,12 @@ struct Sidebar: View {
                     Image(systemName: "folder.fill").font(.system(size: 14))
                         .foregroundStyle(Paint.subtle.opacity(0.86)).frame(width: 17)
                 }
-                Text(node.name).font(.system(size: 12.8, weight: selected ? .medium : .regular))
+                Text(node.name).font(.system(size: 13, weight: selected ? .medium : .regular))
                     .foregroundStyle(selected ? Paint.accent : Paint.body).lineLimit(1).truncationMode(.middle)
                     .padding(.leading, 1)
                 Spacer(minLength: 0)
-                if let f = node.file {
-                    ForEach(p.peers.filter { $0.file == f.id }.prefix(3)) { peer in
+                if let f = file {
+                    ForEach(p.presentPeers.filter { $0.file == f.id }.prefix(3)) { peer in
                         Circle().fill(Color(nsColor: peer.nsColor)).frame(width: 6, height: 6).help(peer.name)
                     }
                     if f.conflicted {
@@ -218,7 +185,7 @@ struct Sidebar: View {
                     }
                 }
             }
-            .frame(height: 28).padding(.leading, 6 + CGFloat(node.level) * 13).padding(.trailing, 9)
+            .frame(height: 30).padding(.leading, 6 + CGFloat(min(node.level, 7)) * 13).padding(.trailing, 9)
             .background(
                 selected ? Paint.selected : (hover == node.id ? Paint.hover : Color.clear),
                 in: RoundedRectangle(cornerRadius: 6)
@@ -227,37 +194,60 @@ struct Sidebar: View {
         }
         .buttonStyle(.plain).onHover { over in hover = over ? node.id : nil }
         .contextMenu {
-            if let file = node.file {
-                Button("Open") { p.select(file.id) }
-                if file.isSource { Button("Show History…") { p.showHistory(file.id) } }
-                if file.isTeX && p.masterID != file.id { Button("Set as Main Document") { p.setMaster(file) } }
-                Button("Reveal in Finder") { p.reveal(file) }
-                Divider()
-                Button("Rename…") {
-                    p.targetID = file.id
-                    p.sheet = .rename
-                }
-                Button("Delete…", role: .destructive) {
-                    p.targetID = file.id
-                    p.sheet = .delete
+            if let file {
+                let branch = p.liveID
+                ForEach(fileMenu(file)) { item in
+                    if item.separator { Divider() }
+                    Button(item.id.title(.mac), role: item.id == .delete ? .destructive : nil) {
+                        perform(item.id, file: file, branch: branch)
+                    }.disabled(!item.enabled)
                 }
             } else {
                 Button("New File in \(node.name)…") {
                     p.targetID = node.path + "/"
                     p.sheet = .newFile
-                }
+                }.disabled(p.reviewer || p.checkoutBlocked)
                 Button("Open in Finder") { NSWorkspace.shared.open(p.root.appendingPathComponent(node.path)) }
             }
         }
         .help(node.path)
     }
+    private func fileMenu(_ file: ProjectFile) -> [SidebarUI.FileItem] {
+        SidebarUI.fileMenu(
+            file, master: p.masterID, reviewer: p.reviewer, available: p.isConnected && !p.switchingBranch,
+            editable: !p.checkoutBlocked)
+    }
+
+    private func perform(_ action: SidebarUI.FileAction, file: ProjectFile, branch: String) {
+        guard p.liveID == branch, let current = p.file(file.id), current.path == file.path,
+            fileMenu(current).contains(where: { $0.id == action && $0.enabled })
+        else { return }
+        switch action {
+        case .open: p.visitFile(current.id)
+        case .history: p.showHistory(current.id)
+        case .main: p.setMaster(current)
+        case .reveal: p.reveal(current)
+        case .rename, .delete:
+            p.targetID = current.id
+            p.sheet = action == .rename ? .rename : .delete
+        }
+    }
+
     var search: some View {
         VStack(alignment: .leading, spacing: 9) {
             TextField("Search project", text: $p.search)
-                .textFieldStyle(.roundedBorder).focused($searching).onChange(of: p.search) { _, _ in p.searchAll() }
+                .textFieldStyle(.roundedBorder).focused($searching)
+                .onSubmit { if let match = p.matches.first { p.navigate(match.file, line: match.line) } }
+                .onExitCommand { p.window?.makeFirstResponder(p.editor) }
+                .onChange(of: p.search) { _, _ in p.searchAll() }
             if !p.search.isEmpty {
-                Text("\(p.matches.count)\(p.matches.count==300 ? "+":"") matching lines")
-                    .foregroundStyle(Paint.faint).font(.caption)
+                HStack {
+                    Text("\(p.matches.count)\(p.matches.count==300 ? "+":"") matching lines")
+                        .foregroundStyle(Paint.faint).font(.caption)
+                    Spacer(minLength: 0)
+                    Button("Replace…") { p.showReplacement() }.buttonStyle(.link)
+                        .disabled(!p.canEdit || p.matches.isEmpty)
+                }
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 5) {

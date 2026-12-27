@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Coset
+GenericName=LaTeX Editor
+Comment=Write, share and typeset LaTeX papers
+Exec=coset-linux %F
+MimeType=text/x-tex;text/x-bibtex;
+Icon=studio.coset.linux
+Terminal=false
+Categories=Office;Publishing;
+Keywords=LaTeX;TeX;PDF;BibTeX;

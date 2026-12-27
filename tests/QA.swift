@@ -24,15 +24,26 @@ enum QA {
         }
     }
     @MainActor static func captureReading(_ p: Project, _ name: String) throws {
-        guard let window = p.window, let pdf = p.preview, let stack = pdf.superview as? PaperStack,
+        guard let pdf = p.preview else { throw CosetError("No paper to capture") }
+        try captureReading(pdf, name)
+    }
+    @MainActor static func captureReading(_ pdf: PaperView, _ name: String) throws {
+        guard let window = pdf.window, let stack = pdf.superview,
             let bytes = pdf.displayed,
-            let viewport = PageViewport(stack, ready: 1...Int.max),
+            let viewport = PageViewport(pdf, in: stack, ready: 1...Int.max),
             let tiles = viewport.draw(bytes), !tiles.isEmpty
         else { throw CosetError("No PDF to capture") }
         let pages = tiles.map(CapturePage.init)
         for page in pages { stack.addSubview(page) }
         defer { pages.forEach { $0.removeFromSuperview() } }
         capture(window, name)
+        if name == "Project-Local", let controller = window.windowController as? ProjectWindow,
+           let body = controller.split.splitViewItems.last?.viewController.view {
+            // The product shot uses the native split pane, avoiding any
+            // window outside the disposable example and AppKit's glass layer.
+            let region = body.visibleRect.intersection(body.safeAreaRect)
+            capture(body, in: region, "Writing")
+        }
     }
 
     static func capture(_ w: NSWindow, _ name: String) {
@@ -51,10 +62,26 @@ enum QA {
     }
     static func start() {
         if CommandLine.arguments.contains("--stay") { return }
-        if Application.testing {
+        if CommandLine.arguments.contains("--integration") {
             Task { @MainActor in
                 do {
-                    try await testLibrary()
+                    if CommandLine.arguments.contains("--desktop-pair") {
+                        try await checkDesktopPair()
+                        await finish(0)
+                        return
+                    }
+                    if ProcessInfo.processInfo.environment["COSET_QA_PROJECTS_ONLY"] == "1" {
+                        try await checkProjectLifecycle()
+                        output("PASS  Project lifecycle")
+                        await finish(0)
+                        return
+                    }
+                    if let store = ProcessInfo.processInfo.environment["COSET_QA_STORE"], let key = readLine() {
+                        try await checkDeviceAccess(key, store: store)
+                    }
+                    if ProcessInfo.processInfo.environment["COSET_QA_DEVICES_ONLY"] == nil {
+                        try await testLibrary()
+                    }
                     output("PASS  Mac integration suite")
                 } catch {
                     output("FAIL  " + error.localizedDescription)
@@ -65,6 +92,23 @@ enum QA {
             return
         }
         guard let p = CosetApp.shared.current, let window = p.window else { return }
+        if CommandLine.arguments.contains("--workspace") {
+            Task { @MainActor in
+                do {
+                    if CommandLine.arguments.contains("--git") {
+                        try await checkGit(p, window)
+                    } else {
+                        try await checkWorkspace(p, window)
+                    }
+                    output("PASS  Mac workspace")
+                    await finish(0)
+                } catch {
+                    output("FAIL  " + error.localizedDescription)
+                    await finish(1)
+                }
+            }
+            return
+        }
         if CommandLine.arguments.contains("--reading") {
             Task { @MainActor in
                 do {
@@ -92,9 +136,6 @@ enum QA {
 extension QA {
     @MainActor static func finish(_ code: Int32) async {
         for controller in CosetApp.shared.windows {
-            if controller.project.sync.flag("background") {
-                controller.project.sharing(["op": "background", "enabled": false])
-            }
             await withCheckedContinuation { continuation in
                 controller.project.close { continuation.resume() }
             }
@@ -182,7 +223,7 @@ extension QA {
         for file in remaining where file.lastPathComponent != "main.tex" {
             try FileManager.default.copyItem(at: file, to: path.appendingPathComponent(file.lastPathComponent))
         }
-        alice.saveNow()
+        try await approveOutside(alice, count: 4)
         // The bibliography spills onto a third page with some MacTeX releases.
         try await wait("full sample") { alice.files.count == 5 && (2...3).contains(alice.pageCount)
             && alice.preview?.document?.page(at: 1)?.string?.contains("index of a subgroup") == true }
@@ -192,6 +233,7 @@ extension QA {
         try await wait("account refresh") { !library.refreshing }
         try await Task.sleep(nanoseconds: 350_000_000)
         capture(w, "Projects")
+        try await checkProjectPicker(w, account: library)
         let duplicate = app.open(path, remote: paper)
         try require(duplicate === alice && app.windows.count == 1, "Folder was opened twice")
         let restored = ProjectLibrary()
@@ -255,15 +297,8 @@ extension QA {
         alice.cursorChanged(loc)
         alice.announce()
         try await wait("room start") { alice.synced }
-        alice.sharing(["op": "background", "enabled": true])
-        let check = CosetApp.shared.home.appendingPathComponent("Menu.check")
-        try await wait("background menu") {
-            guard let text = try? String(contentsOf: check, encoding: .utf8) else { return false }
-            return text.contains("Stop Background Sync") && text.contains(alice.name) && text.contains("Pause Sync")
-        }
-        alice.sharing(["op": "background", "enabled": false])
-        try await wait("disable background") { !alice.sync.flag("background") }
-        output("PASS  Background menu launched with the correct folder and controls")
+        try require(alice.sync["background"] == nil, "Obsolete background mode offered")
+        output("PASS  Project sync follows the open window")
         let guest =
             (ProcessInfo.processInfo.environment["COSET_QA_GUEST"].map { URL(fileURLWithPath: $0) }
             ?? CosetApp.shared.home)
@@ -284,7 +319,7 @@ extension QA {
         if ProcessInfo.processInfo.environment["COSET_TEST_COMPARISON"] == "1" {
             bob.createBranch("proof")
             try await wait("new proof draft") { bob.liveName == "proof" && bob.synced && !bob.switchingBranch }
-            try await checkBranchSuggestions(alice, bob, writer, guestEditor)
+            try await checkBranchMerges(alice, bob, writer, guestEditor)
             return
         }
         if ProcessInfo.processInfo.environment["COSET_TEST_REFERENCES"] == "1" {
@@ -693,6 +728,7 @@ extension QA {
             (try? String(contentsOf: url, encoding: .utf8)) == original && alice.synced
         }
         try final.write(to: url, atomically: true, encoding: .utf8)
+        try await approveOutside(alice)
         try await wait("outside replacement in both PDFs", timeout: 25) {
             writer.string == final && guest.string == final && shows(alice, "Violet") && shows(bob, "Violet")
         }
@@ -820,11 +856,11 @@ extension QA {
         }
         let gap = CGRect(x: 0, y: 200, width: 450, height: 600)
         let other = CGRect(x: 0, y: 15, width: 390, height: 500)
-        let throughGap = ReadingCoordinator.interpolate([(100, 90), (900, 310)], in: gap, other: other)
-        let float = ReadingCoordinator.interpolate([(260, 490), (530, 260)], in: gap, other: other)
+        let throughGap = ScrollMapping.interpolate([(100, 90), (900, 310)], in: gap, other: other)
+        let float = ScrollMapping.interpolate([(260, 490), (530, 260)], in: gap, other: other)
         try require(throughGap?.0 == 200 && throughGap?.1 == 0.5 && float?.0 == 260,
             "Lost correspondence across a comment or interpolated a reversed float")
-        try require(ReadingCoordinator.interpolate([(110, 300)], in: gap, other: other) == nil,
+        try require(ScrollMapping.interpolate([(110, 300)], in: gap, other: other) == nil,
             "An invisible passage moved the other pane")
         for factor in [1.0, 1.65, 0.75] {
             first.magnify(factor)
@@ -985,6 +1021,20 @@ extension QA {
             let reopened = Project(root: closed.root, remote: closed.remote)
             reopened.live = false
             reopened.start()
+            if pass == 1, previousPID == nil {
+                try await wait("old outbox and coauthor restored before review", timeout: 18) {
+                    reopened.unsent == 0 && reopened.sources[id]?.contains(later) == true
+                        && reopened.sources[id]?.contains(early) == true && !reopened.externalChanges.isEmpty
+                }
+                reopened.showExternalReview()
+                guard let comparison = reopened.externalReview else { throw CosetError("Missing upgrade review") }
+                try await wait("compare external modification") { comparison.comparison != nil }
+                let changes = comparison.comparison!.diff.changes
+                comparison.chooseChanges(true)
+                comparison.chosen = Set(changes.filter { $0.inserted.contains("% external save") }.map(\.id))
+                try require(comparison.proposal?.result == expected, "The upgrade review lost the coauthor or journal")
+                comparison.resolve(.apply)
+            }
             try await wait("queued changes and concurrent disk edits after upgrade", timeout: 20) {
                 guard reopened.synced, reopened.sources[id] == expected, peer.synced,
                     writer.string == expected,
@@ -994,7 +1044,7 @@ extension QA {
                     && (try? String(contentsOf: peerPaper, encoding: .utf8)) == expected
             }
             try require(reopened.issue.isEmpty && reopened.syncError.isEmpty, "Unexpected issue during recovery")
-            try require(reopened.status.int("diskVersion") == 9, "The new agent did not take over")
+            try require(reopened.status.int("diskVersion") == 13, "The new agent did not take over")
             if pass == 1, let previousPID {
                 try require(reopened.status.int("pid") != previousPID, "Still using the old folder service")
                 output("PASS  New Mac editor replaced an earlier agent and replayed its queued edits")
@@ -1037,10 +1087,13 @@ extension QA {
             throw CosetError("No glyph for hover")
         }
         VimSettings.shared.activate(true)
+        alice.highlightPairs = false
+        try require(writer.highlightedPair == nil, "Disabled highlights still show the proof")
         press("%")
-        try require(writer.selectedRange().location == outer, "Forward environment %")
+        try require(writer.selectedRange().location == outer, "Forward environment % without highlighting")
         press("%")
-        try require(writer.selectedRange().location == 0, "Reverse environment %")
+        try require(writer.selectedRange().location == 0, "Reverse environment % without highlighting")
+        alice.highlightPairs = true
         if let w = alice.window { capture(w, "MatchedProof") }
         press("v%")
         try require(
@@ -1139,20 +1192,19 @@ extension QA {
             try require(
                 (writer.vimScroll.destination ?? 0) > goal!, "Scrolling did not track an insertion above it")
             writer.vimScroll.retarget(to: writer.starts[half])
-            // Hidden windows do not get display callbacks. Exercise the same
-            // renderer at a known fraction, then test the real settling timer.
+            // Observe the first position the renderer actually applied. A busy
+            // main thread can resume this test several frames after that.
             if writer.window?.occlusionState.contains(.visible) == true {
-                for _ in 0..<18 {
-                    if writer.visibleRect.minY > 0 || writer.vimScroll.destination == nil { break }
-                    try await Task.sleep(nanoseconds: 8_000_000)
+                try await wait("Ctrl-D display callback", timeout: 1) {
+                    writer.vimScroll.firstFrameY != nil || writer.vimScroll.destination == nil
                 }
             } else {
                 writer.vimScroll.sampleOccludedFrame()
                 output("INFO  Occluded window. Exercised the Ctrl-D renderer with a deterministic frame.")
             }
-            try require(
-                writer.visibleRect.minY > 0 && writer.visibleRect.minY < goal!,
-                "No intermediate display frame during Ctrl-D")
+            let first = writer.vimScroll.firstFrameY ?? 0
+            try require(first > 0 && first < goal! / 2, "Ctrl-D skipped the first half of the scroll")
+            output("PASS  Ctrl-D first frame \(Int(first)) of \(Int(goal!)) points")
         }
         press("<C-d>")
         press("<C-u>")
@@ -1342,9 +1394,9 @@ extension QA {
         }
         try outside.write(to: path, atomically: true, encoding: .utf8)
         try await wait("held external save") {
-            alice.reviews.count == 1 && (try? String(contentsOf: path, encoding: .utf8)) == initial + proof
+            alice.reviews.count == 1 && (try? String(contentsOf: path, encoding: .utf8)) == outside
         }
-        try require(!alice.synced && alice.saveLabel == "Review external save", "Missing review status")
+        try require(!alice.synced && alice.saveLabel == "External changes", "Missing review status")
         window.makeKeyAndOrderFront(nil)
         try await Task.sleep(nanoseconds: 300_000_000)
         if let view = window.contentView {
@@ -1353,15 +1405,24 @@ extension QA {
             if !view.isFlipped { area.origin.y = view.bounds.maxY - area.height }
             capture(view, in: area, "ReviewNotice")
         }
-        alice.showHistory(id)
-        guard let browser = alice.historyBrowser else { throw CosetError("Missing File History browser") }
+        let switcher = BranchButton()
+        switcher.configure(alice)
+        switcher.rebuild()
+        guard let menu = switcher.menu, let reviewItem = menu.item(withTitle: "Review External Changes…") else {
+            throw CosetError("A blocked branch menu must lead to the relevant review")
+        }
+        try require(reviewItem.isEnabled && menu.item(withTitle: "New Branch…")?.isEnabled == false,
+                    "The branch menu allowed switching with a pending outside save")
+        menu.performActionForItem(at: menu.index(of: reviewItem))
+        guard let browser = alice.externalReview else { throw CosetError("Missing external review") }
         try await wait("review diff") {
             window.attachedSheet != nil && browser.comparison?.diff.changes.count == 2
         }
         let changes = browser.comparison!.diff.changes
         try require(changes[0].edit.text == "finite " && changes[1].inserted.isEmpty, "Unexpected history hunks")
+        browser.chooseChanges(true)
         browser.chosen.insert(changes[0].id)
-        try require(browser.canApply, "Unexpected stale comparison")
+        try require(!browser.changedOnDisk && browser.proposal?.result == outside + proof, "Unexpected review result")
         try await Task.sleep(nanoseconds: 400_000_000)
         if let sheet = window.attachedSheet { capture(sheet, "ReviewSave") }
         browser.display = .result
@@ -1379,22 +1440,13 @@ extension QA {
         if let sheet = window.attachedSheet { capture(sheet, "ReviewResult") }
         let later = "% Revision by the second writer.\n"
         guest.replace(NSRange(location: 0, length: 0), with: later)
-        try await wait("concurrent edit invalidates review") {
-            browser.changed && writer.string == later + initial + proof
+        try await wait("coauthor edit during the fixed comparison") {
+            browser.changedLive && writer.string == later + initial + proof
         }
-        try require(!browser.canApply && browser.proposal == nil, "Stale comparison can still be applied")
-        browser.apply()
-        try require(!browser.problem.isEmpty && alice.reviews.count == 1, "Review unexpectedly committed")
-        browser.compareAgain()
-        try await wait("refreshed review") { browser.comparison != nil && !browser.changed }
-        try require(browser.chosen.isEmpty, "Selection carried into a different comparison")
-        guard let intro = browser.comparison?.diff.changes.first(where: { $0.edit.text == "finite " }) else {
-            throw CosetError("The introduction was not independently recoverable")
-        }
-        browser.chosen.insert(intro.id)
+        try require(browser.proposal?.result == outside + proof && !browser.changedOnDisk,
+                    "Live edits silently changed the comparison")
         let expected = later + outside + proof
-        try require(browser.proposal?.result == expected, "Result didn't include the latest coauthor edit")
-        browser.apply()
+        browser.resolve(.apply)
         try await wait("selective restore") {
             alice.reviews.isEmpty && writer.string == expected && guest.string == expected && alice.synced
                 && window.attachedSheet == nil
@@ -1453,29 +1505,27 @@ extension QA {
         try await wait("restore from ordinary history") {
             window.attachedSheet == nil && writer.string == expected && guest.string == expected && bob.synced
         }
-        // Moving a private copy in Finder must not strand the notice, silently
-        // read a replacement file, or change either writer's document.
         try initial.write(to: path, atomically: true, encoding: .utf8)
-        try await wait("second held save") {
-            alice.reviews.count == 1 && (try? String(contentsOf: path, encoding: .utf8)) == expected
-        }
+        try await wait("second held save") { alice.externalChanges.count == 1 }
+        alice.showExternalReview()
+        guard let second = alice.externalReview else { throw CosetError("Missing second comparison") }
+        try await wait("load second comparison") { second.comparison != nil }
+        let newest = initial + "Local draft.\n"
+        try newest.write(to: path, atomically: true, encoding: .utf8)
+        try await wait("new outside save invalidates the displayed comparison") { second.changedOnDisk }
+        second.resolve(.apply)
+        try require(!second.resolving && alice.externalChanges.count == 1, "Applied a superseded outside save")
+        second.resolve(.keep)
+        try require(!second.resolving && alice.externalChanges.count == 1, "Stale disk approval")
+        second.refresh()
+        try await wait("see newest draft") { second.comparison?.outside == newest }
+        second.resolve(.keep)
+        try await wait("keep live") { alice.reviews.isEmpty && window.attachedSheet == nil }
         let recovery = try FileHistory.recoveryFolder(state)
-        let draft = recovery.appendingPathComponent("\(Data(initial.utf8).cosetHash.prefix(12))-quotients.tex")
-        let moved = recovery.appendingPathComponent("moved.tex")
-        try FileManager.default.moveItem(at: draft, to: moved)
-        try "Not the real draft.".write(to: draft, atomically: true, encoding: .utf8)
-        alice.showHistory(id)
-        guard let missing = alice.historyBrowser else { throw CosetError("Missing recovery panel") }
-        try await wait("edited private copy rejected") {
-            missing.unreadableSave != nil && window.attachedSheet != nil
-        }
-        try require(!missing.canApply && missing.comparison == nil, "Unverified draft is restorable")
-        missing.dismissUnreadableSave()
-        try await wait("unreadable draft notice cleared") { alice.reviews.isEmpty && window.attachedSheet == nil }
-        let preserved = try String(contentsOf: moved, encoding: .utf8)
-        try require(
-            writer.string == expected && guest.string == expected && preserved == initial,
-            "Dismissing a notice changed a document")
+        let draft = recovery.appendingPathComponent("\(Data(newest.utf8).cosetHash.prefix(12))-quotients.tex")
+        let preserved = try String(contentsOf: draft, encoding: .utf8)
+        try require(writer.string == expected && guest.string == expected && preserved == newest,
+                    "Ignore Changes lost either the private copy or the shared paper")
 
         let isolated = state.appendingPathComponent("private-copy-test")
         let directory = isolated.appendingPathComponent("Recovered")
@@ -1489,11 +1539,69 @@ extension QA {
         let leaked = try? FileHistory.writeCopy("Private", path: "private.tex", home: isolated)
         try require(leaked == nil, "Followed a recovery symlink into the shared folder")
         try await checkTimeline(alice, bob, writer, guest, path: path, original: expected)
+        try await checkWholeOutsideSave(alice, bob, writer, guest, id: id, path: path)
         try await checkFileSteps(alice, bob, writer, guest)
         try alice.remove(id)
         try await wait("end of history test") { bob.file(id) == nil }
         output("PASS  History, held save, live comparison, private copy and selective restore in two Mac windows")
-        output("PASS  Changed recovery copy refused, notice dismissed locally and recovery directory checked")
+        output("PASS  Changed external copy refused, latest kept privately and recovery directory checked")
+    }
+
+    @MainActor private static func checkWholeOutsideSave(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView, id: String, path: URL
+    ) async throws {
+        alice.select(id)
+        bob.select(id)
+        try await wait("same chapter for the whole-save review") {
+            alice.synced && bob.synced && alice.sheet == nil && alice.window?.attachedSheet == nil
+                && writer.string == guest.string && writer.string.contains(#"\begin{proof}"#)
+                && (try? String(contentsOf: path, encoding: .utf8)) == writer.string
+        }
+        let current = writer.string
+        let first = "% Opening\n", last = "% Closing\n"
+        let outside = first + current + last
+        func compare(_ text: String) async throws -> ExternalReview {
+            try text.write(to: path, atomically: true, encoding: .utf8)
+            try await wait("another outside save") { alice.externalChanges.count == 1 }
+            alice.showExternalReview()
+            try await wait("two reviewed changes") {
+                alice.externalReview?.comparison?.outside == text && alice.externalReview?.comparison?.save.count == 2
+            }
+            guard let review = alice.externalReview else { throw CosetError("Missing review") }
+            return review
+        }
+        let whole = try await compare(outside)
+        whole.chooseChanges(true)
+        whole.chosen = [0]
+        whole.chooseChanges(false)
+        let note = "% By the second writer\n"
+        let at = (current as NSString).range(of: #"\begin{proof}"#).location
+        let insert = NSRange(location: at, length: 0)
+        let revised = (current as NSString).replacingCharacters(in: insert, with: note)
+        guest.replace(insert, with: note)
+        try await wait("new text between the reviewed changes") { whole.changedLive && writer.string == revised }
+        whole.resolve(.apply)
+        let combined = first + revised + last
+        try await wait("both outside edits and intervening live edit") {
+            alice.externalChanges.isEmpty && writer.string == combined && guest.string == combined
+                && alice.window?.attachedSheet == nil && alice.synced && bob.synced
+                && (try? String(contentsOf: path, encoding: .utf8)) == combined
+        }
+        let overlap = try await compare("% New opening\n" + revised + "% New closing\n")
+        let replacement = "% Different ending\n"
+        guest.replace(NSRange(location: (first + revised).utf16.count, length: last.utf16.count), with: replacement)
+        let kept = first + revised + replacement
+        try await wait("live overlap during overview") { overlap.changedLive && writer.string == kept }
+        overlap.resolve(.apply)
+        try await wait("overlapping edits blocked together") { !overlap.resolving && !overlap.problem.isEmpty }
+        try require(writer.string == kept && guest.string == kept && alice.externalChanges.count == 1,
+                    "Part of a conflicting save was applied")
+        overlap.resolve(.keep)
+        try await wait("ignored outside edit leaves both writers intact") {
+            alice.externalChanges.isEmpty && alice.window?.attachedSheet == nil && alice.synced && bob.synced
+                && (try? String(contentsOf: path, encoding: .utf8)) == kept
+        }
+        output("PASS  Whole outside save after Back, later coauthor text preserved, overlap refused atomically")
     }
 }
 
@@ -1510,6 +1618,7 @@ extension QA {
         let edited = original.replacingOccurrences(of: "a surjective homomorphism", with: "a homomorphism")
         let later = "\nThe kernel of this map is precisely $H$.\n"
         try edited.write(to: path, atomically: true, encoding: .utf8)
+        try await approveOutside(alice)
         try await wait("new external save") {
             writer.string == edited && guest.string == edited && alice.synced && bob.synced
         }
@@ -1746,11 +1855,9 @@ extension QA {
             guest.string == original && writer.string == proposed && guest.reviewDrawing.deletedRects.isEmpty
                 && bob.preview?.document?.page(at: 0)?.string?.contains(title) == true
         }
-        bob.setReviewView(.proposed)
-        try require(
-            guest.string == proposed && guest.reviewDrawing.deletedRects.isEmpty,
-            "Clean view should hide change ink")
+        try require(!bob.showsMarker(row) && onDisk(original), "Hidden suggestion left an active marker")
         bob.setReviewView(.suggestions)
+        try require(bob.showsMarker(row), "Showing suggestions did not restore the review marker")
         try require(
             guest.string == proposed && !guest.reviewDrawing.deletedRects.isEmpty, "Missing inline deletion")
         guest.replace(area, with: "oops")
@@ -2006,6 +2113,33 @@ extension QA {
             bob.reviewRows(mentions).contains { $0.id == currentComment.id }, "Missed a mention on a comment")
         alice.showSuggestion(currentComment)
         alice.setReply("I’d keep it for now.", for: currentComment, branch: alice.liveID)
+        // The reply belongs between the same source paragraphs while someone
+        // else inserts or removes lines above. All positions are editor points.
+        func commentAttached(_ offset: Int) -> Bool {
+            guard let item = alice.currentSuggestion, item.id == currentComment.id,
+                  let mark = alice.displayedRange(item), mark.location == offset else { return false }
+            let line = writer.row(containing: offset)
+            guard line + 1 < writer.starts.count else { return false }
+            let next = writer.starts[line + 1]
+            let card = writer.discussion.rect
+            guard let above = writer.position(next - 1), let below = writer.position(next) else { return false }
+            return !card.isEmpty && card.minY >= above.maxY && card.maxY < below.minY
+                && alice.reviewNotebook.find(item.id, alice.liveID)?.text == "I’d keep it for now."
+        }
+        try await wait("reply below the title") { commentAttached(r.location) }
+        let oldFrame = writer.discussion.rect
+        let insertion = "% A coauthor added two lines here.\n% The comment stays with the title.\n"
+        guest.replace(NSRange(location: 0, length: 0), with: insertion)
+        try await wait("a coauthor moves an open discussion with the passage") {
+            writer.string == insertion + original && commentAttached(r.location + insertion.utf16.count)
+                && writer.discussion.rect.minY > oldFrame.minY + writer.paragraph.minimumLineHeight
+        }
+        guest.replace(NSRange(location: 0, length: insertion.utf16.count), with: "")
+        try await wait("no residual gap after the peer removes the lines") {
+            writer.string == original && onDisk(original) && commentAttached(r.location)
+                && abs(writer.discussion.rect.minY - oldFrame.minY) < 1
+        }
+        output("PASS  An open discussion and unsent reply follow the passage through a coauthor's edits")
         try bob.reviewSuggestion(try pending(bob), .close)
         try await wait("resolved") { alice.openSuggestionsCount == 0 }
         guard let closed = alice.currentSuggestion, closed.state == "closed",
@@ -2141,9 +2275,12 @@ extension QA {
         shot(writer, "Compare")
         try await compactReview(alice, "DarkCompare")
         try alice.reviewSuggestion(alternative, .close)
+        let remaining = try pending(alice)
         try require(
-            alice.currentSuggestion?.replacement == "Translation and cosets" && alice.reviewFilter.kind == .edits,
-            "Review lost the remaining alternative after it left Held")
+            alice.currentSuggestion == nil && alice.reviewFilter.kind == .held
+                && alice.reviewRows(alice.reviewFilter).isEmpty && remaining.replacement == "Translation and cosets"
+                && !alice.held(remaining) && !alice.discussionOpen(remaining.id),
+            "Rejecting an alternative changed the filter, opened another discussion or lost the remaining proposal")
         try await wait("show remaining proposal") {
             bob.excludedSuggestions == 0 && guest.string.contains("Translation and cosets")
                 && guest.string == writer.string
@@ -2291,8 +2428,11 @@ extension QA {
         alice.showSuggestion(mine)
         alice.stepReview(1)
         try require(alice.currentSuggestion?.id == theirs.id, "Next discussion")
+        alice.dismissDiscussion(.thread(mine.id))
         try alice.reviewSuggestion(theirs, .close)
-        try require(alice.currentSuggestion?.id == mine.id, "Reviewer did not advance")
+        try require(
+            alice.currentSuggestion == nil && alice.openDiscussions.isEmpty && alice.activeID == home,
+            "Rejecting a suggestion reopened a different writer’s thread")
         alice.closeReview()
         try await wait("selective rejection") {
             alice.openSuggestionsCount == 1 && bob.openSuggestionsCount == 1
@@ -2306,15 +2446,14 @@ extension QA {
         alice.setReviewView(.original)
         try require(
             !writer.isEditable && writer.string == original, "Original should be read-only while suggesting")
-        alice.setReviewView(.proposed)
-        try require(writer.isEditable && writer.string == prior, "Proposed must allow in-place editing")
+        alice.setReviewView(.suggestions)
+        try require(writer.isEditable && writer.string == prior, "Showing suggestions must restore editing")
         let insert = (prior as NSString).range(of: next)
         writer.replace(NSRange(location: insert.location + 3, length: 0), with: " here")
-        try await wait("revision in clean view") {
+        try await wait("revision after showing suggestions") {
             guest.string == writer.string && writer.string.contains("Fix here") && alice.openSuggestionsCount == 1
         }
         writer.history.undo()
-        alice.setReviewView(.suggestions)
         try await wait("restored original proposal") { writer.string == prior && guest.string == prior }
         guard let other = alice.byPath("sections/counting.tex") else { throw CosetError("Missing second file") }
         alice.select(other.id)
@@ -2342,7 +2481,7 @@ extension QA {
         try require(
             bob.currentSuggestion?.id == mine.id && bob.activeID == bob.masterID, "Return to first discussion")
         bob.closeReview()
-        output("PASS  Review filters, reading order, automatic advance and navigation between source files")
+        output("PASS  Review filters, in-place rejection and explicit navigation between source files")
         writer.history.undo()
         alice.select(home)
         try await wait("only first suggestion remains") {
@@ -2354,7 +2493,7 @@ extension QA {
         try bob.reviewSuggestion(updated, .close)
         try await wait("independent dismissal") { writer.string == original && guest.string == original }
         output(
-            "PASS  Simultaneous authors, selective rejection, clean-view edits and proposed multi-file TeX compilation"
+            "PASS  Simultaneous authors, selective rejection, toggling suggestions and proposed multi-file TeX compilation"
         )
 
         let alternative = "Fix $m$ as a positive integer."
@@ -2468,6 +2607,29 @@ extension QA {
                 && bob.preview?.document?.page(at: 0)?.string?.contains(title) == true
         }
         capture(window, "BranchEditor")
+        try await wait("coauthors listed on other branches", timeout: 15) {
+            alice.writers(on: "").contains("hilbert") && bob.writers(on: draftID).contains("noether")
+                && alice.peers.isEmpty && bob.peers.isEmpty
+        }
+        let switcher = BranchButton()
+        switcher.configure(alice)
+        switcher.rebuild()
+        try require(switcher.item(at: 0)?.title == "proof"
+                    && switcher.itemArray.dropFirst().contains(where: { $0.toolTip == "hilbert" && $0.state == .off })
+                    && switcher.itemTitles.contains("Merge into main…"),
+                    "The switcher lost the active draft, coauthor or destination")
+        let list = NSHostingView(rootView: BranchSection(project: alice, git: alice.git)
+            .padding(10).frame(width: 247).background(Color(nsColor: .windowBackgroundColor)))
+        let preview = NSWindow(contentRect: NSRect(origin: .zero, size: list.fittingSize),
+                               styleMask: .borderless, backing: .buffered, defer: false)
+        preview.contentView = list
+        preview.ignoresMouseEvents = true
+        preview.alphaValue = 0
+        preview.orderBack(nil)
+        try await Task.sleep(for: .milliseconds(200))
+        capture(list, in: list.bounds, "BranchList")
+        preview.orderOut(nil)
+        output("PASS  Switcher and Git sidebar show the other branch's writer without drawing their cursor")
         try require(alice.openSuggestionsCount == 1 && bob.openSuggestionsCount == 0, "Review crossed branches")
         try await commit("An alternative proof")
         let draftReference = "\\label{branch:proof}\\ref{branch:proof}\n"
@@ -2534,7 +2696,7 @@ extension QA {
         output("PASS  Mac live branches, Git overlays, separate undo, PDFs and cursors, and a guest without Git")
         bob.switchBranch(to: draftID)
         try await wait("proof ready for review") { bob.liveID == draftID && bob.synced && !bob.switchingBranch }
-        try await checkBranchSuggestions(alice, bob, writer, guest)
+        try await checkBranchMerges(alice, bob, writer, guest)
     }
 
     @MainActor static func checkCheckout(
@@ -3119,15 +3281,8 @@ extension QA {
 
     @MainActor static func compactReview(_ p: Project, _ name: String) async throws {
         guard let panel = p.suggestionPanel else { throw CosetError("Missing discussion") }
-        let height: CGFloat = p.currentSuggestion.map { p.isContested($0) } == true ? 320 : 300
-        let host = NSHostingView(
-            rootView: VStack(spacing: 0) {
-                ReviewStrip(p: p)
-                Rule()
-                SuggestionDrawer(p: p, panel: panel).frame(height: height).background(Paint.bar)
-            }
-            .frame(width: 300, height: height + 35))
-        host.frame = NSRect(x: 0, y: 0, width: 300, height: height + 35)
+        let host = NSHostingView(rootView: DiscussionPane(p: p, panel: panel).frame(width: 310, height: 480))
+        host.frame = NSRect(x: 0, y: 0, width: 310, height: 480)
         let sample = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
         sample.appearance = NSAppearance(named: .darkAqua)
         sample.setFrameOrigin(NSPoint(x: 100, y: 100))
@@ -3214,7 +3369,7 @@ extension QA {
 }
 
 extension QA {
-    @MainActor static func checkBranchSuggestions(
+    @MainActor static func checkBranchMerges(
         _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView
     ) async throws {
         let path = "sections/counting.tex"
@@ -3240,26 +3395,6 @@ extension QA {
             let range = (view.string as NSString).range(of: old)
             try require(range.location != NSNotFound, "Missing passage \(old)")
             view.replace(range, with: new)
-        }
-        func show(_ snapshot: String? = nil) async throws -> BranchComparison {
-            alice.showLiveBranches()
-            try await wait("branch picker") { window.attachedSheet != nil && alice.unsent == 0 }
-            guard let child = alice.liveBranches.first(where: { $0.id == branch }) else {
-                throw CosetError("Missing child")
-            }
-            if let snapshot {
-                try await Task.sleep(nanoseconds: 300_000_000)
-                if let sheet = window.attachedSheet { capture(sheet, snapshot) }
-            }
-            alice.compareBranch(child)
-            guard let review = alice.branchComparison else { throw CosetError("Comparison did not open") }
-            try await wait("read fork") { !review.loading }
-            try require(review.problem.isEmpty, review.problem)
-            guard let rows = review.files.first(where: { $0.id == id })?.passages, rows.count == 2 else {
-                throw CosetError("Expected the proof and exercise separately in \(review.files.map(\.path))")
-            }
-            review.choose(rows[0])
-            return review
         }
         func shot(_ name: String) async throws {
             try await Task.sleep(nanoseconds: 450_000_000)
@@ -3294,108 +3429,174 @@ extension QA {
         let paper = alice.preview?.reading
         let y = writer.visibleRect.minY
         let approvedPDF = alice.lastPDF
-        let first = try await show("ComparePicker")
-        try require(first.selection?.conflict == false && first.selection?.heading.contains("Lagrange") == true,
-                    "Missing clean proof context \(first.selection?.heading ?? "")")
-        try await shot("CompareClean")
-        first.display(.result)
+        guard let child = alice.liveBranches.first(where: { $0.id == branch }) else {
+            throw CosetError("Missing proof")
+        }
         let proposed = main.replacingOccurrences(of: proof, with: shorter)
-        try await wait("only the proof in the result") { first.result == proposed }
-        try await shot("CompareResult")
+            .replacingOccurrences(of: exercise, with: "Determine whether $aH$")
+        func show() async throws -> BranchMerge {
+            alice.reviewMerge(child, intoCurrent: true)
+            guard let review = alice.branchMerge else { throw CosetError("Merge didn't open") }
+            try await wait("review of both versions", timeout: 20) {
+                window.attachedSheet != nil && !review.loading
+            }
+            try require(review.problem.isEmpty, review.problem)
+            guard let file = review.paper.files.first(where: { $0.id == id }) else {
+                throw CosetError("Missing proof in \(review.paper.files.map(\.path))")
+            }
+            review.choose(file)
+            return review
+        }
+        let comments = (alice.openSuggestionsCount, bob.openSuggestionsCount)
+        alice.showLiveBranches()
+        try await wait("branch picker") { window.attachedSheet != nil && !alice.git.busy }
+        try await shot("MergeBranches")
+        let first = try await show()
+        try require(first.selection?.result?.text == proposed && !first.includeGit,
+            "The review missed edits or selected Git without a request")
+        try await shot("MergeClean")
+        first.display = .result
+        first.togglePDF()
+        try await wait("private merged PDF", timeout: 30) {
+            first.preview.pdf != nil || !first.preview.problem.isEmpty
+        }
+        try require(first.preview.pdf != nil, first.preview.problem)
+        try await wait("SyncTeX location for the changed proof") { first.preview.location?.hit.path == path }
+        func mergePDF(in view: NSView?) -> PaperView? {
+            if let pdf = view as? PaperView { return pdf }
+            for child in view?.subviews ?? [] {
+                if let pdf = mergePDF(in: child) { return pdf }
+            }
+            return nil
+        }
+        func proofPDF(_ review: BranchMerge, _ name: String) throws -> PaperView {
+            guard let hit = review.preview.location?.hit,
+                let pdf = mergePDF(in: window.attachedSheet?.contentView),
+                pdf.displayed == review.preview.pdf,
+                let page = pdf.document?.page(at: hit.page - 1), pdf.visiblePages.contains(page)
+            else { throw CosetError("Missing review PDF view or proof page") }
+            let point = pdf.convert(CGPoint(x: hit.x, y: page.bounds(for: .mediaBox).maxY - hit.y), from: page)
+            let visible = pdf.bounds.intersection(pdf.visibleRect)
+            output("Merge target \(hit.path), line \(hit.line), page \(hit.page), view point \(point), visible \(visible)")
+            try require(hit.page > 1 && visible.contains(point), "The PDF opened away from the changed proof")
+            try captureReading(pdf, name)
+            return pdf
+        }
+        try await Task.sleep(nanoseconds: 450_000_000)
+        _ = try proofPDF(first, "MergePDF")
         first.cancel()
         try await wait("back at the editor") { window.attachedSheet == nil }
         try require(alice.activeID == alice.masterID && writer.selectedRange() == caret
             && abs(writer.visibleRect.minY-y) < 2 && alice.preview?.reading == paper && alice.lastPDF == approvedPDF
-            && alice.liveID.isEmpty && bob.liveID == branch && saved(main), "Looking moved the writer or changed the paper")
+            && alice.liveID.isEmpty && bob.liveID == branch && saved(main),
+            "Preview changed an active draft, caret or PDF")
 
+        let late = "% Written after the review opened\n"
         let review = try await show()
-        review.display(.result)
-        try await wait("selected proof result") { review.result == proposed }
-        bob.switchBranch(to: "")
-        try await wait("second writer on main") { bob.liveID.isEmpty && !bob.switchingBranch && bob.synced }
-        bob.select(id)
-        let prefix = "% An intervening paragraph 🌿\n"
-        guest.replace(NSRange(location: 0, length: 0), with: prefix)
-        try await wait("a shift above the proof") { alice.sources[id] == prefix + main && alice.synced }
-        try require(review.result == proposed && writer.selectedRange() == caret, "Incoming text reset the comparison")
+        review.reverse()
+        try await wait("reverse direction") { !review.loading && review.target == child && review.problem.isEmpty }
+        review.reverse()
+        try await wait("forward direction") { !review.loading && review.target.id.isEmpty && review.problem.isEmpty }
+        // The full integration fixture also has concurrent title-page
+        // insertions. Resolve those before testing an unrelated late edit.
+        for key in review.paper.keys { review.decide(key, .ours) }
+        let kept = review.liveAnswers
+        try await wait("first merge ready") { review.canApply }
+        guest.replace(NSRange(location: 0, length: 0), with: late)
+        try await wait("late incoming source") {
+            bob.synced && alice.synced && alice.status.int("seq") > review.sequence
+        }
         review.submit()
+        try await wait("changed source refused") { !review.submitting && !review.problem.isEmpty }
+        try require(saved(main) && alice.branchMerge === review, "Stale merge leaked into main")
+        review.refresh()
+        try await wait("refreshed source") {
+            !review.loading && review.problem.isEmpty
+                && review.paper.files.first(where: { $0.id == id })?.result?.text == late + proposed
+        }
+        try require(review.liveAnswers == kept, "Unrelated edits dropped a safe resolution")
+        if review.git.available {
+            review.localGit(true)
+            try require(review.showingGit && review.git.fastForward, "Expected committed proof")
+            try await shot("MergeGit")
+            review.localGit(false)
+            try require(!review.showingGit && !review.includeGit, "Could not omit Git")
+            review.localGit(true)
+            review.selectLayer(git: false)
+        }
+        for key in review.paper.keys { review.decide(key, .ours) }
+        try await wait("merge ready") { review.canApply }
         review.submit()
-        try await wait("one normal thread") { !review.submitting }
-        guard let row = alice.currentSuggestion else { throw CosetError("Missing review \(review.problem)") }
-        try await wait("proposed proof in the editor above its discussion") {
-            guard window.attachedSheet == nil, writer.visibleRect.height < 380,
-                let range = alice.displayedRange(row), let start = writer.position(range.location),
-                let deletion = writer.reviewDrawing.deletionRect(row.id) else { return false }
-            return writer.visibleRect.contains(start) && writer.visibleRect.intersects(deletion)
+        try await wait("merged into main", timeout: 18) {
+            window.attachedSheet == nil && alice.synced && bob.synced && saved(late + proposed)
+                && alice.sources[id] == late + proposed
         }
-        let question = "Can we spell out the inverse map here?"
-        try alice.reviewSuggestion(row, .reply, comment: question)
-        try await wait("normal proposal and question", timeout: 20) {
-            alice.openSuggestionsCount == 1 && bob.openSuggestionsCount == 1 && row.tracked
-                && bob.suggestions.first(where: { $0.id == row.id })?.replies.last?.text == question
-                && guest.string == prefix + proposed && saved(prefix + main)
-                && alice.preview?.document?.string?.contains("Left translation") == true
+        try require(bob.liveID == branch && alice.liveID.isEmpty && !guest.string.contains(intro)
+            && alice.openSuggestionsCount == comments.0 && bob.openSuggestionsCount == comments.1,
+            "Merging switched a coauthor or copied a review thread")
+        if review.includeGit {
+            let git = GitRunner(folder: alice.root)
+            let hash = try git.run(["rev-parse", "HEAD"])
+            let staged = try git.run(["diff", "--cached"])
+            let changes = try git.run(["diff", "--", "main.tex"])
+            try require(hash == review.git.from && staged.isEmpty && changes.contains("% on main"),
+                        "The Git fast-forward committed or staged live text")
         }
-        try require(alice.activeID == id && alice.sources[id] == prefix + main, "Proposal wrote approved bytes")
-        // Read the proposed proof beside its ordinary discussion.
-        guard let preview = alice.preview,
-            let statement = preview.document?.findString("Left translation", withOptions: []).first
-        else { throw CosetError("No proposed proof in the live PDF") }
-        preview.go(to: statement)
-        try await Task.sleep(nanoseconds: 250_000_000)
-        try captureReading(alice, "BranchSuggestion")
-        alice.setReviewView(.original)
-        try await wait("approved PDF with pending suggestion", timeout: 18) {
-            alice.preview?.document?.string?.contains("Left translation") == false
-                && writer.string == prefix + main
-        }
-        alice.setReviewView(.suggestions)
-        bob.switchBranch(to: branch)
-        try await wait("keep working on proof") { bob.liveID == branch && !bob.switchingBranch && bob.synced }
-        bob.select(id)
-        try change(guest, "Left translation", "Multiplication on the left")
-        try await wait("later child edits") { bob.synced && bob.unsent == 0 && alice.synced }
-        try require(writer.string == prefix + proposed, "A later edit changed the pending suggestion")
-        bob.switchBranch(to: "")
-        try await wait("reviewers together") { bob.liveID.isEmpty && !bob.switchingBranch && bob.synced }
-        bob.select(id)
-        try alice.reviewSuggestion(row, .accept)
-        try await wait("proof accepted once") { saved(prefix + proposed) && bob.sources[id] == prefix + proposed }
-        let later = "% Independent work\n"
-        guest.replace(NSRange(location: 0, length: 0), with: later)
-        try await wait("coauthor after approval") { writer.string == later + prefix + proposed }
-        writer.history.undo()
-        let restored = later + prefix + main
-        try await wait("one approved undo") { writer.string == restored && guest.string == restored && saved(restored) }
-        alice.returnToWriting()
-        try await wait("back to writing") { alice.activeID == alice.masterID && writer.selectedRange() == caret
-            && alice.reviewView == .original && alice.suggestionPanel == nil }
+        alice.select(id)
+        try change(writer, "Left translation", "Multiplication on the left")
+        try change(guest, "Left translation", "Translation on the left")
+        try await wait("two later versions") { alice.synced && bob.synced }
+        try await Task.sleep(nanoseconds: 350_000_000)
         let conflict = try await show()
-        try change(guest, proof, "Each left coset has the same size as $H$.\nThe result follows by counting.")
-        try await wait("the other writer changed this passage") { alice.sources[id] == guest.string && alice.synced }
+        guard let file = conflict.selection, let part = file.conflicts.first else {
+            throw CosetError("The later versions need an explicit resolution")
+        }
+        try require(!conflict.canApply && part.base.contains("Left translation")
+            && part.theirs.contains("Translation on the left")
+            && part.ours.contains("Multiplication on the left"), "Incorrect merge ancestor")
+        try await shot("MergeConflict")
+        conflict.togglePDF()
+        try await wait("preview of unresolved proof", timeout: 30) {
+            conflict.preview.location?.hit.path == path && mergePDF(in: window.attachedSheet?.contentView)?.displayed != nil
+        }
+        try await Task.sleep(nanoseconds: 350_000_000)
+        let unresolved = try proofPDF(conflict, "MergeConflictPDF")
+        unresolved.magnify(1.15)
+        let scale = unresolved.scaleFactor
+        let joint = part.ours.replacingOccurrences(of: "Multiplication on the left", with: "Left multiplication")
+        conflict.decide(part.id, .draft(joint))
+        try require(!conflict.canApply && conflict.remaining > 0, "Draft approved without confirmation")
+        conflict.decide(part.id, .edit(joint))
+        try await wait("edited preview", timeout: 30) {
+            guard !conflict.preview.building, let pdf = mergePDF(in: window.attachedSheet?.contentView),
+                pdf !== unresolved, pdf.displayed == conflict.preview.pdf else { return false }
+            return pdf.document?.string?.contains("Left multiplication") == true
+        }
+        try await Task.sleep(nanoseconds: 350_000_000)
+        let edited = try proofPDF(conflict, "MergeEditPDF")
+        try require(abs(edited.scaleFactor - scale) < 0.001, "PDF zoom changed while resolving the proof")
+        conflict.togglePDF()
+        try await shot("MergeEdit")
+        let target = writer.string.replacingOccurrences(of: "Multiplication on the left", with: "Left multiplication")
+        try require(file.resolved(conflict.liveAnswers)?.text == target, "Resolution lost clean edits")
+        try await wait("second merge ready") { conflict.canApply }
         conflict.submit()
-        try await wait("refuse stale selection") { !conflict.submitting && !conflict.problem.isEmpty }
-        try require(alice.openSuggestionsCount == 0, "Stale selection was published")
-        conflict.refresh()
-        try await wait("explicit overlap") { !conflict.loading && conflict.selection?.conflict == true }
-        try await shot("CompareConflict")
-        conflict.display(.base)
-        try await shot("CompareOriginal")
-        conflict.submit()
-        try require(!conflict.submitting, "Uninspected conflict could be proposed")
-        conflict.display(.result)
-        try await wait("inspect conflict") { conflict.result?.contains("Multiplication on the left") == true }
-        let kept = guest.string
-        conflict.submit()
-        try await wait("explicit conflict suggestion") { !conflict.submitting }
-        guard let other = alice.currentSuggestion else { throw CosetError("Missing conflict suggestion \(conflict.problem)") }
-        try alice.reviewSuggestion(other, .close)
-        try await wait("rejection keeps main intact") { alice.openSuggestionsCount == 0 && writer.string == kept
-            && bob.sources[id] == kept && saved(kept) && bob.synced }
-        alice.returnToWriting()
+        try await wait("approved resolution") { writer.string == target && saved(target) && alice.synced
+            && window.attachedSheet == nil && bob.synced && guest.string.contains("Translation on the left") }
+        alice.showProjectHistory()
+        try await wait("recorded merge") { alice.timeline?.latestMerge == true && alice.timeline?.comparison != nil }
+        try require(alice.timeline?.selected?.title == "Merged proof" && alice.timeline?.comparingPrevious == true,
+            "The merge is missing its original version")
+        if let sheet = window.attachedSheet { capture(sheet, "MergeHistory") }
+        alice.sheet = nil
+        try await wait("history closed") { window.attachedSheet == nil }
+        bob.switchBranch(to: "")
+        try await wait("second writer chooses main") {
+            !bob.switchingBranch && bob.liveID.isEmpty && bob.synced && bob.sources[id] == target
+        }
         alice.setReviewView(.suggestions)
         alice.select(alice.masterID)
         bob.select(bob.masterID)
-        output("PASS  Private branch comparison, shifted proof, one discussion, approved undo and explicit conflict review")
+        output("PASS  Private merge PDF, review cancellation, stale input, protected discussions and repeated conflict resolution")
     }
 }

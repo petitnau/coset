@@ -34,6 +34,15 @@ pub(crate) enum Origin<'a> {
 }
 
 impl Store {
+    /// The folder worker and the receipt worker have separate WAL connections.
+    /// Reserve the write slot before the first read of a read-modify-write.
+    /// Upgrading a deferred read after another writer starts can fail with
+    /// SQLITE_BUSY immediately, even with a busy timeout. Read-only history
+    /// snapshots remain deferred and do not contend for this slot.
+    pub(crate) fn write_transaction(&self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        rusqlite::Transaction::new_unchecked(&self.0, rusqlite::TransactionBehavior::Immediate)
+    }
+
     pub fn open(home: &Path) -> Result<Self> {
         let c = Connection::open(home.join("replica.sqlite"))?;
         c.busy_timeout(Duration::from_secs(8))?;
@@ -59,10 +68,16 @@ impl Store {
                 event INTEGER UNIQUE NOT NULL REFERENCES events(seq),
                 received INTEGER, uploader TEXT
             );
+            CREATE TABLE IF NOT EXISTS ignored_reviews(position INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS reviews (
                 token TEXT PRIMARY KEY, id TEXT NOT NULL, path TEXT NOT NULL,
                 hash TEXT NOT NULL, recorded INTEGER NOT NULL,
                 UNIQUE(id,path,hash)
+            );
+            -- Private pending files. This is intentionally outside events,
+            -- assets, snapshots, shared_order and all upload queries.
+            CREATE TABLE IF NOT EXISTS external_files (
+                id TEXT PRIMARY KEY, proposal TEXT NOT NULL, data BLOB
             );
             CREATE TABLE IF NOT EXISTS incoming_files (
                 id TEXT PRIMARY KEY, seq INTEGER NOT NULL REFERENCES events(seq)
@@ -102,7 +117,7 @@ impl Store {
     /// writing. Map positions to existing rows without duplicating their data.
     pub(crate) fn shared_through(&self) -> Result<i64> {
         Ok(self.0.query_row(
-            "SELECT coalesce(max(position),0) FROM shared_order",
+            "SELECT max(coalesce((SELECT max(position) FROM shared_order),0),coalesce((SELECT max(position) FROM ignored_reviews),0))",
             [],
             |r| r.get(0),
         )?)
@@ -110,6 +125,7 @@ impl Store {
 
     pub(crate) fn reset_order(&self, epoch: &str) -> Result<()> {
         self.0.execute("DELETE FROM shared_order", [])?;
+        self.0.execute("DELETE FROM ignored_reviews", [])?;
         self.set("shared_epoch", &epoch)?;
         // Give in-flight readers a way to recognize even a same-epoch rebuild.
         self.set("shared_generation", &coset_core::uid())
@@ -161,6 +177,11 @@ impl Store {
             |r| r.get(0),
         )?)
     }
+    pub fn next_review(&self, seq: i64) -> Result<Option<Record>> {
+        Ok(self.0.query_row("SELECT seq,kind,data FROM events WHERE seq>? AND source IS NULL ORDER BY seq LIMIT 1",[seq],
+            |r|Ok(Record{seq:r.get(0)?,kind:r.get(1)?,bytes:r.get(2)?})).optional()?)
+    }
+
     pub fn next(&self, seq: i64, source: &str) -> Result<Option<Record>> {
         Ok(self.0.query_row("SELECT seq,kind,data FROM events WHERE seq>? AND (source IS NULL OR source<>?) ORDER BY seq LIMIT 1", params![seq,source],
             |r|Ok(Record{seq:r.get(0)?,kind:r.get(1)?,bytes:r.get(2)?})).optional()?)
@@ -210,7 +231,7 @@ impl Store {
             bytes.len() <= if kind == ASSET { MAX_ASSET } else { MAX_CHANGE },
             "Record too large"
         );
-        // Metadata describes receipt on this Mac, never an inferred author or
+        // Metadata describes receipt on this computer, never an inferred author or
         // time of composition. Old helpers can continue inserting just events.
         let (source, label) = match origin {
             Origin::Local => (None, "local"),
@@ -218,7 +239,14 @@ impl Store {
             Origin::Remote(epoch) => (Some(epoch), "remote"),
             Origin::Restore(_) => (None, "restore"),
         };
-        let tx = self.0.unchecked_transaction()?;
+        // An external review commits its paper edit, any figure and the
+        // projection handoff in one enclosing transaction.
+        let outer = if self.0.is_autocommit() {
+            Some(self.write_transaction()?)
+        } else {
+            None
+        };
+        let tx = &self.0;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO events(kind,hash,data,source) VALUES(?,?,?,?)",
             params![kind, digest(bytes), bytes, source],
@@ -248,7 +276,9 @@ impl Store {
                 "The proposed save has already been reviewed."
             );
         }
-        tx.commit()?;
+        if let Some(tx) = outer {
+            tx.commit()?;
+        }
         Ok(inserted)
     }
     fn load_checkpoint(&self) -> Result<Option<(i64, Vec<u8>)>> {
@@ -317,7 +347,7 @@ impl Store {
         )?;
         ensure!(
             complete,
-            "The original fork is missing changes on this Mac. Reconnect and finish syncing."
+            "The original fork is missing changes on this computer. Reconnect and finish syncing."
         );
         let mut base = self.replay(
             Replica::new(),
@@ -389,6 +419,61 @@ impl Store {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn receipt_cannot_invalidate_private_review_between_check_and_removal() -> Result<()> {
+        let home = tempdir()?;
+        let folder = Store::open(home.path())?;
+        let network = Store::open(home.path())?;
+        // Simulate the receipt connection trying to write at exactly the
+        // point the folder has verified the candidate but not yet removed it.
+        // No sleeps and no dependence on the scheduler or the relay.
+        network.0.busy_timeout(Duration::ZERO)?;
+        let mut doc = Replica::new();
+        doc.new_text("main.tex", "A")?;
+        let event = doc.snapshot();
+        folder.append(CHANGE, &event, None)?;
+        folder.0.execute(
+            "INSERT INTO external_files(id,proposal,data) VALUES ('old','{}',NULL)",
+            [],
+        )?;
+        let send = || network.map_receipt(1, CHANGE, &digest(&event), None);
+        let tx = folder.write_transaction()?;
+        let private: Option<Vec<u8>> = tx.query_row(
+            "SELECT data FROM external_files WHERE id='old'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(private.is_none());
+        assert_eq!(network.latest()?, 1); // WAL readers can still run.
+        let receipt = send();
+        tx.execute("DELETE FROM external_files WHERE id='old'", [])?;
+        folder.set("projection", &"checked")?;
+        tx.commit()?;
+        let busy = receipt.unwrap_err();
+        assert_eq!(
+            busy.downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        // Production uses the busy timeout to wait. Here retry explicitly
+        // after commit, then check both outcomes without another paper edit.
+        send()?;
+        assert_eq!(folder.shared_through()?, 1);
+        assert_eq!(folder.latest()?, 1);
+        assert_eq!(
+            network.get::<String>("projection")?.as_deref(),
+            Some("checked")
+        );
+        assert_eq!(
+            network
+                .0
+                .query_row("SELECT count(*) FROM external_files", [], |row| row
+                    .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_fork_reuses_only_an_identical_main_prefix() -> Result<()> {

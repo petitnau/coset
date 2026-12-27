@@ -2,22 +2,19 @@
 //! overlay before Git runs, then projects the selected draft without importing
 //! the intermediate checkout. A durable intent blocks ordinary reconciliation
 //! until an interrupted switch has either finished or restored the old draft.
-use super::{
-    local_git::Checkout, mkdir_private, read_checked, read_policy, target, Base, Workspace,
-};
+use super::{local_git::Checkout, read_checked, read_policy, target, Base, Workspace};
 use crate::branches::{Branch, Fork};
 use crate::store::Store;
 use anyhow::{ensure, Context, Result};
 use coset_core::{digest, path_key, Replica};
+use coset_files::{create_new, plain, Prepared, PrivateTempDir};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use tempfile::{NamedTempFile, TempDir};
 
 const INTENT: &str = "live_switch";
 const PENDING: &str = "live_switch_pending";
@@ -54,11 +51,29 @@ impl Workspace {
     /// Giving each draft a separate state path prevents their retry files
     /// from entering the original draft when a newer client takes over.
     pub(crate) fn draft_state(&self) -> PathBuf {
-        if self.store.branch_id().is_empty() {
+        self.branch_state(self.store.branch_id())
+    }
+
+    fn branch_state(&self, id: &str) -> PathBuf {
+        if id.is_empty() {
             self.home.clone()
         } else {
-            self.home.join("Drafts").join(self.store.branch_id())
+            self.home.join("Drafts").join(id)
         }
+    }
+
+    pub(crate) fn check_outbox(&self, id: &str) -> Result<()> {
+        self.store.verify_branch(id)?;
+        let outbox = self.branch_state(id).join("Outbox");
+        if outbox.try_exists()? {
+            for entry in fs::read_dir(outbox)? {
+                ensure!(
+                    entry?.path().extension().is_none_or(|e| e != "pending"),
+                    "Open the draft with pending edits and wait for Coset to save them."
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn switch_pending(&self) -> Result<bool> {
@@ -83,25 +98,18 @@ impl Workspace {
         author: Option<&str>,
     ) -> Result<()> {
         self.check_branch()?;
-        let outbox = self.draft_state().join("Outbox");
-        if outbox.try_exists()? {
-            for entry in fs::read_dir(outbox)? {
-                ensure!(
-                    entry?.path().extension().is_none_or(|e| e != "pending"),
-                    "Open the current draft and wait for Coset to save your pending edits."
-                );
-            }
-        }
+        self.check_outbox(self.store.branch_id())?;
         ensure!(
             !self.doc.missing_dependencies(),
             "Wait for this draft to finish downloading."
         );
         ensure!(
-            !self
-                .store
-                .0
-                .query_row("SELECT EXISTS(SELECT 1 FROM reviews)", [], |r| r
-                    .get::<_, bool>(0))?,
+            self.outside.is_empty()
+                && !self
+                    .store
+                    .0
+                    .query_row("SELECT EXISTS(SELECT 1 FROM reviews)", [], |r| r
+                        .get::<_, bool>(0))?,
             "Review or dismiss pending external saves before switching branches."
         );
         ensure!(
@@ -159,13 +167,10 @@ impl Workspace {
         fork: Option<Fork>,
         doc: &mut Replica,
     ) -> Result<Transition> {
-        let stage = tempfile::Builder::new()
-            .prefix("Switch-")
-            .tempdir_in(&self.home)?;
-        mkdir_private(stage.path())?;
+        let stage = PrivateTempDir::new(&self.home, "Switch-")?;
         let plan = Transition::prepare(self, &stage, branch, fork, doc)?;
         self.check_branch()?;
-        let tx = self.store.0.unchecked_transaction()?;
+        let tx = self.store.write_transaction()?;
         self.store.set("root", &json!({"liveRoot":self.root}))?;
         self.store.set(INTENT, &plan)?;
         self.store.set(PENDING, &true)?;
@@ -234,7 +239,7 @@ impl Workspace {
         };
         // Change the checkout pin, projection and active journal together.
         // A restart sees either the whole previous draft or the new one.
-        let tx = self.store.0.unchecked_transaction()?;
+        let tx = self.store.write_transaction()?;
         if forward {
             self.store
                 .set(&format!("live_projection_{}", plan.from), &self.projected)?;
@@ -300,11 +305,7 @@ fn stage(dir: &Path, bytes: &[u8]) -> Result<String> {
     let hash = digest(bytes);
     let path = dir.join(&hash);
     if !path.try_exists()? {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
+        let mut f = create_new(&path, false)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
@@ -327,7 +328,7 @@ fn disk_hash(root: &Path, path: &str) -> Result<Option<String>> {
         Err(e) => Err(e.into()),
         Ok(m) => {
             ensure!(
-                m.is_file(),
+                plain(&m) && m.is_file(),
                 "Cannot switch over a link or directory at {path}."
             );
             Ok(Some(digest(&read_checked(&file, true)?)))
@@ -354,7 +355,7 @@ fn content(folder: &Workspace, doc: &Replica, file: &coset_core::File) -> Result
 impl Transition {
     fn prepare(
         folder: &Workspace,
-        dir: &TempDir,
+        dir: &PrivateTempDir,
         to: &Branch,
         fork: Option<Fork>,
         doc: &mut Replica,
@@ -501,8 +502,9 @@ impl Transition {
             "Invalid branch recovery folder"
         );
         let path = folder.home.join(&self.directory);
+        let metadata = fs::symlink_metadata(&path)?;
         ensure!(
-            fs::symlink_metadata(&path)?.is_dir(),
+            plain(&metadata) && metadata.is_dir(),
             "Missing branch recovery folder"
         );
         Ok(path)
@@ -553,22 +555,15 @@ impl Transition {
                     digest(&bytes) == *hash,
                     "Cannot verify the saved copy of {path}."
                 );
-                let mut tmp =
-                    NamedTempFile::new_in(destination.parent().context("Missing parent folder")?)?;
-                tmp.write_all(&bytes)?;
-                tmp.as_file_mut().sync_data()?;
-                self.verify_head(folder, step)?;
-                if current.is_some() {
-                    let mode = fs::symlink_metadata(&destination)?.permissions().mode() & 0o777;
-                    tmp.as_file_mut()
-                        .set_permissions(fs::Permissions::from_mode(mode))?;
-                    ensure!(
-                        disk_hash(&folder.root, path)? == current,
-                        "{path} changed during the switch."
-                    );
-                    tmp.persist(destination)?;
+                let tmp = Prepared::new(&destination, &bytes)?;
+                let destination = target(&folder.root, path, false)?;
+                if let Some(prior) = current {
+                    tmp.replace(&destination, &prior, true, || {
+                        self.verify_head(folder, step)
+                    })?;
                 } else {
-                    tmp.persist_noclobber(destination)?;
+                    self.verify_head(folder, step)?;
+                    tmp.create(&destination)?;
                 }
             } else {
                 self.verify_head(folder, step)?;
@@ -586,15 +581,12 @@ impl Transition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-    use tempfile::tempdir;
+    fn tempdir() -> Result<PrivateTempDir> {
+        PrivateTempDir::new(&std::env::temp_dir(), "coset-test-")
+    }
 
-    fn git(folder: &Path, args: &[&str]) -> Result<()> {
-        let out = Command::new("/usr/bin/git")
-            .current_dir(folder)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
+    fn git(folder: &Path, args: &[&str]) -> Result<String> {
+        let out = crate::disk::local_git::command(folder)?
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([
@@ -614,6 +606,67 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        Ok(String::from_utf8(out.stdout)?.trim_end().to_owned())
+    }
+
+    #[test]
+    fn two_parent_git_merge_keeps_live_edits_off_the_index() -> Result<()> {
+        use crate::merge;
+        let root = PrivateTempDir::new(&std::env::temp_dir(), "Coset paper -")?;
+        let home = tempdir()?;
+        let folder = root.path();
+        let name = "chapters/étude.tex";
+        let path = folder.join(name);
+        fs::create_dir(folder.join("chapters"))?;
+        fs::write(&path, "A\none\nB\ntwo\nC\n")?;
+        git(folder, &["init", "-b", "trunk"])?;
+        git(folder, &["config", "user.name", "Test Writer"])?;
+        git(folder, &["config", "user.email", "test@example.invalid"])?;
+        git(folder, &["add", "--", name])?;
+        git(folder, &["commit", "-m", "Initial"])?;
+        let mut work = Workspace::open(folder, home.path())?;
+        work.reconcile()?;
+        let save = |work: &mut Workspace, text: &str| -> Result<()> {
+            fs::write(&path, text)?;
+            work.reconcile_approved(&BTreeMap::from([(name.into(), digest(text.as_bytes()))]))
+        };
+        work.switch_live("", Some("proof"), None)?;
+        let proof = work.store.branch_id().to_owned();
+        save(&mut work, "A\nproof\nB\ntwo\nC\n")?;
+        git(folder, &["commit", "-am", "Proof"])?;
+        let source = git(folder, &["rev-parse", "HEAD"])?;
+        save(&mut work, "A\nproof draft\nB\ntwo\nC\n")?;
+        work.switch_live("", None, None)?;
+        save(&mut work, "A\none\nB\nmain\nC\n")?;
+        git(folder, &["commit", "-am", "Main"])?;
+        let target = git(folder, &["rev-parse", "HEAD"])?;
+        let read = |command| {
+            merge::Request::parse(&work, &command)?.read(
+                &home.path().join("replica.sqlite"),
+                "",
+                &work.policy,
+            )
+        };
+        let preview = read(json!({"op":"previewMerge", "from":proof, "to":""}))?;
+        assert_eq!(preview["git"]["mode"], "merge");
+        let plan = read(json!({"op":"mergeBranches", "from":proof, "to":"",
+            "token":preview["token"],"gitToken":preview["git"]["token"],
+            "resolutions":{}, "gitResolutions":{}}))?;
+        let lock = merge::lock(&work, &plan)?.context("Missing Git index lock")?;
+        let data = coset_core::decode(plan["data"].as_str().unwrap())?;
+        work.receive(crate::store::CHANGE, &data, None)?;
+        lock.finish()?;
+        work.reconcile()?;
+        assert_eq!(
+            git(folder, &["log", "-1", "--format=%P"])?,
+            format!("{target} {source}")
+        );
+        assert_eq!(
+            git(folder, &["show", &format!(":{name}")])?,
+            "A\nproof\nB\nmain\nC"
+        );
+        assert_eq!(fs::read_to_string(path)?, "A\nproof draft\nB\nmain\nC\n");
+        assert!(!folder.join(".git/index.lock").try_exists()?);
         Ok(())
     }
 
@@ -633,15 +686,24 @@ mod tests {
             let mut work = Workspace::open(folder, home.path())?;
             work.reconcile()?;
             fs::write(&path, "Live on main.")?;
-            work.reconcile()?;
+            work.reconcile_approved(&BTreeMap::from([(
+                "main.tex".into(),
+                digest(b"Live on main."),
+            )]))?;
             work.switch_live("", Some("proof"), None)?;
             let proof = work.store.branch_id().to_string();
             fs::write(&path, "Committed on proof.")?;
             fs::write(&second, "Appendix on proof.")?;
-            work.reconcile()?;
+            work.reconcile_approved(&BTreeMap::from([
+                ("main.tex".into(), digest(b"Committed on proof.")),
+                ("appendix.tex".into(), digest(b"Appendix on proof.")),
+            ]))?;
             git(folder, &["commit", "-am", "Proof"])?;
             fs::write(&path, "Live on proof.")?;
-            work.reconcile()?;
+            work.reconcile_approved(&BTreeMap::from([(
+                "main.tex".into(),
+                digest(b"Live on proof."),
+            )]))?;
             let count = work.store.latest()?;
             let mut target = work.document_for("")?;
             let plan = work.begin_switch(&work.store.branches()?[0], None, &mut target)?;

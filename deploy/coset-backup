@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -38,17 +39,39 @@ def inspect(db):
             "Expected a Coset relay backup with accounts")
     require(not db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger'").fetchone(),
             "Unexpected triggers in relay database")
-    require(not db.execute("""
+    # A new shared paper remains private to its owner until the complete
+    # initial history has arrived. It can legitimately have zero records.
+    waiting = "NOT EXISTS (SELECT 1 FROM initial_upload i WHERE i.room=p.room)" if "initial_upload" in tables else "1"
+    require(not db.execute(f"""
         SELECT 1 FROM projects p WHERE
         NOT EXISTS (SELECT 1 FROM members m WHERE m.room=p.room
                     AND m.username=p.owner AND m.access_hash IS NOT NULL)
-        OR NOT EXISTS (SELECT 1 FROM frames f WHERE f.room=p.room) LIMIT 1
+        OR ({waiting} AND NOT EXISTS (SELECT 1 FROM frames f WHERE f.room=p.room)) LIMIT 1
         """).fetchone(), "A project has no active owner or initial record")
     require(not db.execute("""
         SELECT 1 FROM frames f JOIN projects p ON p.room=f.room WHERE
-        length(f.data)<73 OR substr(f.data,1,1) NOT IN (X'01',X'02')
+        length(f.data)<73 OR substr(f.data,1,1) NOT IN (X'01',X'02',X'04',X'05')
         OR substr(f.data,2,32)<>f.tag LIMIT 1
         """).fetchone(), "Unexpected project record")
+    if "initial_upload" in tables:
+        require(not db.execute("""
+            SELECT 1 FROM initial_upload i WHERE typeof(i.expected)<>'integer' OR i.expected NOT BETWEEN 1 AND 100000000
+            OR i.expected <= (SELECT count(*) FROM frames f WHERE f.room=i.room)
+            OR (SELECT count(*) FROM members m WHERE m.room=i.room)<>1 LIMIT 1
+            """).fetchone(), "Invalid initial upload")
+    if "member_options" in tables:
+        require(not db.execute("""
+            SELECT 1 FROM member_options o JOIN projects p USING(room) JOIN members m USING(room,username)
+            WHERE o.archived NOT IN (0,1) OR o.reviewer NOT IN (0,1)
+            OR (o.reviewer=1 AND (o.username=p.owner OR (m.access_hash IS NOT NULL AND
+                NOT EXISTS (SELECT 1 FROM review_rooms r WHERE r.room=o.room)))) LIMIT 1
+            """).fetchone(), "Invalid reviewer permissions")
+    if "review_rooms" in tables:
+        require(not db.execute("""
+            SELECT 1 FROM frames f WHERE substr(f.data,1,1) IN (X'04',X'05') AND
+                (NOT EXISTS (SELECT 1 FROM review_rooms r WHERE r.room=f.room)
+                OR NOT EXISTS (SELECT 1 FROM frame_info i WHERE i.seq=f.seq)) LIMIT 1
+            """).fetchone(), "Missing reviewer receipt")
     return {table: db.execute("SELECT count(*) FROM " + table).fetchone()[0]
             for table in ["projects", "frames", "accounts", "members", "activations"]}
 
@@ -66,6 +89,74 @@ def publish(path, output):
         os.close(directory)
 
 
+# A second stream keeps access records independent of paper snapshots.
+# Deliberately omit titles, history, activation keys and pending requests.
+# Keep the deployed extension schemas for upgrades from older paper backups.
+EXTENSIONS = ("member_options", "review_rooms", "account_holds", "device_accounts",
+              "devices", "device_operations", "device_grants", "device_approvals")
+
+
+def inspect_access(db):
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("PRAGMA foreign_keys=ON")
+    require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "Access integrity check failed")
+    require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "Inconsistent access records")
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    require(tables == {"coset_authority", "accounts", "projects", "members", *EXTENSIONS} and
+            not db.execute("SELECT 1 FROM sqlite_schema WHERE type IN ('trigger','view')").fetchone(),
+            "Expected a separate access export")
+    require(db.execute("SELECT version FROM coset_authority").fetchall() == [(1,)],
+            "Unsupported access export")
+    require(not db.execute("SELECT 1 FROM device_approvals").fetchone(), "Unexpected setup permissions")
+    require(not db.execute("""
+        SELECT 1 FROM projects p WHERE NOT EXISTS (
+            SELECT 1 FROM members m WHERE m.room=p.room AND m.username=p.owner)
+        """).fetchone(), "Missing project owner")
+    return {table: db.execute("SELECT count(*) FROM " + table).fetchone()[0]
+            for table in ("accounts", "projects", "members", "devices")}
+
+
+def copy_access(source, target):
+    # All reads share the same WAL snapshot. Only the extension schemas and
+    # these selected columns cross into the new database.
+    source.execute("PRAGMA trusted_schema=OFF")
+    source.execute("BEGIN")
+    try:
+        ddl = dict(source.execute("SELECT name,sql FROM sqlite_schema WHERE type='table'"))
+        require(set(EXTENSIONS) <= set(ddl), "Use a device-aware 1.0 relay for access exports")
+        target.executescript("""
+            PRAGMA foreign_keys=ON;
+            PRAGMA trusted_schema=OFF;
+            CREATE TABLE coset_authority(version INTEGER NOT NULL);
+            INSERT INTO coset_authority VALUES(1);
+            CREATE TABLE accounts(username TEXT PRIMARY KEY,verifier TEXT NOT NULL,
+                public_key TEXT NOT NULL,created INTEGER NOT NULL);
+            CREATE TABLE projects(room TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES accounts(username));
+            CREATE TABLE members(room TEXT NOT NULL REFERENCES projects(room),
+                username TEXT NOT NULL REFERENCES accounts(username),sealed TEXT NOT NULL,access_hash TEXT NOT NULL,
+                PRIMARY KEY(room,username));
+        """)
+
+        def copy(table, sql):
+            rows = source.execute(sql)
+            target.executemany(f"INSERT INTO {table} VALUES(" + ",".join("?" for _ in rows.description) + ")", rows)
+
+        with target:
+            copy("accounts", "SELECT username,verifier,public_key,created FROM accounts")
+            copy("projects", "SELECT room,owner FROM projects")
+            copy("members", "SELECT room,username,sealed,access_hash FROM members WHERE access_hash IS NOT NULL")
+            for table in EXTENSIONS:
+                target.execute(ddl[table])
+                if table == "member_options":
+                    copy(table, """SELECT o.* FROM member_options o JOIN members m USING(room,username)
+                                   WHERE m.access_hash IS NOT NULL""")
+                elif table != "device_approvals":
+                    copy(table, "SELECT * FROM " + table)
+    finally:
+        source.rollback()
+    return inspect_access(target)
+
+
 def save(args):
     store = args.store.resolve(strict=True)
     require(store.is_file(), "Expected an existing relay database")
@@ -76,12 +167,24 @@ def save(args):
         encrypted = Path(staging) / "snapshot.gpg"
         with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as source, \
                 closing(sqlite3.connect(snapshot)) as target:
-            source.backup(target, pages=256)
-            target.execute("PRAGMA journal_mode=DELETE")
-            counts = inspect(target)
+            if args.access_only:
+                counts = copy_access(source, target)
+            else:
+                source.backup(target, pages=256)
+                target.execute("PRAGMA journal_mode=DELETE")
+                counts = inspect(target)
+        # Pin the operator-approved public certificate on a private copy.
+        # The exact checked bytes are passed to GnuPG, even during key changes.
+        recipient = Path(local) / "recipient.gpg"
+        key = args.recipient.read_bytes()
+        require(0 < len(key) <= 1024 * 1024, "Expected a public backup certificate")
+        if args.recipient_sha256:
+            require(hashlib.sha256(key).hexdigest() == args.recipient_sha256.lower(),
+                    "The backup recipient differs from the approved public certificate")
+        recipient.write_bytes(key)
         # No private key, passphrase or default user keyring is used on the host.
         subprocess.run(GPG + ["--homedir", local, "--no-autostart", "--recipient-file",
-                              str(args.recipient.resolve(strict=True)), "--output", str(encrypted),
+                              str(recipient), "--output", str(encrypted),
                               "--encrypt", str(snapshot)], check=True)
         require(encrypted.stat().st_size > 0, "Empty archive")
         counts["sha256"] = checksum(encrypted)
@@ -98,26 +201,131 @@ def approved_members(db):
     return result
 
 
-def reconcile(db, args):
+def reconcile_projects(db, auth, schemas, old_tables, args):
+    """Keep archived content separate from present-day project authority."""
     accepted = approved_members(db)
-    owners = dict(db.execute("SELECT room,owner FROM projects"))
+    archived = dict(db.execute("SELECT room,owner FROM projects"))
+    current = dict(auth.execute("SELECT room,owner FROM projects"))
+    owners = {room: owner for room, owner in current.items() if room in archived}
+    extra = len(current) - len(owners)
+    if extra:
+        print(f"The access database contains {extra} newer project(s) outside this archive. "
+              "Preserve these separately before installing a restored database.", file=sys.stderr)
     if args.owners_only:
+        require(set(archived) == set(owners), "Review deleted projects explicitly with --approved")
         allowed = {room: [user] for room, user in owners.items()}
     else:
         allowed = json.loads(args.approved.read_text(encoding="utf-8"))
-    require(isinstance(allowed, dict) and set(allowed) == set(owners),
-            "Review the access list for every project")
-    for room, users in allowed.items():
+    require(isinstance(allowed, dict) and set(allowed) == set(archived), "Review every project in the archive")
+    omitted = {"projects": 0, "frames": 0}
+    for room, users in list(allowed.items()):
+        if room not in owners:
+            require(users == [], "List each confirmed deletion with an empty membership list")
+            if "frame_info" in old_tables:
+                db.execute("DELETE FROM frame_info WHERE seq IN (SELECT seq FROM frames WHERE room=?)", (room,))
+            omitted["frames"] += db.execute("DELETE FROM frames WHERE room=?", (room,)).rowcount
+            db.execute("DELETE FROM members WHERE room=?", (room,))
+            omitted["projects"] += db.execute("DELETE FROM projects WHERE room=?", (room,)).rowcount
+            db.execute("DELETE FROM rooms WHERE room=?", (room,))
+            del allowed[room]
+            continue
         require(isinstance(users, list) and all(isinstance(u, str) for u in users)
-                and owners[room] in users and set(users) <= set(accepted[room]),
-                "Only accepted members may be retained and each owner must be included")
+                and len(set(users)) == len(users) and owners[room] in users and set(users) <= set(accepted[room]),
+                "Only accepted members may be retained and each current owner must be included")
+        db.executemany("DELETE FROM members WHERE room=? AND username=?",
+                       [(room, u) for u in accepted[room] if u not in users])
+        db.execute("UPDATE projects SET owner=? WHERE room=?", (owners[room], room))
+    if "owner_offers" in old_tables:
+        db.execute("DELETE FROM owner_offers")
+    if "member_options" in old_tables:
+        require({"member_options", "review_rooms"} <= set(schemas), "Current reviewer permissions are required")
+        db.execute("DELETE FROM member_options")
+    if "member_options" in schemas:
+        for table in ("member_options", "review_rooms"):
+            if table not in old_tables:
+                db.execute(schemas[table])
+        for room, in auth.execute("SELECT room FROM review_rooms"):
+            if room in allowed:
+                db.execute("INSERT OR IGNORE INTO review_rooms VALUES(?)", (room,))
+        for room, name, archived_flag, reviewer in auth.execute(
+                "SELECT room, username, archived, reviewer FROM member_options"):
+            if name in allowed.get(room, []):
+                db.execute("INSERT INTO member_options VALUES(?,?,?,?)", (room, name, archived_flag, reviewer))
+    return allowed, omitted, {room for room in owners if owners[room] != archived[room]}
+
+
+def reconcile_devices(db, args):
+    """Content can go back in time. Login and device authority must not.
+
+    The operator supplies a separately retained, current source of truth
+    with writes stopped. Never guess current credentials from the archive.
+    """
+    tables = ["account_holds", "device_accounts", "devices", "device_operations",
+              "device_grants", "device_approvals"]
+    with closing(sqlite3.connect(args.current_access.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as auth:
+        auth.execute("PRAGMA trusted_schema=OFF")
+        auth.execute("BEGIN")
+        schemas = dict(auth.execute("SELECT name,sql FROM sqlite_master WHERE type='table'"))
+        require(set(tables) <= set(schemas), "Current device authorization records are required")
+        require(not auth.execute("PRAGMA foreign_key_check").fetchone(), "Inconsistent device records")
+        old_tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        accounts = {r[0]: r for r in auth.execute("SELECT username,verifier,public_key,created FROM accounts")}
+        archived = dict(db.execute("SELECT username,public_key FROM accounts"))
+        require(all(name in accounts and accounts[name][2] == key for name, key in archived.items()),
+                "Missing account or changed account identity. Resolve before restoring")
+        # Refuse known rollbacks even if the wrong file was supplied.
+        for table, columns in [("device_operations", "username,operation,request_hash"),
+                               ("device_accounts", "username,recovery_hash"), ("account_holds", "username")]:
+            if table in old_tables:
+                query = f"SELECT {columns} FROM {table}"
+                require(set(db.execute(query)) <= set(auth.execute(query)), "Authorization records are older than the archive")
+        if "devices" in old_tables:
+            removed = "SELECT username,device FROM devices WHERE removed IS NOT NULL"
+            require(set(db.execute(removed)) <= set(auth.execute(removed)), "A removed computer would be restored")
+        for table in reversed(tables):
+            if table in old_tables:
+                db.execute("DELETE FROM " + table)
+        for table in tables:
+            if table not in old_tables:
+                # Only the operator's current database supplies device schema,
+                # including when the paper archive predates this feature.
+                db.execute(schemas[table])
+        for name, row in accounts.items():
+            if name in archived:
+                db.execute("UPDATE accounts SET verifier=? WHERE username=?", (row[1], name))
+            else:
+                db.execute("INSERT INTO accounts VALUES(?,?,?,?)", row)
+        allowed, omitted, transferred = reconcile_projects(db, auth, schemas, old_tables, args)
+        current = {(room, user): (sealed, grant) for room, user, sealed, grant in auth.execute(
+            "SELECT room,username,sealed,access_hash FROM members WHERE access_hash IS NOT NULL")}
+        retained = set()
+        for room, user, sealed in db.execute("SELECT room,username,sealed FROM members").fetchall():
+            key = (room, user)
+            require(key in current and (current[key][0] == sealed or room in transferred),
+                    "A retained membership is missing or changed. Review access again")
+            retained.add(key)
+            db.execute("UPDATE members SET sealed=?,access_hash=? WHERE room=? AND username=?", (*current[key], room, user))
+        for table in tables:
+            if table == "device_approvals":
+                continue  # never import a setup grant, even one issued after the backup
+            for row in auth.execute("SELECT * FROM " + table):
+                if table == "device_grants" and (row[2], row[0]) not in retained:
+                    continue
+                db.execute("INSERT INTO " + table + " VALUES(" + ",".join("?" for _ in row) + ")", row)
+        require(not db.execute("PRAGMA foreign_key_check").fetchone(), "Invalid restored device permissions")
+        require(not db.execute("""SELECT 1 FROM device_accounts d JOIN accounts a USING(username)
+            LEFT JOIN members m USING(username) WHERE a.verifier!='!device/'||d.username
+            OR (m.access_hash IS NOT NULL AND m.access_hash!='!device') LIMIT 1""").fetchone(),
+            "Legacy credentials cannot be restored for device accounts")
+        return allowed, omitted
+
+
+def reconcile(db, args):
     with db:
         # Never revive one-use codes or outstanding invitations from a snapshot.
         db.execute("DELETE FROM activations")
         db.execute("DELETE FROM members WHERE access_hash IS NULL")
-        for room, users in accepted.items():
-            db.executemany("DELETE FROM members WHERE room=? AND username=?",
-                           [(room, u) for u in users if u not in allowed[room]])
+        allowed, omitted = reconcile_devices(db, args)
         # Previously acknowledged positions can be reused after a rollback.
         # A distinct epoch forces readers to replay and offer surviving changes.
         rooms = db.execute("SELECT room FROM rooms").fetchall()
@@ -126,26 +334,50 @@ def reconcile(db, args):
     db.execute("VACUUM")
     require({k: sorted(v) for k, v in allowed.items()} == approved_members(db),
             "Access reconciliation failed")
+    return omitted
+
+
+def unpack(archive, expected, target):
+    # Check and decrypt the very same private bytes, even on a mounted vault.
+    staged = target.with_suffix(".gpg")
+    with archive.open("rb") as source, staged.open("xb") as out:
+        shutil.copyfileobj(source, out, length=1024 * 1024)
+    require(checksum(staged) == expected.lower(), "Archive checksum mismatch")
+    subprocess.run(GPG + ["--output", str(target), "--decrypt", str(staged)], check=True)
+    staged.unlink()
 
 
 def read_archive(args):
-    require(checksum(args.archive) == args.sha256.lower(), "Archive checksum mismatch")
     parent = args.output.parent if args.command == "prepare" else None
     with tempfile.TemporaryDirectory(dir=parent) as work:
         candidate = Path(work) / "restore.sqlite"
-        subprocess.run(GPG + ["--output", str(candidate), "--decrypt",
-                              str(args.archive.resolve(strict=True))], check=True)
+        unpack(args.archive, args.sha256, candidate)
+        if args.command == "prepare":
+            if args.current_access_archive:
+                require(args.access_sha256 and args.access_sha256.lower() != args.sha256.lower(),
+                        "Provide the independent receipt for the current access export")
+                args.current_access = Path(work) / "authority.sqlite"
+                unpack(args.current_access_archive, args.access_sha256, args.current_access)
+                with closing(sqlite3.connect(args.current_access)) as auth:
+                    inspect_access(auth)
+            else:
+                require(not args.access_sha256, "Access receipt requires an encrypted access export")
         with closing(sqlite3.connect(candidate)) as db:
+            if args.command == "verify" and args.access_only:
+                require(not args.list_members, "Review membership using the paper archive")
+                print(json.dumps(inspect_access(db)))
+                return
             counts = inspect(db)
             if args.command == "verify":
                 print(json.dumps(approved_members(db) if args.list_members else counts))
                 return
             db.execute("PRAGMA journal_mode=DELETE")
             db.execute("PRAGMA secure_delete=ON")
-            reconcile(db, args)
+            omitted = reconcile(db, args)
             after = inspect(db)
-            for name in ("accounts", "projects", "frames"):
-                require(counts[name] == after[name], "Snapshot contents changed unexpectedly")
+            require(counts["accounts"] <= after["accounts"], "Missing account identities")
+            for name in ("projects", "frames"):
+                require(counts[name] == after[name] + omitted[name], "Snapshot contents changed unexpectedly")
         for suffix in ("-wal", "-shm", "-journal"):
             require(not os.path.lexists(str(args.output) + suffix), "SQLite sidecar at destination")
         publish(candidate, args.output)
@@ -159,11 +391,20 @@ def main():
     snapshot = commands.add_parser("save", help="Snapshot the live relay and encrypt with a public key")
     snapshot.add_argument("--store", type=Path, required=True)
     snapshot.add_argument("--recipient", type=Path, required=True, help="Exported GnuPG public key")
+    snapshot.add_argument("--recipient-sha256", help="Approved digest of the exported public certificate")
     snapshot.add_argument("--output", type=Path, required=True)
     verify = commands.add_parser("verify", help="Validate a trusted archive off-host")
     verify.add_argument("--list-members", action="store_true", help="Print private accepted memberships as JSON")
     prepare = commands.add_parser("prepare", help="Stage an offline candidate with new project generations")
     prepare.add_argument("--output", type=Path, required=True)
+    for parser in (snapshot, verify):
+        parser.add_argument("--access-only", action="store_true", help="Separate access records without papers")
+    authority = prepare.add_mutually_exclusive_group(required=True)
+    authority.add_argument("--current-access", type=Path,
+                           help="Trusted current authorization database with writes stopped")
+    authority.add_argument("--current-access-archive", type=Path,
+                           help="Independent encrypted access export confirmed current with writes stopped")
+    prepare.add_argument("--access-sha256", help="Independently recorded digest of the current access export")
     access = prepare.add_mutually_exclusive_group(required=True)
     access.add_argument("--approved", type=Path, help="Reviewed JSON membership list, including owners")
     access.add_argument("--owners-only", action="store_true", help="Remove all guest access")

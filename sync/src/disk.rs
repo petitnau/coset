@@ -3,41 +3,27 @@
 use crate::store::{Origin, Store, ASSET, CHANGE, MAX_ASSET};
 use anyhow::{bail, ensure, Context, Result};
 use coset_core::paths::{file_type, Policy};
-use coset_core::{check_path, digest, path_key, variant, Replica, Version};
+use coset_core::{digest, path_key, variant, Replica, Version};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 mod checkout;
+mod external;
 mod live;
-mod local_git;
+pub(crate) mod local_git;
 mod review;
 
-const TEXT_LIMIT: usize = 4 * 1024 * 1024;
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Stamp {
-    device: u64,
-    inode: u64,
-    nanoseconds: i64,
-    seconds: i64,
-    size: u64,
-}
-impl Stamp {
-    fn new(m: &fs::Metadata) -> Self {
-        Self {
-            device: m.dev(),
-            inode: m.ino(),
-            nanoseconds: m.ctime_nsec(),
-            seconds: m.ctime(),
-            size: m.len(),
-        }
-    }
-}
+pub(crate) use coset_files::target;
+use coset_files::{
+    check_path, plain, read_checked, read_policy, relative_path, Prepared, Stamp, TEXT_LIMIT,
+};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Base {
     path: String,
@@ -64,53 +50,10 @@ struct Intent {
     previous: Option<Base>,
 }
 
-fn read_policy(root: &Path) -> Result<Policy> {
-    let f = root.join(".cosetignore");
-    let rules = match fs::symlink_metadata(&f) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-        Ok(meta) => {
-            ensure!(
-                meta.is_file() && meta.len() <= 65_536,
-                "Use a regular .cosetignore file of at most 64 KiB"
-            );
-            String::from_utf8(read_checked(&f, false)?)?
-        }
-    };
-    Policy::parse(&rules).context("Check .cosetignore")
-}
+#[cfg(windows)]
+pub use coset_files::private_directory as mkdir_private;
 
-fn read_checked(path: &Path, asset: bool) -> Result<Vec<u8>> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let m = f.metadata()?;
-    ensure!(
-        m.is_file() && m.nlink() == 1,
-        "Expected a regular, unlinked file"
-    );
-    let limit = if asset { MAX_ASSET } else { TEXT_LIMIT };
-    let mut bytes = Vec::new();
-    ensure!(
-        m.len() <= limit as u64,
-        "File exceeds the {} MiB limit",
-        limit >> 20
-    );
-    f.take((limit + 1) as u64).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= limit,
-        "File exceeds the {} MiB limit",
-        limit >> 20
-    );
-    if !asset {
-        ensure!(
-            std::str::from_utf8(&bytes).is_ok() && !bytes.contains(&0),
-            "Expected UTF-8 source"
-        )
-    }
-    Ok(bytes)
-}
+#[cfg(unix)]
 pub fn mkdir_private(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     let m = fs::symlink_metadata(dir)?;
@@ -121,25 +64,60 @@ pub fn mkdir_private(dir: &Path) -> Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
-pub(crate) fn target(root: &Path, path: &str, create: bool) -> Result<PathBuf> {
-    check_path(path)?;
-    let mut parent = root.to_path_buf();
-    let mut parts = path.split('/').peekable();
-    while let Some(p) = parts.next() {
-        parent.push(p);
-        if parts.peek().is_none() {
-            break;
-        }
-        if create && !parent.try_exists()? {
-            fs::create_dir(&parent)?
-        }
-        let meta = fs::symlink_metadata(&parent)?;
-        ensure!(
-            meta.is_dir(),
-            "Cannot traverse non-directory or symlink: {path}"
-        );
+// Inodes can be reassigned immediately when a directory is removed. Pin
+// creation time where supported, in addition to the portable device/inode
+// pair. Never use mtime or ctime: both change when a paper is edited.
+#[derive(Clone, Copy)]
+struct RootIdentity {
+    location: (u64, u64),
+    birth: Option<(u64, u32)>,
+}
+impl RootIdentity {
+    fn read(path: &Path) -> Result<Self> {
+        let meta = path.symlink_metadata()?;
+        let birth = meta
+            .created()
+            .ok()
+            .and_then(|date| date.duration_since(std::time::UNIX_EPOCH).ok())
+            .filter(|t| !t.is_zero())
+            .map(|t| (t.as_secs(), t.subsec_nanos()));
+        Ok(Self {
+            location: coset_files::folder_id(path)?,
+            birth,
+        })
     }
-    Ok(parent)
+    fn matches(&self, current: Self) -> bool {
+        self.location == current.location && (self.birth.is_none() || self.birth == current.birth)
+    }
+    fn stored(store: &Store) -> Result<Option<Self>> {
+        let Some(location) = store.get("root_id")? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            location,
+            birth: store.get("root_created")?,
+        }))
+    }
+    fn pin(store: &Store, path: &Path) -> Result<Self> {
+        let current = Self::read(path)?;
+        let prior = Self::stored(store)?;
+        if let Some(old) = prior {
+            ensure!(old.matches(current),"Folder identity changed. Choose a new folder to avoid overwriting a different project.");
+        } else {
+            store.set("root_id", &current.location)?;
+        }
+        // Keep the original root_id format readable by prior helpers.
+        if let Some(birth) = current.birth {
+            if prior.and_then(|id| id.birth).is_none() {
+                store.set("root_created", &birth)?;
+            }
+        }
+        Ok(current)
+    }
+}
+pub(crate) fn same_root(store: &Store, path: &Path) -> Result<bool> {
+    let current = RootIdentity::read(path)?;
+    Ok(RootIdentity::stored(store)?.is_some_and(|id| id.matches(current)))
 }
 
 pub struct Workspace {
@@ -148,30 +126,55 @@ pub struct Workspace {
     pub store: Store,
     pub doc: Replica,
     projected: BTreeMap<String, Base>,
-    root_id: (u64, u64),
+    outside: BTreeMap<String, external::Pending>,
+    cached_assets: HashMap<String, Stamp>,
+    bootstrap: bool,
+    root_id: RootIdentity,
     policy: Policy,
     pub warnings: Vec<String>,
 }
 
+pub(crate) fn finish_move(store: &Store, root: &Path) -> Result<()> {
+    if store.get::<PathBuf>("moving_to")?.as_deref() != Some(root) {
+        return Ok(());
+    }
+    ensure!(same_root(store, root)?, "The moved folder changed.");
+    let mut pinned: Value = store.get("root")?.context("Missing project location.")?;
+    if pinned.is_string() {
+        pinned = serde_json::json!(root)
+    } else if pinned["liveRoot"].is_string() {
+        pinned["liveRoot"] = serde_json::json!(root)
+    } else if pinned["reviewRoot"].is_string() {
+        pinned["reviewRoot"] = serde_json::json!(root)
+    } else {
+        bail!("Unknown replica format.")
+    }
+    let tx = store.write_transaction()?;
+    store.set("root", &pinned)?;
+    store.delete("moving_to")?;
+    tx.commit()?;
+    Ok(())
+}
+
 impl Workspace {
     pub fn open(root: &Path, home: &Path) -> Result<Self> {
-        let root = root.canonicalize()?;
-        ensure!(
-            root.is_dir() && root.parent().is_some(),
-            "Select a project folder"
-        );
+        let root = coset_files::project_root(root)?;
         mkdir_private(home)?;
         ensure!(
             !home.canonicalize()?.starts_with(&root),
             "The service database cannot be inside the project"
         );
         let store = Store::open(home)?;
-        if let Some(existing) = store.get::<Value>("root")? {
+        finish_move(&store, &root)?;
+        let existing = store.get::<Value>("root")?;
+        let bootstrap = existing.is_none() && store.latest()? == 0;
+        if let Some(existing) = existing {
             // Older helpers only understand a single draft. They must fail
             // closed before opening a folder displaying an alternate branch.
             let path = existing
                 .as_str()
                 .or_else(|| existing["liveRoot"].as_str())
+                .or_else(|| existing["reviewRoot"].as_str())
                 .context("Unknown replica format")?;
             ensure!(Path::new(path) == root, "Wrong replica folder")
         } else {
@@ -180,13 +183,8 @@ impl Workspace {
         store.verify_branch(store.branch_id())?;
         let doc = store.load()?;
         let projected = store.get("projection")?.unwrap_or_default();
-        let meta = fs::metadata(&root)?;
-        let root_id = (meta.dev(), meta.ino());
-        if let Some(old) = store.get::<(u64, u64)>("root_id")? {
-            ensure!(old==root_id,"Folder identity changed. Choose a new folder to avoid overwriting a different project.");
-        } else {
-            store.set("root_id", &root_id)?
-        }
+        let outside = external::load(&store)?;
+        let root_id = RootIdentity::pin(&store, &root)?;
         let policy = read_policy(&root)?;
         let mut w = Self {
             root,
@@ -194,6 +192,9 @@ impl Workspace {
             store,
             doc,
             projected,
+            outside,
+            cached_assets: HashMap::new(),
+            bootstrap,
             root_id,
             policy,
             warnings: vec![],
@@ -229,10 +230,11 @@ impl Workspace {
     fn checked_files(&self) -> Result<Vec<coset_core::File>> {
         Self::validate_document(&self.doc)
     }
-    fn validate_document(doc: &Replica) -> Result<Vec<coset_core::File>> {
+    pub(crate) fn validate_document(doc: &Replica) -> Result<Vec<coset_core::File>> {
         let files = doc.entries()?;
         ensure!(files.len() <= 10_000, "Project exceeds 10,000 files");
         for f in &files {
+            check_path(&f.path)?;
             ensure!(
                 !Policy::reserved(&f.path) && file_type(&f.path) == Some(!f.is_text()),
                 "Unsupported or mismatched file type: {}",
@@ -307,25 +309,27 @@ impl Workspace {
         &self,
         folder: &Path,
         known: &HashMap<String, &Base>,
+        held: &HashMap<&str, &external::Pending>,
         disk: &mut BTreeMap<String, Seen>,
     ) -> Result<()> {
         for item in fs::read_dir(folder)? {
             let item = item?;
             let ty = item.file_type()?;
             let entry = item.path();
-            let Some(name) = entry.strip_prefix(&self.root)?.to_str() else {
+            let Some(path) = relative_path(entry.strip_prefix(&self.root)?) else {
                 continue;
             };
-            let path = name.to_owned();
             if self.policy.skip(&path, ty.is_dir()) {
                 continue;
             }
-            if ty.is_dir() {
-                self.discover(&entry, known, disk)?;
+            check_path(&path)?;
+            let ordinary = plain(&item.metadata()?);
+            if ordinary && ty.is_dir() {
+                self.discover(&entry, known, held, disk)?;
                 continue;
             }
             let key = path_key(&path);
-            if !ty.is_file() {
+            if !ordinary || !ty.is_file() {
                 let prefix = format!("{key}/");
                 if known.contains_key(&key) || known.keys().any(|k| k.starts_with(&prefix)) {
                     bail!("Tracked path is now a link or special file: {path}")
@@ -342,14 +346,22 @@ impl Workspace {
             {
                 continue;
             }
-            let meta = item.metadata()?;
-            if meta.nlink() != 1 && !known.contains_key(&key) {
+            let Some(stamp) = Stamp::inspect(&entry)? else {
+                ensure!(
+                    !known.contains_key(&key),
+                    "Tracked file is now a link: {path}"
+                );
                 continue;
-            }
-            let stamp = Stamp::new(&meta);
+            };
             let hash =
                 if let Some(base) = known.get(&key).filter(|b| b.stamp.as_ref() == Some(&stamp)) {
                     base.hash.clone()
+                } else if let Some(hash) = held
+                    .get(path.as_str())
+                    .filter(|s| s.stamp.as_ref() == Some(&stamp))
+                    .and_then(|s| s.hash.as_ref())
+                {
+                    hash.clone()
                 } else {
                     digest(&read_checked(&entry, asset).with_context(|| {
                         format!("Cannot import {path}. Add it to .cosetignore to skip it.")
@@ -394,14 +406,6 @@ impl Workspace {
             .map(|s| self.read_seen(s))
             .transpose()?;
         self.check_branch()?;
-        if let (Some(observed), Some(bytes)) = (seen, data.as_deref()) {
-            if !observed.asset
-                && observed.path == base.path
-                && self.hold_if_needed(id, base, observed, bytes)?
-            {
-                return Ok(());
-            }
-        }
         let (version, bytes) = self.doc.edit_at(&base.version, |external| {
             let Some(s) = seen else {
                 return external.remove(id);
@@ -440,20 +444,26 @@ impl Workspace {
         self.store.set("projection", &self.projected)?;
         Ok(())
     }
-    fn import(&mut self) -> Result<()> {
+    fn import(&mut self, approved: &BTreeMap<String, String>) -> Result<()> {
         let known: HashMap<_, _> = self
             .projected
             .values()
             .map(|b| (path_key(&b.path), b))
             .collect();
         let mut seen = BTreeMap::new();
-        self.discover(&self.root, &known, &mut seen)?;
+        let held = self
+            .outside
+            .values()
+            .map(|pending| (pending.path.as_str(), pending))
+            .collect();
+        self.discover(&self.root, &known, &held, &mut seen)?;
         self.check_branch()?;
         let mut new: HashSet<_> = seen
             .keys()
             .filter(|k| !known.contains_key(*k))
             .cloned()
             .collect();
+        let mut pending = HashSet::new();
         for (id, base) in self.projected.clone() {
             if !self.policy.allowed(&base.path) {
                 continue;
@@ -466,7 +476,8 @@ impl Workspace {
                     .filter(|k| {
                         let s = &seen[*k];
                         s.asset == base.asset
-                            && (s.hash == base.hash
+                            && (self.outside.get(&id).is_some_and(|p| p.path == s.path)
+                                || s.hash == base.hash
                                 || base.stamp.as_ref().is_some_and(|b| {
                                     b.device == s.stamp.device && b.inode == s.stamp.inode
                                 }))
@@ -481,14 +492,48 @@ impl Workspace {
             if observed
                 .as_ref()
                 .is_none_or(|s| s.hash != base.hash || s.path != base.path)
+                || self.outside.contains_key(&id)
             {
-                self.absorb(&id, &base, observed.as_ref())
-                    .with_context(|| format!("Could not import {}", base.path))?;
+                let expected = match &observed {
+                    Some(s) => {
+                        approved.get(&s.path) == Some(&s.hash)
+                            && (s.path == base.path
+                                || approved.get(&base.path).is_some_and(String::is_empty))
+                    }
+                    None => approved.get(&base.path).is_some_and(String::is_empty),
+                };
+                if expected && !self.outside.contains_key(&id) {
+                    self.absorb(&id, &base, observed.as_ref())
+                        .with_context(|| format!("Could not import {}", base.path))?;
+                } else {
+                    self.hold(&id, Some(&base), observed.as_ref())?;
+                    pending.insert(id);
+                }
             } else if let Some(s) = observed {
                 self.projected.get_mut(&id).unwrap().stamp = Some(s.stamp);
             }
         }
-        if seen.is_empty() {
+        let mut accepted = vec![];
+        for (key, s) in seen {
+            if !new.contains(&key) {
+                continue;
+            }
+            let previous = self
+                .outside
+                .values()
+                .find(|p| p.original.is_none() && path_key(&p.path) == key);
+            if self.bootstrap || (previous.is_none() && approved.get(&s.path) == Some(&s.hash)) {
+                accepted.push((key, s));
+            } else {
+                let id = previous
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(coset_core::uid);
+                self.hold(&id, None, Some(&s))?;
+                pending.insert(id);
+            }
+        }
+        self.expire_additions(&pending)?;
+        if accepted.is_empty() {
             return Ok(());
         }
         let mut changes = self.doc.fork();
@@ -499,10 +544,7 @@ impl Workspace {
             .map(|f| (path_key(&f.path), f))
             .collect();
         let mut bases = vec![];
-        for (key, s) in seen {
-            if !new.contains(&key) {
-                continue;
-            }
+        for (key, s) in accepted {
             let data = self.read_seen(&s)?;
             let id = if let Some(f) = existing.get(&key) {
                 let equal = if let Some(hash) = &f.blob {
@@ -594,8 +636,8 @@ impl Workspace {
             base.path
         );
         self.backup(&base.path, &data)?;
-        let m = fs::symlink_metadata(&full)?;
-        if base.stamp.as_ref().is_some_and(|s| *s != Stamp::new(&m)) {
+        let current = Stamp::read(&full)?;
+        if base.stamp.as_ref().is_some_and(|s| *s != current) {
             ensure!(
                 digest(&read_checked(&full, base.asset)?) == base.hash,
                 "File changed while retiring"
@@ -613,9 +655,7 @@ impl Workspace {
         prev: Option<Base>,
     ) -> Result<Base> {
         let path = target(&self.root, &base.path, true)?;
-        let mut tmp = NamedTempFile::new_in(path.parent().unwrap())?;
-        tmp.write_all(bytes)?;
-        tmp.as_file_mut().sync_data()?;
+        let tmp = Prepared::new(&path, bytes)?;
         self.store.set(
             "writing",
             &Intent {
@@ -628,35 +668,34 @@ impl Workspace {
             .as_ref()
             .filter(|old| path_key(&old.path) == path_key(&base.path))
         {
-            let previous = read_checked(&path, old.asset)?;
-            ensure!(
-                digest(&previous) == old.hash,
-                "{} changed before save. Retrying.",
-                base.path
-            );
-            let mode = fs::symlink_metadata(&path)?.permissions().mode() & 0o777;
-            tmp.as_file_mut()
-                .set_permissions(fs::Permissions::from_mode(mode))?;
-            self.check_branch()?;
-            tmp.persist(&path)?;
+            tmp.replace(
+                &target(&self.root, &base.path, false)?,
+                &old.hash,
+                old.asset,
+                || self.check_branch(),
+            )?;
         } else {
             self.check_branch()?;
-            tmp.persist_noclobber(&path)
+            tmp.create(&target(&self.root, &base.path, false)?)
                 .with_context(|| format!("Will not overwrite an existing {}", base.path))?;
             if let Some(old) = &prev {
                 self.retire(old)?
             }
         }
-        base.stamp = Some(Stamp::new(&fs::metadata(path)?));
+        base.stamp = Some(Stamp::read(&path)?);
         self.projected.insert(id.to_owned(), base.clone());
         self.store.set("projection", &self.projected)?;
         self.store.delete("writing")?;
         Ok(base)
     }
     fn project(&mut self) -> Result<()> {
+        if self.outside.is_empty() {
+            self.cached_assets.clear();
+        }
         let files = self.doc.entries()?;
         let version = self.doc.version();
         let through = self.store.latest()?;
+        self.clear_matches(&files, &version, through)?;
         let mut destinations = HashMap::new();
         for f in &files {
             destinations.insert(path_key(&f.path), f.id.as_str());
@@ -665,7 +704,17 @@ impl Workspace {
             }
         }
         let ids: HashSet<_> = files.iter().map(|f| f.id.as_str()).collect();
+        let held: HashSet<_> = self
+            .outside
+            .values()
+            .flat_map(|p| {
+                std::iter::once(path_key(&p.path)).chain(p.original.as_deref().map(path_key))
+            })
+            .collect();
         for (id, base) in self.projected.clone() {
+            if self.outside.contains_key(&id) || held.contains(&path_key(&base.path)) {
+                continue;
+            }
             // A concurrent add can displace an existing file into a conflict
             // copy. Free all reassigned names before creating any winners.
             let reassigned = destinations
@@ -678,9 +727,15 @@ impl Workspace {
             }
         }
         for f in files {
+            if self.outside.contains_key(&f.id) || held.contains(&path_key(&f.path)) {
+                if let Some(hash) = &f.blob {
+                    self.cache_live_asset(hash)?;
+                }
+                continue;
+            }
             if !self.policy.allowed(&f.path) {
                 self.warnings.push(format!(
-                    "{} is ignored on this Mac but remains in recorded history.",
+                    "{} is ignored on this computer but remains in recorded history.",
                     f.path
                 ));
                 continue;
@@ -701,9 +756,30 @@ impl Workspace {
             }
             if prior
                 .as_ref()
-                .is_some_and(|b| b.path == f.path && b.version == version)
+                .is_some_and(|b| !b.version.is_empty() && b.path == f.path && b.version == version)
             {
                 continue;
+            }
+            if let Some(b) = prior
+                .as_ref()
+                .filter(|b| b.path == f.path && b.version.is_empty())
+            {
+                let hash = match &f.blob {
+                    Some(hash) => hash.clone(),
+                    None => digest(self.doc.text(&f.id)?.as_bytes()),
+                };
+                if b.hash == hash {
+                    self.projected.insert(
+                        f.id,
+                        Base {
+                            version: version.clone(),
+                            through,
+                            ..b.clone()
+                        },
+                    );
+                    self.store.set("projection", &self.projected)?;
+                    continue;
+                }
             }
             let data = if let Some(hash) = &f.blob {
                 if prior
@@ -742,11 +818,20 @@ impl Workspace {
         Ok(())
     }
     pub fn reconcile(&mut self) -> Result<()> {
+        self.reconcile_approved(&BTreeMap::new())
+    }
+
+    // A user-reviewed pull can intentionally restore an earlier paragraph.
+    // Trust only the exact Git bytes and path during this single scan. A save
+    // from another editor remains private until reviewed.
+    pub(crate) fn reconcile_approved(&mut self, approved: &BTreeMap<String, String>) -> Result<()> {
         self.check_branch()?;
         self.policy = read_policy(&self.root)?;
         self.warnings.clear();
         self.recover_intent()?;
-        self.import()?;
+        let result = self.import(approved);
+        self.bootstrap = false;
+        result?;
         self.project()?;
         Ok(())
     }

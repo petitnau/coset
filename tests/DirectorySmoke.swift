@@ -22,6 +22,19 @@ struct DirectorySmoke {
     }
     static func main() async {
         do {
+            if CommandLine.arguments.last == "--settings" {
+                guard let line = readLine() else { throw CosetError("Missing test snapshot.") }
+                let replica = Replica()
+                _ = try replica.receive(line)
+                guard let main = try replica.entries().first(where: { $0.isTeX }) else {
+                    throw CosetError("Missing main file.")
+                }
+                let change = try replica.call(["op":"setBuildSettings", "id":main.id, "bibliography":false])
+                let settings = try replica.call(["op":"buildSettings"])
+                try check(settings.str("master") == main.id && !settings.flag("bibliography"), "Lost branch settings")
+                FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: change) + Data([10]))
+                return
+            }
             try await exercise()
         } catch {
             FileHandle.standardError.write(Data(("Directory error: " + error.localizedDescription + "\n").utf8))
@@ -48,13 +61,24 @@ struct DirectorySmoke {
         try await denied { try await b.access(room) }
         try await denied { try await b.respond(room, accept: true) }
         try await denied { try await a.invite("absent", to: room) }
+        if list.int("projectAccess") < 1 {
+            try await denied { try await a.invite("bruno", to: room, reviewer: true) }
+            try check(try await b.request("list").array("projects").isEmpty,
+                      "An old server upgraded a reviewer to editor")
+        }
+        let recipient = try b.account.publicID
+        try check(recipient.hasPrefix("@bruno#") && recipient.count == 71, "Unexpected public ID")
+        try await denied { try await a.invite(String(recipient.dropLast()), to: room) }
+        let otherID = try c.account.publicID.replacingOccurrences(of: "@celine#", with: "@bruno#")
+        try await denied { try await a.invite(otherID, to: room) }
+        try check(try await b.request("list").array("projects").isEmpty, "A mismatched public ID shared a paper")
         _ = try await a.invite("@BRUNO", to: room)
         try check(try await b.request("list").array("projects").first?.flag("pending") == true, "No pending invite")
         try await denied { try await b.access(room) }
         try await denied { try await a.invite("bruno", to: room) }
         _ = try await b.respond(room, accept: false)
         try await denied { try await b.respond(room, accept: true) }
-        _ = try await a.invite("bruno", to: room)
+        _ = try await a.invite(recipient, to: room)
         _ = try await b.respond(room, accept: true)
         try await denied { try await b.invite("celine", to: room) }
         try await denied { try await b.remove("ada", from: room) }

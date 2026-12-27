@@ -1,134 +1,13 @@
 import AppKit
 import Foundation
 
-/// The author lives on the edit. The service may also have an independent
-/// receipt for the account that uploaded it, including on a later recovery.
-struct ChangeAuthor: Equatable {
-    let username: String
-    let session: String
-    let uploader: String
-    let local: Bool
-
-    init(_ record: JSON) {
-        username = record.str("author")
-        session = record.str("session")
-        uploader = record.str("uploader")
-        local = record.flag("local")
-    }
-
-    var title: String {
-        if !username.isEmpty { return "@\(username)" }
-        if !session.isEmpty { return "Session \(session)" }
-        return local ? "This Mac" : "Unknown author"
-    }
-    var label: String {
-        if uploader.isEmpty || uploader == username { return title }
-        return "\(title) · via @\(uploader)"
-    }
-    var help: String {
-        var explanation: String
-        if !username.isEmpty {
-            explanation = "Written as @\(username)."
-        } else if !session.isEmpty {
-            explanation = "Session \(session) has no recorded username. One person can have several sessions."
-        } else {
-            explanation = "This revision has no single recorded author."
-        }
-        if local { explanation += " Recorded locally on this Mac." }
-        if !uploader.isEmpty { explanation += " Uploaded by @\(uploader)." }
-        return explanation
-    }
-    var ink: NSColor {
-        if username.isEmpty && session.isEmpty { return .secondaryLabelColor }
-        return Peer.ink(for: username.isEmpty ? session : username)
-    }
-}
-
-struct FileRevision: Identifiable {
-    let seq: Int
-    let first: Int
-    let count: Int
-    let recorded: Date?
-    let origin: String
-    let operation: String
-    let author: ChangeAuthor
-    let token: String
-    let fileID: String
-    let path: String
-    let unchangedSince: Int?
-    let members: [FileRevision]
-
-    init(_ record: JSON) {
-        seq = record.int("seq")
-        first = record.int("first")
-        count = record.int("count")
-        token = record.str("token")
-        origin = token.isEmpty ? record.str("origin") : "review"
-        operation = record.str("operation").isEmpty ? origin : record.str("operation")
-        author = ChangeAuthor(record)
-        fileID = record.str("id")
-        path = record.str("path")
-        recorded = (record["recorded"] as? Int).map { Date(timeIntervalSince1970: Double($0) / 1000) }
-        unchangedSince = record["unchangedSince"] as? Int
-        let rows = record.array("members")
-        members = rows.map { member in
-            var value = member
-            value["first"] = member.int("seq")
-            value["count"] = 1
-            value["path"] = record.str("path")
-            value["origin"] = record.str("origin")
-            return FileRevision(value)
-        }
-    }
-    var id: String {
-        if held { return token }
-        return count > 1 ? "group-\(first)-\(seq)" : "revision-\(seq)"
-    }
-    var held: Bool { !token.isEmpty }
-    var label: String {
-        if unchangedSince != nil { return "No net change" }
-        switch operation {
-        case "review": return "Review external save"
-        case "external": return "External save"
-        case "local": return "Edited on this Mac"
-        case "remote": return "Received from sync"
-        case "restore": return "Restored content"
-        default: return count > 1 ? "Revisions \(first)–\(seq)" : "Revision \(seq)"
-        }
-    }
-    var symbol: String {
-        switch operation {
-        case "review": return "exclamationmark.triangle"
-        case "external": return "square.and.arrow.down"
-        case "local": return "pencil"
-        case "remote": return "icloud.and.arrow.down"
-        case "restore": return "arrow.uturn.backward"
-        default: return "clock"
-        }
-    }
-}
-
 final class FileHistory: ObservableObject {
     enum Display { case changes, version, current, result }
     enum Basis {
         case previous, current
     }
 
-    struct Proposal {
-        let changes: [SourceEdit]
-        let result: String
-        static func prepare(_ diff: HistoryDiff, current: String, chosen: Set<Int>) -> Proposal? {
-            let edits = diff.changes.filter { chosen.contains($0.id) }.map(\.edit)
-            guard !edits.isEmpty,
-                let plan = SourceEdit.plan(edits, in: current as NSString), !plan.changes.isEmpty
-            else { return nil }
-            return Proposal(changes: plan.changes, result: plan.result)
-        }
-        var packet: [JSON] {
-            changes.map { ["start": $0.range.location, "delete": $0.range.length, "text": $0.text] }
-        }
-        var highlights: [NSRange] { HistoryDiff.resultRanges(for: changes) }
-    }
+    typealias Proposal = HistoryProposal
 
     struct Comparison {
         let version: FileRevision
@@ -143,6 +22,9 @@ final class FileHistory: ObservableObject {
         var first: Bool { readOnly && previous == nil }
         var missing: Bool { !readOnly && stamp.isEmpty }
         var overview: String {
+            if previous != nil, version.count > 1 {
+                return version.recorded?.formatted(date: .abbreviated, time: .omitted) ?? "Revisions \(version.first)–\(version.seq)"
+            }
             if let previous { return "Revision \(previous.seq) → \(version.seq)" }
             if first { return "First available revision · \(version.seq)" }
             return "Current → Revision \(version.seq)"
@@ -161,6 +43,8 @@ final class FileHistory: ObservableObject {
     @Published private(set) var expanded = false
     @Published private(set) var focusedRevision: Int?
     @Published private(set) var openGroups = Set<String>()
+    @Published private(set) var readingSteps = Set<String>()
+    private var listing = 0
     @Published private(set) var selection = ""
     @Published private(set) var basis = Basis.previous
     @Published private(set) var comparison: Comparison?
@@ -174,7 +58,7 @@ final class FileHistory: ObservableObject {
     @Published private(set) var problem = ""
     @Published private(set) var saved: URL?
     @Published private(set) var copying = false
-    var pending: [FileRevision] { project?.reviews.filter { $0.fileID == fileID } ?? [] }
+    var pending: [FileRevision] { project?.reviews.filter { !$0.external && $0.fileID == fileID } ?? [] }
     var unreadableSave: FileRevision? {
         guard !loading, comparison == nil, !problem.isEmpty else { return nil }
         return pending.first { $0.id == selection }
@@ -189,15 +73,15 @@ final class FileHistory: ObservableObject {
     }
     var canApply: Bool {
         guard let p = project, let comparison, !comparison.readOnly, !comparison.missing else { return false }
-        return !changed && !applying && !loading && !chosen.isEmpty && p.isConnected && p.unsent == 0
+        return !p.reviewer && !changed && !applying && !loading && !chosen.isEmpty && p.isConnected && p.unsent == 0
             && p.syncError.isEmpty && problem.isEmpty
     }
 
-    init(project: Project, file: String, path: String, revision: Int? = nil) {
+    init(project: Project, file: String, path: String, revision: Int? = nil, session: Int? = nil) {
         self.project = project
         fileID = file
         self.path = path
-        focusedRevision = revision
+        focusedRevision = revision ?? session
         expanded = revision != nil
     }
 
@@ -238,15 +122,40 @@ final class FileHistory: ObservableObject {
         select(step)
     }
 
+    /// Pages are bounded even for hours of uninterrupted typing. The first
+    /// sequence is an inclusive bound, not a count of project events.
+    func earlierSteps(_ group: FileRevision) {
+        guard let p = project, !applying, group.hasMoreSteps, let oldest = group.members.last,
+            readingSteps.insert(group.id).inserted else { return }
+        let generation = listing
+        p.service.send(["op": "history", "id": fileID, "expanded": true, "before": oldest.seq]) {
+            [weak self] response in
+            guard let self, generation == self.listing else { return }
+            self.readingSteps.remove(group.id)
+            guard let index = self.revisions.firstIndex(where: { $0.id == group.id }),
+                self.revisions[index].members.last?.seq == oldest.seq else { return }
+            do {
+                let more = try response.get().array("revisions").map(FileRevision.init)
+                    .prefix { $0.seq >= group.first }
+                guard !more.isEmpty, more.count <= group.count - group.members.count else {
+                    throw CosetError("These edits are unavailable. Refresh versions.")
+                }
+                self.revisions[index].members.append(contentsOf: more)
+            } catch { self.problem = error.localizedDescription }
+        }
+    }
+
     func load(older: Bool = false) {
         guard let p = project, !applying else { return }
         ticket += 1
         let request = ticket
         problem = ""
         loading = true
-        var command: JSON = ["op": "history", "id": fileID, "expanded": expanded, "members": !expanded]
+        var command: JSON = ["op": "history", "id": fileID, "expanded": expanded, "members": !expanded, "sessions": true]
         if older, let last = revisions.last { command["before"] = last.first }
         if !older {
+            listing += 1
+            readingSteps.removeAll()
             if let focusedRevision { command["before"] = focusedRevision + 1 }
             comparison = nil
             selection = ""
@@ -346,10 +255,11 @@ final class FileHistory: ObservableObject {
         // A disclosed step compares to its actual predecessor, even when
         // the enclosing group's final text exactly matches its starting text.
         if row.count == 1, !expanded,
-            let group = revisions.first(where: { $0.first <= row.seq && row.seq <= $0.seq }),
-            let prior = group.members.first(where: { $0.seq < row.seq })
+            let group = revisions.first(where: { $0.first < row.seq && row.seq <= $0.seq })
         {
-            return prior
+            // At a member-page edge this returns nil. Fetch the actual
+            // predecessor rather than skipping to the previous session.
+            return group.members.first(where: { $0.seq < row.seq })
         }
         return revisions.first { $0.seq < row.first }
     }
@@ -377,7 +287,7 @@ final class FileHistory: ObservableObject {
             } else {
                 readPrevious(earlier, for: row, text: text, request: request)
             }
-        } else if more {
+        } else if more || (row.count == 1 && revisions.contains { $0.first < row.seq && row.seq <= $0.seq }) {
             // The oldest visible row may have its predecessor on the next
             // page. Look it up without moving the user's place in the list.
             p.service.send(["op": "history", "id": fileID, "before": row.first, "expanded": true]) {
@@ -455,18 +365,19 @@ final class FileHistory: ObservableObject {
             problem = "The file changed during review. Compare it again."
             return
         }
-        var packet: JSON = ["op": keepCurrent ? "dismiss" : "restore", "seq": pair.seq, "id": fileID]
-        if !pair.missing { packet["stamp"] = pair.stamp }
-        if pair.version.held { packet["review"] = pair.version.token }
+        let target = HistoryUI.Target(
+            file: fileID, sequence: pair.seq, stamp: pair.missing ? nil : pair.stamp, review: pair.version.token)
+        let packet: JSON
         if keepCurrent {
-            guard pair.version.held else { return }
+            guard let dismiss = target.dismiss else { return }
+            packet = dismiss
         } else {
             guard canApply else { return }
             guard let plan = proposal else {
                 problem = "This selection cannot be applied. Save a private copy to review it separately."
                 return
             }
-            packet["edits"] = plan.packet
+            packet = target.selection(plan.packet)
         }
         submit(
             packet,
@@ -479,8 +390,9 @@ final class FileHistory: ObservableObject {
     /// notice is local metadata. Dismissing it must never import those bytes.
     func dismissUnreadableSave() {
         guard let p = project, let row = unreadableSave, !applying, p.isConnected else { return }
-        var packet: JSON = ["op": "dismiss", "id": fileID, "seq": p.status.int("seq"), "review": row.token]
-        if let file = p.file(fileID) { packet["stamp"] = file.revision }
+        let target = HistoryUI.Target(
+            file: fileID, sequence: p.status.int("seq"), stamp: p.file(fileID)?.revision, review: row.token)
+        guard let packet = target.dismiss else { return }
         submit(packet, success: "Dismissed the notice. The project is unchanged.")
     }
 
@@ -515,44 +427,11 @@ final class FileHistory: ObservableObject {
         }
     }
 
-    /// Bind private writes to the actual directory, even if a Finder operation
-    /// changes its name. Older versions could create this directory with 0755.
-    private static func withRecoveryFolder<T>(_ home: URL, use: (Int32, URL) throws -> T) throws -> T {
-        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        let root = open(home.path, flags)
-        let problem = CosetError("Check the permissions of Recovered Files before continuing.")
-        guard root >= 0 else { throw problem }
-        defer { close(root) }
-        guard mkdirat(root, "Recovered", 0o700) == 0 || errno == EEXIST else { throw problem }
-        let dir = openat(root, "Recovered", flags)
-        guard dir >= 0 else { throw problem }
-        defer { close(dir) }
-        var info = stat()
-        guard fstat(dir, &info) == 0, info.st_uid == geteuid(),
-            info.st_mode & 0o777 == 0o700 || fchmod(dir, 0o700) == 0
-        else { throw problem }
-        return try use(dir, home.appendingPathComponent("Recovered", isDirectory: true))
-    }
-
     static func recoveryFolder(_ home: URL) throws -> URL {
-        try withRecoveryFolder(home) { _, url in url }
+        try PrivateCopy.recoveryFolder(home)
     }
 
     static func writeCopy(_ text: String, path: String, home: URL) throws -> URL {
-        try withRecoveryFolder(home) { dir, folder in
-            let name = "\(UUID().uuidString.prefix(8))-\((path as NSString).lastPathComponent)"
-            let fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard fd >= 0 else { throw CosetError("Couldn’t create a private copy. Check Recovered Files.") }
-            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            do {
-                try file.write(contentsOf: Data(text.utf8))
-                try file.synchronize()
-                try file.close()
-            } catch {
-                unlinkat(dir, name, 0)
-                throw error
-            }
-            return folder.appendingPathComponent(name)
-        }
+        try PrivateCopy.writeCopy(text, path: path, home: home)
     }
 }

@@ -4,11 +4,7 @@ import Foundation
 /// values are opaque thread, revision, decision and reply IDs. A late reply can
 /// arrive in the middle of a conversation after an offline session.
 final class ReviewInbox {
-    private struct Receipt: Codable {
-        let version: String
-        var replies: Set<String>
-        var decisions: Set<String>?
-    }
+    private typealias Receipt = ReviewReceipt
     private var seen = [String: Receipt]()
     private var unread = Set<String>()
     private var scope = ""
@@ -19,18 +15,9 @@ final class ReviewInbox {
     init(defaults: UserDefaults = .standard) { prefs = defaults }
 
     func newReplies(_ row: Suggestion) -> [ReviewNote] {
-        let read = seen[row.id]?.replies ?? []
-        return row.replies.filter { $0.username != viewer && !read.contains($0.id) }
+        (seen[row.id] ?? Receipt()).newReplies(row, viewer: viewer)
     }
-    /// Notify the proposer and participants when a decision changes.
-    /// A reopened thread comes back to the whole review queue.
-    private func hasNewDecision(_ row: Suggestion) -> Bool {
-        guard !row.reviewers.isEmpty, !viewer.isEmpty,
-            row.pending || row.note.username == viewer || row.replies.contains(where: { $0.username == viewer })
-        else { return false }
-        let known = seen[row.id]?.decisions ?? []
-        return row.reviewers.contains { $0.username != viewer && !known.contains($0.id) }
-    }
+
     func refresh(_ rows: [Suggestion], scope: String, viewer: String, changed: Set<String>? = nil) -> Set<String> {
         let switched = self.scope != scope || self.viewer != viewer || key.isEmpty
         if switched {
@@ -44,12 +31,7 @@ final class ReviewInbox {
         let delta = switched ? nil : changed
         if let delta { unread.subtract(delta) } else { unread.removeAll(keepingCapacity: true) }
         for row in rows where delta?.contains(row.id) != false {
-            let other = (row.movedBy?.username ?? row.note.username) != viewer || row.anchor.ambiguous == true
-            if (row.pending && other && row.version != seen[row.id]?.version) || !newReplies(row).isEmpty
-                || hasNewDecision(row)
-            {
-                unread.insert(row.id)
-            }
+            if (seen[row.id] ?? Receipt()).unread(row, viewer: viewer) { unread.insert(row.id) }
         }
         return unread
     }
@@ -58,9 +40,7 @@ final class ReviewInbox {
         guard !key.isEmpty else { return [] }
         var changed = false
         for row in rows where unread.remove(row.id) != nil {
-            var read = seen[row.id]?.replies ?? []
-            read.formUnion(row.replies.lazy.filter { $0.username != self.viewer }.map(\.id))
-            seen[row.id] = Receipt(version: row.version, replies: read, decisions: Set(row.reviewers.map(\.id)))
+            seen[row.id] = (seen[row.id] ?? Receipt()).reading(row, viewer: viewer)
             changed = true
         }
         if changed, let data = try? JSONEncoder().encode(seen) { prefs.set(data, forKey: key) }

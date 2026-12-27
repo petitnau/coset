@@ -3,273 +3,91 @@ import SwiftUI
 
 struct LibraryView: View {
     @ObservedObject var library: ProjectLibrary
+    @ObservedObject var catalog: ProjectCatalog
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Rule(vertical: true)
-            VStack(spacing: 0) {
-                toolbar
-                UpdateNotice()
-                if !library.issue.isEmpty {
-                    LibraryBanner(text: library.issue, warning: true) {
-                        if !library.loaded { library.start() }
-                        library.issue = ""
-                    }
+        VStack(spacing: 0) {
+            UpdateNotice()
+            if !library.issue.isEmpty {
+                LibraryBanner(text: library.issue, warning: true) {
+                    if !library.loaded { library.start() }
+                    library.issue = ""
                 }
-                if !library.unavailable.isEmpty && library.active && library.section != .local {
+            }
+            if !library.unavailable.isEmpty && library.active && library.section != .local {
+                if library.accessRemoved || library.account?.pendingDevice != nil {
+                    LibraryBanner(text: library.unavailable, warning: true, action: "Account") { library.sheet = .account }
+                } else {
                     LibraryBanner(text: library.unavailable, warning: true, action: "Retry") { library.refresh() }
                 }
-                if !library.info.isEmpty { LibraryBanner(text: library.info) { library.info = "" } }
-                content
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity).background(Paint.paper)
+            if !library.info.isEmpty { LibraryBanner(text: library.info) { library.info = "" } }
+            content
         }
-        .background(Paint.panel).ignoresSafeArea()
+        .frame(maxWidth: .infinity, maxHeight: .infinity).background(Paint.paper)
         .foregroundStyle(Paint.ink).font(.system(size: 13)).tint(Paint.accent)
         .sheet(item: $library.sheet) { kind in
             Group {
                 switch kind {
-                case .new: NewProjectSheet(library: library)
+                case .new(let destination): NewProjectSheet(library: library, destination: destination)
                 case .account: AccountSheet(library: library)
+                case .devices: DevicesSheet(library: library)
                 case .recovery(let mode): RecoverySheet(mode: mode, library: library)
                 case .people(let project):
-                    PeoplePanel(library: library, project: project, editor: nil) { library.sheet = nil }
+                    PeoplePanel(library: library, project: library.project(project.id) ?? project, editor: nil) { library.sheet = nil }
                 }
             }
             .tint(Paint.accent).foregroundStyle(Paint.ink).background(Paint.paper)
         }
     }
 
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 9) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 45, height: 45)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Coset").font(.system(size: 26, weight: .semibold, design: .serif)).tracking(-0.7)
-                    #if COSET_NIGHTLY
-                        Text(Application.nightlyLabel.uppercased()).font(.system(size: 10, weight: .bold))
-                            .tracking(1.2)
-                            .foregroundStyle(Paint.accent)
-                    #endif
-                }
-            }
-            .padding(.leading, 4).padding(.bottom, 24)
-            Subheading("Library").padding(.leading, 10).padding(.bottom, 5)
-            ForEach(LibrarySection.allCases, id: \.self) { section in
-                Button {
-                    library.section = section
-                    library.issue = ""
-                    library.info = ""
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: section.symbol).frame(width: 18)
-                        Text(section.rawValue).fontWeight(library.section == section ? .semibold : .regular)
-                        Spacer()
-                        if section == .invitations && !library.pending.isEmpty {
-                            Text(String(library.pending.count)).font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white).padding(.horizontal, 6).frame(minWidth: 18, minHeight: 18)
-                                .background(Paint.button, in: Capsule())
-                        }
-                    }
-                    .frame(height: 34).padding(.horizontal, 3)
-                    .foregroundStyle(library.section == section ? Paint.accent : Paint.body)
-                }
-                .buttonStyle(HoverButton(selected: library.section == section))
-            }
-            Spacer(minLength: 12)
-            sidebarAction("Open Local Folder…", "folder") { CosetApp.shared.openProject() }
-            sidebarAction("Example Paper", "book") { CosetApp.shared.example() }
-            Rule().padding(.vertical, 9)
-            Button {
-                library.sheet = .account
-            } label: {
-                HStack(spacing: 10) {
-                    if library.active {
-                        UserBadge(name: library.username)
-                    } else {
-                        Image(systemName: "person.crop.circle").font(.system(size: 23)).foregroundStyle(Paint.faint)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(library.active ? "@" + library.username : "Account").fontWeight(.semibold).lineLimit(1)
-                        Text(library.accountStatus)
-                            .font(.system(size: 11)).foregroundStyle(Paint.faint)
-                    }
-                    Spacer(minLength: 0)
-                    Image(systemName: "gearshape").foregroundStyle(Paint.faint)
-                }
-                .frame(height: 42)
-            }
-            .buttonStyle(HoverButton())
-        }
-        .padding(.horizontal, 14).padding(.top, 47).padding(.bottom, 14).frame(width: 210).background(Paint.panel)
-    }
-    private func sidebarAction(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: symbol).frame(width: 18)
-                Text(title)
-                Spacer(minLength: 0)
-            }
-            .padding(.leading, 3).frame(height: 29).foregroundStyle(Paint.body)
-        }
-        .buttonStyle(HoverButton())
-    }
-    private var toolbar: some View {
-        HStack(spacing: 10) {
-            Text(library.section.rawValue).font(.system(size: 26, weight: .semibold, design: .serif))
-                .tracking(-0.45)
-            Spacer()
-            if library.busy || library.refreshing { ProgressView().controlSize(.small).scaleEffect(0.82) }
-            if library.section == .local {
-                Button("New Local Paper…") { CosetApp.shared.newLocalPaper() }.buttonStyle(OutlineButton())
-            } else if library.active {
-                if library.section == .projects {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(Paint.faint)
-                        TextField("Search", text: $library.search).textFieldStyle(.plain)
-                        if !library.search.isEmpty {
-                            Button {
-                                library.search = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill").foregroundStyle(Paint.faint)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 9).frame(minWidth: 86, maxWidth: 168, minHeight: 30)
-                    .background(Paint.panel, in: RoundedRectangle(cornerRadius: 8))
-                }
-                ToolButton("arrow.clockwise", "Refresh projects  ⌘R") { library.refresh() }
-                    .keyboardShortcut("r").disabled(library.refreshing || library.busy)
-                if library.section == .projects {
-                    Button {
-                        library.requestNew()
-                    } label: {
-                        Label("New Project", systemImage: "plus")
-                    }
-                    .buttonStyle(MainButton()).disabled(library.busy)
-                }
-            } else {
-                Button {
-                    CosetApp.shared.showGuide()
-                } label: {
-                    Label("Guide", systemImage: "questionmark.circle")
-                }
-                .buttonStyle(HoverButton()).foregroundStyle(Paint.faint)
-            }
-        }
-        .frame(height: 40).padding(.horizontal, 30).padding(.top, 39).padding(.bottom, 18)
-    }
-
     @ViewBuilder private var content: some View {
-        if library.section == .local {
-            localList
+        if library.section != .invitations {
+            ProjectTable(library: library, catalog: catalog)
         } else if !library.loaded {
             if library.issue.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Button("Try Again") { library.start() }.buttonStyle(OutlineButton())
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Button("Try Again") { library.start() }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         } else if !library.active {
             ActivationView(library: library)
-        } else if library.section == .invitations {
+        } else {
             inbox
-        } else {
-            projectList
         }
     }
 
-    private var filtered: [WorkspaceProject] {
-        let term = library.search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return library.mine.filter {
-            term.isEmpty || $0.name.localizedCaseInsensitiveContains(term)
-                || ("@" + $0.owner).localizedCaseInsensitiveContains(term)
-        }
-    }
-
-    @ViewBuilder private var projectList: some View {
-        if library.mine.isEmpty && library.refreshing {
-            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if library.mine.isEmpty {
-            if !library.pending.isEmpty {
-                invitationBanner
-            }
-            LibraryEmpty(
-                symbol: "doc.badge.plus", title: "Your first project",
-                bodyText: "Create a project in Coset, then choose a folder on your Mac to start writing."
-            ) {
-                Button {
-                    library.requestNew()
-                } label: {
-                    Label("New Project", systemImage: "plus")
-                }
-                .buttonStyle(MainButton())
-            }
-        } else {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    if !library.pending.isEmpty { invitationBanner.padding(.horizontal, -30).padding(.bottom, 16) }
-                    HStack {
-                        Subheading("Project")
-                        Spacer()
-                        Subheading("Last edit").frame(width: 92, alignment: .leading)
-                        Color.clear.frame(width: 101, height: 1)
-                    }
-                    .padding(.horizontal, 5).padding(.bottom, 10)
-                    Rule()
-                    if filtered.isEmpty { Text("No matching projects").foregroundStyle(Paint.faint).padding(38) }
-                    ForEach(filtered) { p in
-                        ProjectRow(library: library, project: p)
-                        Rule()
-                    }
-                }
-                .padding(.horizontal, 30).padding(.bottom, 24)
-            }
-        }
-    }
-    private var invitationBanner: some View {
-        Button {
-            library.section = .invitations
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: "tray.full")
-                Text(
-                    library.pending.count == 1
-                        ? "One project invitation" : "\(library.pending.count) project invitations"
-                )
-                .fontWeight(.medium)
-                Spacer()
-                Text("Review").fontWeight(.semibold)
-                Image(systemName: "chevron.right").font(.caption)
-            }
-            .foregroundStyle(Paint.accent).padding(.horizontal, 13).frame(height: 39)
-            .background(Paint.selected, in: RoundedRectangle(cornerRadius: 9))
-        }
-        .buttonStyle(.plain).padding(.horizontal, 30)
-    }
     @ViewBuilder private var inbox: some View {
-        if library.pending.isEmpty {
+        let pending = library.pending
+        let entries = pending.map {
+            LibraryItem(remote: $0, folder: nil, modified: Date(timeIntervalSince1970: Double($0.invited)))
+                .presentation(viewer: library.username)
+        }
+        let invitations = ProjectPicker.rows(entries, section: .invitations, query: library.search, platform: .mac)
+            .map { pending[$0] }
+        if invitations.isEmpty && !DesktopSearch(library.search).empty {
+            Text(LibrarySection.invitations.empty(searching: true, active: library.active)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if library.pending.isEmpty {
             LibraryEmpty(
-                symbol: "tray", title: "No invitations",
+                symbol: "tray", title: LibrarySection.invitations.empty(searching: false, active: library.active),
                 bodyText: "Project owners can invite you using @\(library.username). New invitations appear here."
             ) { EmptyView() }
         } else {
             ScrollView {
                 VStack(spacing: 0) {
                     Rule()
-                    ForEach(library.pending) { p in
+                    ForEach(invitations) { p in
                         HStack(spacing: 12) {
                             UserBadge(name: p.owner, size: 38)
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(p.name).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                                Text("@\(p.owner) invited you to edit").foregroundStyle(Paint.faint).lineLimit(1)
+                                Text(p.reviewer == true ? "@\(p.owner) invited you to review" : "@\(p.owner) invited you to edit").foregroundStyle(Paint.faint).lineLimit(1)
                             }
                             Spacer(minLength: 8)
-                            Button("Decline") { library.respond(p, accept: false) }.buttonStyle(OutlineButton())
-                            Button("Accept") { library.respond(p, accept: true) }.buttonStyle(MainButton())
+                            Button(ProjectPicker.Action.decline.title(.mac)) { library.respond(p, accept: false) }.buttonStyle(OutlineButton())
+                            Button(ProjectPicker.Action.accept.title(.mac)) { library.respond(p, accept: true) }.buttonStyle(MainButton())
                         }
-                        .padding(.vertical, 18).disabled(library.busy)
+                        .padding(.vertical, 18).disabled(library.busy || !library.picker.online)
                         Rule()
                     }
                     Text("Accepting adds the project to your list. You choose a local folder when you open it.")
@@ -281,91 +99,279 @@ struct LibraryView: View {
             }
         }
     }
-    @ViewBuilder private var localList: some View {
-        let recent = CosetApp.shared.recents
-        if recent.isEmpty {
-            LibraryEmpty(
-                symbol: "folder", title: "Open a folder",
-                bodyText: "Open an existing LaTeX paper or try the example. Local papers stay on this Mac."
-            ) {
-                Button("Open Local Folder…") { CosetApp.shared.openProject() }.buttonStyle(OutlineButton())
-            }
-        } else {
+}
+
+struct LibrarySidebar: View {
+    @ObservedObject var library: ProjectLibrary
+    @ObservedObject var catalog: ProjectCatalog
+    var body: some View {
+        VStack(spacing: 0) {
             ScrollView {
-                LazyVStack(spacing: 0) {
-                    Rule()
-                    ForEach(recent, id: \.self) { path in
-                        let url = URL(fileURLWithPath: path)
-                        HStack(spacing: 12) {
-                            Image(systemName: "folder").font(.system(size: 20)).foregroundStyle(Paint.accent)
-                                .frame(width: 34)
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(library.project(at: url)?.name ?? url.lastPathComponent).fontWeight(.semibold)
-                                    .lineLimit(1)
-                                Text((path as NSString).abbreviatingWithTildeInPath).foregroundStyle(Paint.faint)
-                                    .lineLimit(1).truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 3) {
+                    heading("Library")
+                    ForEach(LibrarySection.allCases, id: \.self) { section in
+                        Button {
+                            library.section = section
+                            library.info = ""
+                        } label: {
+                            HStack(spacing: 9) {
+                                Image(systemName: section.symbol).foregroundStyle(Color.accentColor)
+                                    .frame(width: 19)
+                                Text(section.title(.mac))
+                                    .fontWeight(library.section == section ? .medium : .regular)
+                                Spacer(minLength: 0)
+                                if section == .invitations && !library.pending.isEmpty {
+                                    Text(String(library.pending.count)).font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.white).padding(.horizontal, 5)
+                                        .frame(minWidth: 17, minHeight: 17)
+                                        .background(Paint.button, in: Capsule())
+                                }
                             }
-                            Spacer()
-                            Button("Open") { CosetApp.shared.open(url) }.buttonStyle(OutlineButton())
+                            .frame(height: 32)
                         }
-                        .padding(.vertical, 15)
-                        Rule()
+                        .buttonStyle(HoverButton(selected: library.section == section))
+                        .accessibilityAddTraits(library.section == section ? .isSelected : [])
+                    }
+                    Divider().padding(.horizontal, 6).padding(.vertical, 8)
+                    ForEach(ProjectPicker.sidebar, id: \.self) { action in
+                        Button {
+                            if action == .importZip { CosetApp.shared.importPaper() }
+                            else { CosetApp.shared.example() }
+                        } label: {
+                            Label(action.title(.mac), systemImage: action == .importZip ? "doc.zipper" : "book")
+                                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                        }
+                        .buttonStyle(HoverButton()).disabled(library.busy)
+                    }
+                    let favorites = catalog.pinned
+                    if !favorites.isEmpty {
+                        heading(ProjectPicker.favorites)
+                        ForEach(favorites) { item in
+                            Button {
+                                item.open(in: library)
+                            } label: {
+                                Label(item.name, systemImage: "star").lineLimit(1).truncationMode(.middle)
+                                    .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                            }
+                            .buttonStyle(HoverButton()).help(item.name)
+                            .contextMenu { Button(ProjectPicker.Action.unfavorite.title(.mac)) { catalog.toggleFavorite(item) } }
+                        }
                     }
                 }
-                .padding(.horizontal, 30)
             }
+            Divider().padding(.horizontal, 6).padding(.bottom, 9)
+            Button {
+                library.sheet = .account
+            } label: {
+                HStack(spacing: 10) {
+                    if library.active {
+                        UserBadge(name: library.username, size: 27)
+                    } else {
+                        Image(systemName: "person.crop.circle").font(.system(size: 24)).foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(library.active ? "@" + library.username : "Account").fontWeight(.medium).lineLimit(1)
+                        Text(library.active ? "Account Settings" : library.accountStatus)
+                            .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+                            .minimumScaleFactor(0.9)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(height: 43)
+            }
+            .buttonStyle(HoverButton())
+        }
+        .font(.system(size: 13)).padding(.horizontal, 9).padding(.bottom, 12)
+    }
+    private func heading(_ title: String) -> some View {
+        Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+            .padding(.leading, 7).padding(.top, 13).padding(.bottom, 5)
+    }
+}
+
+private struct ProjectTable: View {
+    @ObservedObject var library: ProjectLibrary
+    @ObservedObject var catalog: ProjectCatalog
+    var body: some View {
+        let rows = catalog.visible
+        let picked = rows.first { $0.id == catalog.selection }
+        let context = library.picker
+        VStack(spacing: 0) {
+            if rows.isEmpty {
+                empty
+            } else {
+                Table(rows, selection: $catalog.selection, sortOrder: $catalog.sorting) {
+                    TableColumn(ProjectPicker.Column.name.title, value: \.name) { item in
+                        HStack(spacing: 12) {
+                            Image(systemName: item.remote == nil ? "folder" : "book.closed")
+                                .font(.system(size: 17)).foregroundStyle(Color.accentColor)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: item.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                                Text(verbatim: item.detail)
+                                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                            }
+                            if catalog.favorites.contains(item.id) {
+                                Image(systemName: "star.fill").foregroundStyle(.orange).font(.caption)
+                            }
+                        }
+                        .frame(height: 53)
+                    }
+                    .width(min: 175, ideal: 226, max: .infinity)
+                    TableColumn(ProjectPicker.Column.modified.title, value: \.modified) { item in
+                        if item.modified != .distantPast {
+                            Text(item.modified, format: .relative(presentation: .named)).lineLimit(1)
+                                .foregroundStyle(.secondary)
+                                .help(item.modified.formatted())
+                        }
+                    }
+                    .width(min: 90, ideal: 109, max: 154)
+                    TableColumn(ProjectPicker.Column.status.title, value: \.status) { item in
+                        HStack(spacing: 8) {
+                            Label(
+                                item.presentation(viewer: library.username).status(.mac),
+                                systemImage: item.remote == nil ? "folder" : item.folder == nil ? "cloud" : "laptopcomputer"
+                            )
+                            .foregroundStyle(.secondary).lineLimit(1)
+                            Spacer(minLength: 0)
+                            Menu {
+                                actions(item)
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                            }
+                            .quietMenu().help("Actions for " + item.name)
+                            .accessibilityLabel("Actions for " + item.name)
+                        }
+                    }
+                    .width(min: 140, ideal: 164, max: 206)
+                }
+                .tableStyle(.inset(alternatesRowBackgrounds: false))
+                .frame(minWidth: 0)
+                .contextMenu(forSelectionType: String.self) { ids in
+                    if let item = rows.first(where: { ids.contains($0.id) }) { actions(item) }
+                } primaryAction: { ids in
+                    rows.first { ids.contains($0.id) }?.open(in: library)
+                }
+                .onKeyPress(.return) {
+                    guard let picked else { return .ignored }
+                    picked.open(in: library)
+                    return .handled
+                }
+                .disabled(library.busy)
+                Divider()
+                HStack(spacing: 10) {
+                    if let picked, picked.folder != nil {
+                        Button {
+                            if let folder = picked.folder {
+                                NSWorkspace.shared.activateFileViewerSelecting([folder])
+                            }
+                        } label: {
+                            Label(picked.path, systemImage: "folder").lineLimit(1).truncationMode(.middle)
+                        }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).help("Show in Finder")
+                    }
+                    Spacer(minLength: 0)
+                    if library.busy || library.refreshing { ProgressView().controlSize(.small) }
+                    if let picked, let other = picked.presentation(viewer: context.viewer).secondary(context),
+                        other.action != .reveal
+                    {
+                        Button(other.action.title(.mac)) { perform(other.action, item: picked) }
+                            .disabled(!other.enabled || library.busy)
+                    }
+                    let primary = picked?.presentation(viewer: context.viewer).primary(context)
+                    Button((primary?.action ?? .open).title(.mac)) { picked?.open(in: library) }
+                        .disabled(primary?.enabled != true || library.busy)
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 19).frame(height: 48).background(Paint.bar)
+            }
+        }
+        .onChange(of: rows.map(\.id), initial: true) { _, ids in
+            let selected = ProjectPicker.selection(catalog.selection, in: ids)
+            if selected != catalog.selection { catalog.selection = selected }
+        }
+    }
+
+    @ViewBuilder private func actions(_ item: LibraryItem) -> some View {
+        let context = library.picker
+        let presentation = item.presentation(viewer: context.viewer)
+        let menu = presentation.menu(context, favorite: catalog.favorites.contains(item.id))
+        ForEach(menu, id: \.action) { button in
+            if button.action == .forget { Divider() }
+            Button(button.action.title(.mac), role: button.action == .forget ? .destructive : nil) {
+                perform(button.action, item: item)
+            }
+            .disabled(!button.enabled || library.busy)
+        }
+    }
+
+    private func perform(_ action: ProjectPicker.Action, item: LibraryItem) {
+        // The folder or account can change while a native menu is tracking.
+        let context = library.picker
+        guard !library.busy, catalog.items.contains(item),
+            item.presentation(viewer: context.viewer).menu(context, favorite: catalog.favorites.contains(item.id))
+                .contains(where: { $0.action == action && $0.enabled })
+        else { return }
+        switch action {
+        case .open, .locate, .download: item.open(in: library)
+        case .favorite, .unfavorite: catalog.toggleFavorite(item)
+        case .forget: if let record = item.record { catalog.forget(record) }
+        case .archive, .unarchive:
+            if let record = item.record { catalog.archive(record) }
+            else if let remote = item.remote { library.archive(remote) }
+        case .rename:
+            if let record = item.record { catalog.rename(record) }
+            else if let remote = item.remote { library.rename(remote) }
+        case .people, .ownership: if let remote = item.remote { library.sheet = .people(remote) }
+        case .existing: if let remote = item.remote { library.open(remote, chooseExisting: true) }
+        case .reveal: if let folder = item.folder { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+        default: break
+        }
+    }
+
+    @ViewBuilder private var empty: some View {
+        let searching = !DesktopSearch(library.search).empty
+        let first = ProjectPicker.firstUse(
+            section: library.section, query: library.search, active: library.active, hasItems: !catalog.items.isEmpty,
+            warning: !library.issue.isEmpty)
+        if catalog.items.isEmpty && library.refreshing && !library.mine.isEmpty {
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if first {
+            VStack(spacing: 14) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 92, height: 92)
+                Text("Coset").font(.title.weight(.semibold))
+                HStack(spacing: 10) {
+                    ForEach(ProjectPicker.start, id: \.self) { action in
+                        if action == .create {
+                            Button(action.title(.mac)) { CosetApp.shared.newProject() }.buttonStyle(.borderedProminent)
+                        } else {
+                            Button(action.title(.mac)) { CosetApp.shared.openProject() }
+                        }
+                    }
+                }
+                .controlSize(.large).disabled(library.busy).padding(.top, 6)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: searching ? "magnifyingglass" : library.section.symbol)
+                    .font(.system(size: 30, weight: .light)).foregroundStyle(.secondary)
+                Text(library.section.empty(searching: searching, active: library.active))
+                    .font(.headline).multilineTextAlignment(.center)
+                if !searching {
+                    if library.section == .shared && !library.active {
+                        Button("Account…") { library.sheet = .account }
+                    } else if library.section == .projects && !library.pending.isEmpty {
+                        Button("View Invitations") { library.section = .invitations }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }
 
-struct ProjectRow: View {
-    @ObservedObject var library: ProjectLibrary
-    let project: WorkspaceProject
-    @State private var hovered = false
-    var body: some View {
-        let saved = library.locations[project.id]?.url
-        let date = Date(timeIntervalSince1970: Double(project.updated))
-        let stamp =
-            Calendar.current.isDateInToday(date)
-            ? date.formatted(date: .omitted, time: .shortened)
-            : date.formatted(.dateTime.month(.abbreviated).day().year())
-        HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9).fill(saved == nil ? Paint.panel : Paint.selected)
-                Image(systemName: saved == nil ? "doc.text" : "folder").font(.system(size: 17))
-                    .foregroundStyle(saved == nil ? Paint.body : Paint.accent)
-            }
-            .frame(width: 38, height: 40)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(project.name).lineLimit(1).font(.system(size: 14, weight: .semibold)).truncationMode(.middle)
-                Text(
-                    (project.owner == library.username ? "You" : "@" + project.owner) + "  ·  "
-                        + (saved == nil ? "In Coset" : "On this Mac")
-                )
-                .font(.system(size: 12)).foregroundStyle(Paint.faint).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            Text(stamp).foregroundStyle(Paint.faint).help(date.formatted())
-                .font(.system(size: 12)).frame(width: 92, alignment: .leading).lineLimit(1).minimumScaleFactor(0.9)
-            ToolButton("person.2", "People and invitations") { library.sheet = .people(project) }
-            Button("Open") { library.open(project) }.buttonStyle(OutlineButton()).disabled(library.busy)
-                .help(saved?.path ?? "Choose a working folder on this Mac")
-        }
-        .padding(.horizontal, 5).frame(height: 74).contentShape(Rectangle())
-        .background(hovered ? Paint.hover : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-        .onHover { hovered = $0 }
-        .onTapGesture(count: 2) { library.open(project) }
-        .contextMenu {
-            Button("Open") { library.open(project) }
-            Button("People…") { library.sheet = .people(project) }
-            if let saved {
-                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
-            } else {
-                Button("Use an Existing Empty Folder…") { library.open(project, chooseExisting: true) }
-            }
-        }
-    }
-}
 struct LibraryEmpty<Actions: View>: View {
     let symbol: String, title: String, bodyText: String
     @ViewBuilder let actions: () -> Actions

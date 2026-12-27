@@ -3,9 +3,9 @@
 # Only the one-time registration key goes to standard output.
 set -eu
 umask 077
-if [ "$#" -ne 0 ]; then
-    echo "Usage: coset-key" >&2
+if [ "$#" -gt 1 ]; then
+    echo "Usage: coset-key [valid-hours]" >&2
     exit 2
 fi
 systemctl is-active --quiet coset-relay.service
-exec /usr/local/libexec/coset-relay issue-activation --store /var/lib/coset-relay/relay.sqlite
+exec /usr/local/libexec/coset-relay issue-activation --valid-hours "${1:-168}" --store /var/lib/coset-relay/relay.sqlite

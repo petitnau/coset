@@ -14,6 +14,12 @@ use std::time::Duration;
 
 use crate::wire::Member;
 
+mod devices;
+mod projects;
+pub use devices::{approve_on_server, suspend_on_server};
+pub(crate) use devices::{removed, touch};
+pub(crate) use projects::{needs_review_client, reviewer};
+
 pub fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch("PRAGMA foreign_keys=ON;
         PRAGMA secure_delete=ON;
@@ -21,6 +27,9 @@ pub fn initialize(db: &Connection) -> Result<()> {
             username TEXT PRIMARY KEY, verifier TEXT NOT NULL UNIQUE,
             public_key TEXT NOT NULL UNIQUE, created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS activations(verifier TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS activation_expiry(
+            verifier TEXT PRIMARY KEY REFERENCES activations(verifier) ON DELETE CASCADE,
+            expires INTEGER NOT NULL) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS projects(
             room TEXT PRIMARY KEY REFERENCES rooms(room), name TEXT NOT NULL,
             owner TEXT NOT NULL REFERENCES accounts(username),
@@ -33,7 +42,8 @@ pub fn initialize(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS frame_info(
             seq INTEGER PRIMARY KEY REFERENCES frames(seq), received INTEGER NOT NULL,
             uploader TEXT NOT NULL);")?;
-    Ok(())
+    projects::initialize(db)?;
+    devices::initialize(db)
 }
 
 pub fn username(s: &str) -> Result<String> {
@@ -91,7 +101,22 @@ fn activation_hash(code: &str) -> String {
         .collect();
     digest(format!("registration:{}", code.to_ascii_uppercase()).as_bytes())
 }
+#[cfg(test)]
 fn new_key(db: &Connection) -> Result<String> {
+    issue(db, 168)
+}
+
+fn issue(db: &Connection, valid_hours: u32) -> Result<String> {
+    ensure!(
+        (1..=720).contains(&valid_hours),
+        "Choose a lifetime from 1 to 720 hours"
+    );
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM activations WHERE verifier IN
+        (SELECT verifier FROM activation_expiry WHERE expires<=unixepoch())",
+        [],
+    )?;
     // 30 unambiguous base32 digits (150 random bits), grouped for manual entry.
     const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let mut code = String::from("COSET");
@@ -101,18 +126,22 @@ fn new_key(db: &Connection) -> Result<String> {
         }
         code.push(ALPHABET[(b & 31) as usize] as char);
     }
-    db.execute(
-        "INSERT INTO activations(verifier) VALUES(?)",
-        [activation_hash(&code)],
+    let tag = activation_hash(&code);
+    tx.execute("INSERT INTO activations(verifier) VALUES(?)", [&tag])?;
+    tx.execute(
+        "INSERT INTO activation_expiry(verifier,expires) VALUES(?,unixepoch()+?*3600)",
+        params![tag, valid_hours],
     )?;
+    tx.commit()?;
     Ok(code)
 }
 
 /// Local server access only. The network protocol cannot mint or list keys.
-pub fn issue_on_server(path: &Path) -> Result<String> {
+pub fn issue_on_server(path: &Path, valid_hours: u32) -> Result<String> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_secs(8))?;
-    new_key(&db)
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
+    issue(&db, valid_hours)
 }
 
 fn activate(db: &Connection, v: &Value, who: &str) -> Result<Value> {
@@ -124,10 +153,12 @@ fn activate(db: &Connection, v: &Value, who: &str) -> Result<Value> {
     // back if the name is taken or any later part of the signup fails.
     ensure!(
         db.execute(
-            "DELETE FROM activations WHERE verifier=?",
+            "DELETE FROM activations WHERE verifier=? AND NOT EXISTS
+             (SELECT 1 FROM activation_expiry e
+              WHERE e.verifier=activations.verifier AND e.expires<=unixepoch())",
             [activation_hash(code)]
         )? == 1,
-        "This activation key is invalid or has already been used."
+        "This activation key is invalid, expired or already used."
     );
     ensure!(
         !db.query_row(
@@ -146,18 +177,34 @@ fn activate(db: &Connection, v: &Value, who: &str) -> Result<Value> {
 
 fn list(db: &Connection, who: &str) -> Result<Value> {
     let mut rows = db.prepare(
-        "SELECT p.room,p.name,p.owner,p.updated,m.access_hash IS NULL,m.invited
-          FROM members m JOIN projects p ON p.room=m.room WHERE m.username=?
+        "SELECT p.room,p.name,p.owner,p.updated,m.access_hash IS NULL,m.invited,
+          coalesce(o.archived,0),coalesce(o.reviewer,0),t.target,t.offer,t.leave_after,u.expected
+          FROM members m JOIN projects p ON p.room=m.room
+          LEFT JOIN member_options o ON o.username=m.username AND o.room=m.room
+          LEFT JOIN owner_offers t ON t.room=m.room
+          LEFT JOIN initial_upload u ON u.room=m.room WHERE m.username=?
           ORDER BY p.updated DESC,p.room",
     )?;
     let projects=rows.query_map([who],|r|Ok(json!({
         "id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"owner":r.get::<_,String>(2)?,
-        "updated":r.get::<_,i64>(3)?,"pending":r.get::<_,bool>(4)?,"invited":r.get::<_,i64>(5)?
+        "updated":r.get::<_,i64>(3)?,"pending":r.get::<_,bool>(4)?,"invited":r.get::<_,i64>(5)?,
+        "archived":r.get::<_,bool>(6)?,"reviewer":r.get::<_,bool>(7)?,
+        "successor":r.get::<_,Option<String>>(8)?,"offer":r.get::<_,Option<String>>(9)?,
+        "leaving":r.get::<_,Option<bool>>(10)?,"uploading":r.get::<_,Option<i64>>(11)?.is_some()
     })))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"username":who,"projects":projects}))
+    Ok(json!({"username":who,"projects":projects,"deviceAccess":1,"projectAccess":1}))
 }
 
-fn create(db: &Connection, v: &Value, who: &str, room: &str) -> Result<()> {
+fn membership_ticket(v: &Value, room: &str, who: &str) -> Result<String> {
+    let access = ticket(v, room, who)?;
+    Ok(if v.get("device").is_some() {
+        devices::MEMBER.to_owned()
+    } else {
+        access
+    })
+}
+
+pub(crate) fn project_name(v: &Value) -> Result<&str> {
     let name = field(v, "name")?.trim();
     ensure!(
         !name.is_empty()
@@ -168,15 +215,29 @@ fn create(db: &Connection, v: &Value, who: &str, room: &str) -> Result<()> {
             && !name.chars().any(|c| c.is_control()),
         "Choose a project name of 1–80 characters without slashes or colons."
     );
+    Ok(name)
+}
+fn create(db: &Connection, v: &Value, who: &str, room: &str) -> Result<()> {
+    let name = project_name(v)?;
     let sealed = fixed(v, "sealed", 80)?;
-    let auth = ticket(v, room, who)?;
-    let first =
-        decode(field(v, "first")?).map_err(|_| anyhow::anyhow!("Check the first document."))?;
-    validate_packet(&first)?;
-    ensure!(
-        first[0] == CHANGE && first.len() <= 32768,
-        "Expected a small starter document."
-    );
+    let auth = membership_ticket(v, room, who)?;
+    let first = if v["op"] == "publish" {
+        ensure!(
+            v["events"]
+                .as_i64()
+                .is_some_and(|n| (1..=100_000_000).contains(&n)),
+            "Choose a project with saved files."
+        );
+        None
+    } else {
+        let data = decode(field(v, "first")?).context("Check the first document.")?;
+        validate_packet(&data)?;
+        ensure!(
+            data[0] == CHANGE && data.len() <= 32768,
+            "Expected a small starter document."
+        );
+        Some(data)
+    };
     let existing: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM rooms WHERE room=?)",
         [room],
@@ -206,20 +267,38 @@ fn create(db: &Connection, v: &Value, who: &str, room: &str) -> Result<()> {
         "INSERT INTO members VALUES(?,?,?,?,unixepoch())",
         params![room, who, sealed, auth],
     )?;
-    db.execute(
-        "INSERT INTO frames(room,tag,data) VALUES(?,?,?)",
-        params![room, &first[1..33], first],
-    )?;
-    record_receipt(db, who)?;
+    if let Some(first) = first {
+        db.execute(
+            "INSERT INTO frames(room,tag,data) VALUES(?,?,?)",
+            params![room, &first[1..33], first],
+        )?;
+        record_receipt(db, who)?;
+    } else {
+        db.execute(
+            "INSERT INTO initial_upload VALUES(?,?)",
+            params![room, v["events"].as_i64()],
+        )?;
+    }
     Ok(())
 }
 
 /// Called only after inserting a new frame, in the same SQLite transaction.
 /// A duplicate or a surviving peer's replay must never rewrite a receipt.
 pub(crate) fn record_receipt(db: &Connection, username: &str) -> Result<()> {
+    let seq = db.last_insert_rowid();
     db.execute(
         "INSERT INTO frame_info(seq,received,uploader) VALUES(?,?,?)",
-        params![db.last_insert_rowid(), crate::store::now_ms(), username],
+        params![seq, crate::store::now_ms(), username],
+    )?;
+    db.execute(
+        "INSERT INTO project_usage SELECT room,length(data),1 FROM frames WHERE seq=?
+            ON CONFLICT(room) DO UPDATE SET bytes=bytes+excluded.bytes, entries=entries+1",
+        [seq],
+    )?;
+    db.execute(
+        "DELETE FROM initial_upload WHERE room=(SELECT room FROM frames WHERE seq=?)
+         AND expected <= (SELECT entries FROM project_usage WHERE room=initial_upload.room)",
+        [seq],
     )?;
     Ok(())
 }
@@ -243,11 +322,18 @@ fn open(db: &Connection, who: &str, room: &str) -> Result<Value> {
        params![room,who],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
         .optional()?.context("You do not have access to this project.")?;
     let mut query = db.prepare(
-        "SELECT username,access_hash IS NULL FROM members WHERE room=? ORDER BY username",
+        "SELECT m.username,m.access_hash IS NULL,coalesce(o.reviewer,0),
+         CASE WHEN t.target=?2 THEN a.public_key ELSE NULL END FROM members m
+         LEFT JOIN member_options o ON o.room=m.room AND o.username=m.username
+         JOIN accounts a ON m.username=a.username LEFT JOIN owner_offers t ON t.room=m.room
+         WHERE m.room=?1 ORDER BY m.username",
     )?;
     let members = query
-        .query_map([room], |r| {
-            Ok(json!({"username":r.get::<_,String>(0)?,"pending":r.get::<_,bool>(1)?}))
+        .query_map(params![room, who], |r| {
+            Ok(
+                json!({"username":r.get::<_,String>(0)?,"pending":r.get::<_,bool>(1)?,
+                "reviewer":r.get::<_,bool>(2)?,"public":r.get::<_,Option<String>>(3)?}),
+            )
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"id":room,"owner":owner,"sealed":sealed,"public":public,"members":members}))
@@ -264,14 +350,19 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
     if op == "activate" {
         return activate(db, v, who);
     }
-    let public: String = db
-        .query_row(
-            "SELECT public_key FROM accounts WHERE username=? AND verifier=?",
-            params![who, account(v)?],
-            |r| r.get(0),
-        )
-        .optional()?
-        .context("This account could not be verified.")?;
+    if matches!(
+        op,
+        "devices"
+            | "recoveryDevices"
+            | "deviceOperation"
+            | "checkSetup"
+            | "enableDevices"
+            | "enrollDevice"
+            | "removeDevice"
+    ) {
+        return devices::manage(db, who, op, v);
+    }
+    let public = devices::authenticate(db, who, v)?;
     match op {
         "list" => return list(db, who),
         "identity" => return Ok(json!({"username":who,"public":public})),
@@ -279,12 +370,29 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
     }
     let room = room_id(field(v, "room")?)?;
     match op {
-        "create" => create(db, v, who, room)?,
-        "open" => return open(db, who, room),
+        "publish" | "create" => {
+            create(db, v, who, room)?;
+            devices::grant(db, who, v, room)?;
+        }
+        "open" => {
+            let result = open(db, who, room)?;
+            if v.get("ticket").is_some() {
+                devices::grant(db, who, v, room)?;
+            }
+            return Ok(result);
+        }
         "accept" => {
-            let access = ticket(v, room, who)?;
+            if reviewer(db, room, who)? {
+                ensure!(
+                    v["reviewClient"] == true,
+                    "Update Coset to join as a reviewer."
+                );
+                db.execute("INSERT OR IGNORE INTO review_rooms VALUES(?)", [room])?;
+            }
+            let access = membership_ticket(v, room, who)?;
             ensure!(db.execute("UPDATE members SET access_hash=? WHERE room=? AND username=? AND (access_hash IS NULL OR access_hash=?)",
                 params![access,room,who,access])?==1,"Invitation no longer available.");
+            devices::grant(db, who, v, room)?;
         }
         "decline" => {
             ensure!(
@@ -295,7 +403,11 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                 "Invitation no longer available."
             );
         }
-        "lookup" | "invite" | "remove" => {
+        "archive" | "leave" | "renameProject" | "offerOwnership" | "cancelOwnership"
+        | "acceptOwnership" | "deleteProject" => {
+            projects::manage(db, who, room, op, v)?;
+        }
+        "lookup" | "invite" | "inviteReviewer" | "remove" => {
             owner(db, who, room)?;
             let target = username(field(v, "target")?)?;
             ensure!(target != who, "You already own this project.");
@@ -308,6 +420,7 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                     "That person is no longer on the project."
                 );
             } else {
+                projects::require_ready(db, room)?;
                 let key: String = db
                     .query_row(
                         "SELECT public_key FROM accounts WHERE username=?",
@@ -331,6 +444,7 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
                     )? == 1,
                     "This person already has access or a pending invitation."
                 );
+                projects::invitation(db, v, room, &target)?;
             }
             return open(db, who, room);
         }
@@ -355,8 +469,12 @@ pub fn permitted(db: &Connection, room: &str, m: &Member) -> Result<bool> {
     }
     let auth = access(room, &m.username, &m.ticket);
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM members WHERE room=? AND username=? AND access_hash=?)",
-        params![room, m.username, auth],
+        "SELECT EXISTS(SELECT 1 FROM members m WHERE m.room=?1 AND m.username=?2
+        AND NOT EXISTS(SELECT 1 FROM account_holds WHERE username=?2)
+        AND ((?4 IS NULL AND m.access_hash=?3 AND NOT EXISTS(SELECT 1 FROM device_accounts WHERE username=?2))
+          OR (m.access_hash=?5 AND EXISTS(SELECT 1 FROM device_grants g JOIN devices d USING(username,device)
+              WHERE g.room=?1 AND g.username=?2 AND g.access_hash=?3 AND g.device=?4 AND d.removed IS NULL))))",
+        params![room, m.username, auth, m.device,devices::MEMBER],
         |r| r.get(0),
     )?)
 }
@@ -370,6 +488,28 @@ mod tests {
         json!({"op":"activate","type":"directory","version":2,"username":who,"key":key,
                "public":encode(&random::<32>()),"token":encode(&random::<32>())})
     }
+    #[test]
+    fn registration_deadline_and_legacy_keys() -> Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        initialize(&c)?;
+        let key = issue(&c, 1)?;
+        c.execute("UPDATE activation_expiry SET expires=unixepoch()-1", [])?;
+        assert!(handle(&mut c, &registration(&key, "expired")).is_err());
+        assert!(issue(&c, 0).is_err());
+        assert!(issue(&c, 721).is_err());
+        let next = issue(&c, 3)?;
+        let remaining: i64 = c.query_row("SELECT count(*) FROM activations", [], |r| r.get(0))?;
+        assert_eq!(remaining, 1);
+        handle(&mut c, &registration(&next, "francis"))?;
+        let count: i64 = c.query_row("SELECT count(*) FROM activation_expiry", [], |r| r.get(0))?;
+        assert_eq!(count, 0);
+        // A previously issued key has no expiry record.
+        c.execute("INSERT INTO activations VALUES(?)", [activation_hash(&key)])?;
+        handle(&mut c, &registration(&key, "earlier"))?;
+        assert!(handle(&mut c, &registration(&key, "again")).is_err());
+        Ok(())
+    }
+
     #[test]
     fn normalization_and_transactional_consumption() -> Result<()> {
         for name in [

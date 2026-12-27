@@ -1,7 +1,7 @@
 use crate::store::{Store, PRESENCE};
 use crate::wire::{endpoint, websocket_config, Control, Hello, Member, Receipt};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use coset_core::records::RecordKey;
+use coset_core::records::{RecordKey, ASSET, BRANCH_REVIEW, CHANGE, REVIEW};
 use coset_core::{digest, encode};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -21,11 +21,14 @@ pub enum Signal {
     Presence(Vec<u8>),
 }
 pub enum Input {
+    AccessRemoved,
+    Role(bool),
     Received {
         kind: u8,
         body: Vec<u8>,
         epoch: String,
-        ack: oneshot::Sender<Result<()>>,
+        review: Option<String>,
+        ack: oneshot::Sender<Result<bool>>,
     },
     Presence(Vec<u8>),
     Status {
@@ -102,6 +105,10 @@ impl Link {
             let at = Instant::now();
             let reason = match self.attempt().await {
                 Ok(()) => "Disconnected".to_string(),
+                Err(e) if e.is::<Removed>() => {
+                    let _ = self.emit(Input::AccessRemoved).await;
+                    break;
+                }
                 Err(e) => format!("{e:#}"),
             };
             if self.status(false, false, &reason).await.is_err() {
@@ -128,12 +135,13 @@ impl Link {
         .context("Connection timed out")??;
         // Old helpers persisted the download cursor without the mapping.
         // Re-read that prefix once. Incoming records deduplicate against the
-        // existing local journal, including edits this Mac uploaded earlier.
+        // existing local journal, including edits this computer uploaded earlier.
         let same_epoch = db.get::<String>("shared_epoch")?.as_ref() == Some(&state.epoch);
         let cached = if same_epoch { db.shared_through()? } else { 0 };
         let hello = Hello {
             version: 2,
             timeline: true,
+            reviews: true,
             room,
             epoch: state.epoch.clone(),
             after: cached,
@@ -144,22 +152,25 @@ impl Link {
         let initial = timeout(Duration::from_secs(12), ws.next())
             .await?
             .context("Relay closed")??;
-        let (epoch, through, timeline) = match serde_json::from_str::<Control>(initial.to_text()?)?
-        {
-            Control::Welcome {
-                epoch,
-                through,
-                timeline,
-            } => (epoch, through, timeline),
-            Control::Error { message } => bail!("{message}"),
-            _ => bail!("Bad relay handshake"),
-        };
+        let (epoch, through, timeline, reviewer) =
+            match serde_json::from_str::<Control>(initial.to_text()?)? {
+                Control::Welcome {
+                    epoch,
+                    through,
+                    timeline,
+                    reviewer,
+                } => (epoch, through, timeline, reviewer),
+                Control::Error { message } => bail!("{message}"),
+                Control::AccessRemoved => return Err(Removed.into()),
+                _ => bail!("Bad relay handshake"),
+            };
         ensure!(
             epoch.len() <= 128 && !epoch.is_empty() && through >= 0,
             "Invalid relay epoch"
         );
+        self.emit(Input::Role(reviewer)).await?;
         if state.epoch != epoch || cached > through || !same_epoch {
-            let tx = db.0.unchecked_transaction()?;
+            let tx = db.write_transaction()?;
             if state.epoch != epoch || state.read > through || cached > through {
                 state.sent = 0;
                 state.last_upload = None;
@@ -191,12 +202,25 @@ impl Link {
         loop {
             while dirty && waiting.len() < 24 && pending_bytes < 262_144 && state.read >= through {
                 let sent = waiting.back().map(|(_, seq, _)| *seq).unwrap_or(state.sent);
-                if let Some(record) = db.next(sent, &epoch)? {
+                if let Some(record) = if reviewer {
+                    db.next_review(sent)?
+                } else {
+                    db.next(sent, &epoch)?
+                } {
                     if synced {
                         self.status(true, false, "Sending edits").await?;
                         synced = false;
                     }
-                    let packet = self.key.seal(record.kind, &record.bytes)?;
+                    let kind = if reviewer {
+                        if record.kind == CHANGE {
+                            REVIEW
+                        } else {
+                            BRANCH_REVIEW
+                        }
+                    } else {
+                        record.kind
+                    };
+                    let packet = self.key.seal(kind, &record.bytes)?;
                     pending_bytes += packet.len();
                     waiting.push_back((encode(&packet[1..33]), record.seq, packet.len()));
                     timeout(
@@ -249,16 +273,25 @@ impl Link {
                                 let (receipt,packet) = if timeline {
                                     Receipt::read(&frame[8..])?
                                 } else { (None,&frame[8..]) };
-                                let (kind,body)=self.key.open(packet)?;
+                                let (wire_kind,body)=self.key.open(packet)?;
+                                let (kind,review) = match wire_kind {
+                                    REVIEW=>(CHANGE,Some(receipt.as_ref().map(|r|r.uploaded_by.clone()).unwrap_or_default())),
+                                    BRANCH_REVIEW=>(ASSET,Some(receipt.as_ref().map(|r|r.uploaded_by.clone()).unwrap_or_default())),
+                                    _=>(wire_kind,None)
+                                };
                                 let hash = digest(&body);
                                 ensure!(kind!=PRESENCE&&seq>state.read,"Out of sequence");
                                 let (tx,rx)=oneshot::channel();
-                                self.emit(Input::Received{kind,body,epoch:epoch.clone(),ack:tx}).await?;
-                                rx.await??;
+                                self.emit(Input::Received{kind,body,review,epoch:epoch.clone(),ack:tx}).await?;
+                                let accepted=rx.await??;
                                 // A crash between journal append and mapping is safe.
                                 // Never advance the cursor without a durable mapping.
-                                let tx = db.0.unchecked_transaction()?;
-                                db.map_receipt(seq,kind,&hash,receipt.as_ref())?;
+                                let tx = db.write_transaction()?;
+                                if accepted {
+                                    db.map_receipt(seq,kind,&hash,receipt.as_ref())?;
+                                } else {
+                                    db.0.execute("INSERT OR REPLACE INTO ignored_reviews VALUES(?)",[seq])?;
+                                }
                                 state.read=seq;
                                 db.set(&index,&state)?;
                                 tx.commit()?;
@@ -274,6 +307,7 @@ impl Link {
                                 db.set(&index,&state)?;
                             }
                             Control::Error{message}=>bail!("{message}"),
+                            Control::AccessRemoved=>return Err(Removed.into()),
                             _=>bail!("Unexpected control"),
                         }
                         _=>bail!("Unsupported packet"),
@@ -283,6 +317,15 @@ impl Link {
         }
     }
 }
+
+#[derive(Debug)]
+struct Removed;
+impl std::fmt::Display for Removed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Access removed")
+    }
+}
+impl std::error::Error for Removed {}
 
 #[cfg(test)]
 mod tests {

@@ -94,7 +94,18 @@ t1 = replace(t1, '''    t1_read_subrs();
     t1_subset_end();''', '''    coset_type1_header();
     coset_subset();''')
 entry = 'void writet1(fd_entry *fd)'
-emit('pdftexdir/writet1.c', replace(t1, entry, (here / 'font-cache.inc').read_text() + '\n\n' + entry))
+cache = (here / 'font-cache.inc').read_text()
+if sys.platform.startswith("linux"):
+    # Keep the generated Apple source byte-for-byte stable. writet1.c
+    # embeds line numbers in assertions, including after this injection.
+    cache = 'extern int coset_descriptor_path(int, char *);\n' + cache
+    cache = replace(cache, 'fcntl(fileno(t1_file), F_GETPATH, location)',
+                    'coset_descriptor_path(fileno(t1_file), location)')
+    cache = replace(cache, 'strncmp(location, "/usr/local/texlive/", sizeof("/usr/local/texlive/")-1)',
+                    '''(strncmp(location, "/usr/share/texlive/", sizeof("/usr/share/texlive/")-1)
+            && strncmp(location, "/usr/share/texmf/", sizeof("/usr/share/texmf/")-1))''')
+    cache = replace(cache, 's.st_ctimespec', 's.st_ctim')
+emit('pdftexdir/writet1.c', replace(t1, entry, cache + '\n\n' + entry))
 
 util = (src / 'pdftexdir/utils.c').read_text()
 emit('pdftexdir/utils.c', replace(util, 'void fb_flush(void)', '''void coset_append(const unsigned char *src, unsigned len)

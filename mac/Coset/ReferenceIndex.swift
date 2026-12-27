@@ -35,8 +35,9 @@ struct ReferenceIndex {
     let order: [String]
     let files: [ProjectFile]
     let master: String
-    let theorems: [String: String]
+    let theorems: [String: TeXReferences.Theorem]
     let inputs: [String: [String]]
+    let inputFiles: [String: [String: String]]
     let targets: [ReferenceTarget]
     let unlabelled: [ReferenceTarget]
     let reserved: Set<String>
@@ -44,8 +45,11 @@ struct ReferenceIndex {
     let catalog: CommandCatalog
 
     func keyProblem(_ key: String) -> String? {
-        if key.isEmpty { return "Enter a label key." }
         if reserved.contains(key) { return "This key already belongs to a label in the paper." }
+        return Self.invalidKey(key)
+    }
+    static func invalidKey(_ key: String) -> String? {
+        if key.isEmpty { return "Enter a label key." }
         if key.utf8.count > 128 { return "Use a shorter key (up to 128 characters)." }
         let allowed = CharacterSet(
             charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_:./")
@@ -245,16 +249,23 @@ struct ReferenceIndex {
             var targets = [ReferenceTarget]()
             var unlabelled = [ReferenceTarget]()
             var reserved = Set<String>()
-            var declarations = [String: String]()
+            var declarations = [String: TeXReferences.Theorem]()
             var inputs = [String: [String]]()
+            var inputFiles = [String: [String: String]]()
             for doc in original.docs.values { reserved.formUnion(doc.labels.map(\.key)) }
             if !input.proposals.isEmpty {
                 for doc in reviewed.docs.values { reserved.formUnion(doc.labels.map(\.key)) }
             }
             for file in visible.order {
                 guard let doc = visible.docs[file] else { continue }
-                declarations.merge(doc.theorems) { prior, next in prior == next ? prior : "" }
-                inputs[file] = doc.includes.compactMap { linked($0, from: file) }
+                declarations.merge(doc.theorems) { prior, next in
+                    prior == next ? prior : TeXReferences.Theorem(title: "", numbered: false)
+                }
+                inputs[file] = doc.includes.compactMap { path in
+                    guard let next = linked(path, from: file) else { return nil }
+                    inputFiles[file, default: [:]][path] = next
+                    return next
+                }
             }
             for file in visible.order {
                 guard let doc = visible.docs[file], let path = paths[file] else { continue }
@@ -293,8 +304,8 @@ struct ReferenceIndex {
                     var kind = site.kind
                     if let env = site.environment {
                         if let declared = declarations[env] {
-                            guard !declared.isEmpty else { continue }
-                            kind = declared
+                            guard let title = declared.labelKind else { continue }
+                            kind = title
                         } else {
                             // Exclude arbitrary wrappers and multi-row maths,
                             // where we cannot infer a unique numbered object.
@@ -322,12 +333,35 @@ struct ReferenceIndex {
             return ReferenceIndex(
                 documents: visible.docs, order: visible.order, files: input.files, master: input.master,
                 theorems: declarations,
-                inputs: inputs, targets: targets, unlabelled: unlabelled, reserved: reserved,
+                inputs: inputs, inputFiles: inputFiles, targets: targets, unlabelled: unlabelled, reserved: reserved,
                 citations: bibliography.build(
                     input, paths: paths, visible: visible.bib, approved: Set(original.bib)),
                 catalog: commands.build(
                     input, base: base, paths: paths, visible: visible.order, docs: visible.docs,
                     approved: original.order, originals: original.docs))
         }
+    }
+}
+
+extension ReferenceArgument {
+    /// Plan both halves in the same edition. TextKit and Qt commit them as
+    /// one replica transaction without switching to the definition file.
+    func insertingLabel(_ key: String, for target: ReferenceTarget, from fileID: String) throws
+        -> ([(file: String, changes: [SourceEdit])], Int, SourceEdit)
+    {
+        let (use, after) = completion(key)
+        let label = SourceEdit(at: NSMaxRange(target.label.range), "\\label{\(key)}")
+        let sameFile = target.file == fileID
+        let caret = after + (sameFile && label.range.location <= use.range.location ? label.text.utf16.count : 0)
+        var groups = [(file: String, changes: [SourceEdit])]()
+        if sameFile {
+            guard NSMaxRange(use.range) <= target.label.range.location || use.range.location >= label.range.location
+            else { throw CosetError("Choose a reference outside the heading being labelled.") }
+            groups.append((fileID, [use, label].sorted { $0.range.location < $1.range.location }))
+        } else {
+            groups.append((fileID, [use]))
+            groups.append((target.file, [label]))
+        }
+        return (groups, caret, use)
     }
 }

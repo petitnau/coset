@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 mod branch;
 pub use branch::Passage;
 mod comments;
+mod permissions;
 mod tracked;
 use tracked::TRACKED;
 
@@ -100,6 +101,57 @@ fn string<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
 }
 
 impl Replica {
+    /// Convert one selection in External Changes into a single, review-only
+    /// change, even if the user checked several separate passages.
+    pub fn propose_reviewed(&mut self, id: &str, edits: &[ReviewedEdit], time: u64) -> Result<()> {
+        ensure!(
+            !edits.is_empty() && edits.len() <= 1500,
+            "Choose a smaller selection."
+        );
+        let file = self.object(id)?;
+        let text = self.text(id)?.encode_utf16().collect::<Vec<_>>();
+        let mut proposals = Vec::new();
+        let mut previous = 0;
+        let mut size = 0;
+        for edit in edits {
+            let end = edit.start.checked_add(edit.delete).context(STALE)?;
+            ensure!(edit.start >= previous && end <= text.len(), STALE);
+            previous = end;
+            let mut proposal = Proposal {
+                a: self.mark(id, edit.start)?,
+                b: self.mark(id, end)?,
+                original: String::from_utf16(&text[edit.start..end])?,
+                replacement: edit.text.clone(),
+                note: Note {
+                    author: self.writer().unwrap_or("").to_owned(),
+                    time,
+                    text: String::new(),
+                },
+                last: None,
+            };
+            ensure!(
+                proposal.valid(),
+                "Each suggested passage can be up to 64 KiB."
+            );
+            proposal.pin_last(self, id, end)?;
+            let json = serde_json::to_string(&proposal)?;
+            size += json.len();
+            ensure!(size <= 4 * 1024 * 1024, "Propose fewer changes at once.");
+            proposals.push(json);
+        }
+        for json in proposals {
+            let key = format!("{PREFIX}{}", uid());
+            let obj = self.doc.put_object(&file, key.as_str(), ObjType::Map)?;
+            self.doc.put(&obj, "data", json)?;
+        }
+        self.doc.commit_with(
+            CommitOptions::default()
+                .with_message(history::SUGGEST)
+                .with_time((time / 1000) as i64),
+        );
+        Ok(())
+    }
+
     fn review_note(&self, v: &Value) -> Result<Note> {
         let text = string(v, "comment")?.trim();
         ensure!(
@@ -280,7 +332,28 @@ impl Replica {
     pub(crate) fn suggestion_request(&mut self, id: &str, op: &str, v: &Value) -> Result<Value> {
         let file = self.object(id)?;
         if op == "suggestions" {
-            return self.list_suggestions(&file, v);
+            let mut rows = self.list_suggestions(&file, v)?;
+            // A native client can ask for the same validated UTF-16 range used
+            // by acceptance. Never locate a moved passage by its text alone.
+            if v["ranges"] == true {
+                let items = rows["items"]
+                    .as_array_mut()
+                    .context("Missing discussion list")?;
+                if !items.is_empty() {
+                    let source: Vec<_> = self.text(id)?.encode_utf16().collect();
+                    for row in items {
+                        if row["placement"]["ambiguous"] == true {
+                            continue;
+                        }
+                        let proposal: Proposal = serde_json::from_value(row["proposal"].clone())?;
+                        if let Ok((start, end)) = proposal.span(self, id, &source) {
+                            row["start"] = json!(start);
+                            row["end"] = json!(end);
+                        }
+                    }
+                }
+            }
+            return Ok(rows);
         }
         ensure!(
             self.entries()?.iter().any(|f| f.id == id && f.is_text()),

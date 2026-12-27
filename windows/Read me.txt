@@ -1,0 +1,26 @@
+Coset for Windows x64
+
+This private build is unsigned. After installing, open Coset from Start.
+You can also use Open with in File Explorer for .tex, .ltx and .bib files.
+Setup leaves your default editor unchanged.
+For a portable copy, extract the entire ZIP into a new local folder.
+Keep the files together and run Coset.exe.
+
+Choose Example Paper to try the sample or open a copy of your own paper.
+You can edit local papers without an account.
+
+To compile papers, choose Get TeX Live in the preview and install TeX Live
+in its standard location. Choose Check Again when the installer finishes.
+The first build takes longer while Coset prepares its own TeX runtime.
+Use Help → TeX Live Setup to check pdfLaTeX and BibTeX.
+
+Git is optional. Choose Get Git for Windows in the Git panel and install
+it in its standard location. Refresh the panel when it finishes.
+
+Keep an independent backup of important work. This test build has no public
+Windows update feed. Quit Coset before upgrading. Run the new installer
+or extract the next portable ZIP into its own folder. Your papers stay
+in the folders you chose.
+
+SHA256SUMS.txt lists the bundled files. Licenses contains third-party
+notices and component origins.

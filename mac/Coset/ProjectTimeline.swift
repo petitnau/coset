@@ -2,111 +2,6 @@ import AppKit
 import Foundation
 import ImageIO
 
-/// Sequence numbers order the timeline. Only immutable heads identify the
-/// actual contents, in particular when somebody names an older draft.
-struct ProjectVersion: Identifiable {
-    let id: Int
-    let first: Int
-    let count: Int
-    let heads: [String]
-    let prior: [String]
-    let kind: String
-    let name: String
-    let author: ChangeAuthor
-    let received: Date?
-    let paths: [String]
-    let fileCount: Int
-
-    init(_ row: JSON) {
-        id = row.int("seq")
-        first = row.int("first")
-        count = row.int("count")
-        heads = row["version"] as? [String] ?? []
-        prior = row["prior"] as? [String] ?? []
-        kind = row.str("kind")
-        name = row.str("name")
-        author = ChangeAuthor(row)
-        received = (row["received"] as? Int).map { Date(timeIntervalSince1970: Double($0) / 1000) }
-        paths = row["paths"] as? [String] ?? []
-        fileCount = row.int("fileCount")
-    }
-    var title: String {
-        switch kind {
-        case "named": return name
-        case "start": return "First version"
-        case "external": return "External save"
-        case "delete": return "File deleted"
-        case "rename": return "File renamed"
-        case "create": return "File added"
-        case "restore": return "Restored content"
-        case "suggest": return "Proposed change"
-        case "discuss": return "Comment"
-        case "accept": return "Accepted suggestion"
-        case "close": return "Closed review"
-        case "reopen": return "Reopened review"
-        case "before": return name
-        default: return count > 1 ? "\(count) edits" : "Edit"
-        }
-    }
-    var symbol: String {
-        switch kind {
-        case "named": return "bookmark.fill"
-        case "start": return "doc.badge.plus"
-        case "external": return "square.and.arrow.down"
-        case "delete": return "trash"
-        case "rename": return "pencil.line"
-        case "create": return "plus.square"
-        case "restore", "before": return "arrow.uturn.backward"
-        case "suggest": return "square.and.pencil"
-        case "discuss": return "text.bubble"
-        case "accept": return "checkmark.circle"
-        case "close": return "bubble.left"
-        case "reopen": return "arrow.uturn.backward.bubble"
-        default: return "pencil"
-        }
-    }
-    var when: String {
-        received?.formatted(date: .abbreviated, time: .standard) ?? "Version \(id)"
-    }
-    var label: String {
-        if kind == "before" { return title }
-        if received == nil { return "\(title) · \(when)" }
-        return "\(title) · \(when) · #\(id)"
-    }
-    var shortLabel: String {
-        if kind == "named" || kind == "before" { return title }
-        if let received { return "\(title) · \(received.formatted(date: .omitted, time: .standard)) · #\(id)" }
-        return "\(title) · \(when)"
-    }
-    var detail: String {
-        guard let path = paths.first else { return "" }
-        return fileCount > 1 ? "\(path)  +\(fileCount - 1)" : path
-    }
-    var previous: ProjectVersion? {
-        guard !prior.isEmpty else { return nil }
-        return ProjectVersion([
-            "seq": -id, "kind": "before", "name": "Before \(title.lowercased()) · \(when)",
-            "version": prior,
-        ])
-    }
-}
-
-/// A file can be missing on either side or have a different name. Never
-/// compare two unrelated files just because their paths happen to coincide.
-struct VersionFile: Identifiable {
-    let id: String
-    let selected: ProjectFile?
-    let reference: ProjectFile?
-    var file: ProjectFile { selected ?? reference! }
-    var changed: Bool { selected != reference }
-    var description: String {
-        if selected == nil { return "Only in comparison" }
-        if reference == nil { return "Only in version" }
-        if selected?.path != reference?.path { return "Renamed" }
-        return changed ? "Changed" : ""
-    }
-}
-
 final class ProjectTimeline: ObservableObject {
     struct Comparison {
         let entry: VersionFile
@@ -128,6 +23,10 @@ final class ProjectTimeline: ObservableObject {
     private var ticket = 0
     private var generation = ""
     private var through = 0
+    private var listing = 0
+    private var compareEditsToCurrent = false
+    @Published private(set) var details = [Int: [ProjectVersion]]()
+    @Published private(set) var readingSteps = Set<Int>()
     private var currentSeq = 0
     private var pendingName: (name: String, heads: [String])?
     private var cached: FileHistory.Proposal?
@@ -161,16 +60,24 @@ final class ProjectTimeline: ObservableObject {
     }
     var canWrite: Bool {
         guard let p = project else { return false }
-        return !loading && !applying && p.isConnected && p.unsent == 0 && p.syncError.isEmpty
+        return !p.reviewer && !loading && !applying && p.isConnected && p.unsent == 0 && p.syncError.isEmpty
+            && !p.checkoutBlocked && !p.switchingBranch && !p.exporting
     }
-    var canRestoreFile: Bool {
-        guard let pair = comparison, let old = pair.entry.selected else { return false }
-        return other == nil && canWrite && !changed && problem.isEmpty && pair.different
-            && !old.conflicted && pair.entry.reference?.conflicted != true
+    private var actions: HistoryUI.Actions {
+        let pair = comparison
+        let a = pair?.entry.reference, b = pair?.entry.selected
+        return HistoryUI.Actions(
+            ready: pair != nil && problem.isEmpty, writable: canWrite, current: other == nil,
+            stale: changed, conflicted: a?.conflicted == true || b?.conflicted == true,
+            selected: b != nil, different: pair?.different == true,
+            sourcePair: a?.isSource == true && b?.isSource == true)
     }
-    var canChoose: Bool {
-        other == nil && comparison?.entry.reference?.isSource == true
-            && comparison?.entry.selected?.isSource == true
+    var canRestoreFile: Bool { actions.restoreFile }
+    var canChoose: Bool { actions.choose }
+    var canExport: Bool {
+        guard let p = project else { return false }
+        return selected != nil && !loading && !applying && !p.exporting && p.isConnected
+            && !p.switchingBranch && p.unsent == 0
     }
     var proposal: FileHistory.Proposal? {
         guard canChoose, !changed, !chosen.isEmpty, let pair = comparison else { return nil }
@@ -217,13 +124,54 @@ final class ProjectTimeline: ObservableObject {
         load()
     }
 
+    /// Disclosure is a separate read. It must not interrupt a file comparison
+    /// or silently switch the selected step to the latest state of a session.
+    func toggleMembers(_ group: ProjectVersion) {
+        guard !applying, group.count > 1 else { return }
+        if let members = details.removeValue(forKey: group.id) {
+            if let selected, members.contains(where: { $0.id == selected.id && $0.first == selected.first }) {
+                select(group)
+            }
+        } else {
+            details[group.id] = []
+            earlierSteps(group)
+        }
+    }
+
+    func earlierSteps(_ group: ProjectVersion) {
+        guard let p = project, !applying, let prior = details[group.id], prior.count < group.count,
+              readingSteps.insert(group.id).inserted else { return }
+        let epoch = listing
+        let before = prior.last?.id ?? (group.id + 1)
+        let command: JSON = ["op": "timeline", "expanded": true, "before": before, "generation": generation]
+        p.service.send(command) { [weak self] result in
+            guard let self, self.listing == epoch, self.project?.timeline === self else { return }
+            self.readingSteps.remove(group.id)
+            guard self.details[group.id]?.count == prior.count else { return }
+            do {
+                let more = try result.get().array("versions").map(ProjectVersion.init)
+                    .prefix { $0.id >= group.first }
+                guard !more.isEmpty, more.count <= group.count - prior.count else {
+                    throw CosetError("These edits are unavailable. Refresh versions.")
+                }
+                self.details[group.id]?.append(contentsOf: more)
+            } catch {
+                if prior.isEmpty { self.details.removeValue(forKey: group.id) }
+                self.problem = error.localizedDescription
+            }
+        }
+    }
+
     func load(older: Bool = false) {
         guard !applying else { return }
-        var packet: JSON = ["op": "timeline", "named": namedOnly, "expanded": expanded]
+        var packet: JSON = ["op": "timeline", "named": namedOnly, "expanded": expanded, "sessions": true]
         if older, let last = versions.last {
             packet["before"] = last.first
             packet["generation"] = generation
         } else {
+            listing += 1
+            details.removeAll()
+            readingSteps.removeAll()
             versions = []
             saved = nil
             if pendingName == nil { notice = "" }
@@ -248,7 +196,8 @@ final class ProjectTimeline: ObservableObject {
                 focus = saved
             }
             // Start with a useful comparison instead of the current text twice.
-            if focus == nil, !browser.namedOnly, let newest = rows.first, newest.name.isEmpty {
+            if focus == nil, !browser.namedOnly, let newest = rows.first, newest.name.isEmpty,
+                newest.kind != "edit" || browser.compareEditsToCurrent {
                 focus = rows.dropFirst().first
             }
             if let version = focus ?? rows.first { browser.select(version) }
@@ -273,16 +222,33 @@ final class ProjectTimeline: ObservableObject {
 
     func select(_ version: ProjectVersion) {
         guard !applying else { return }
-        if selected?.id != version.id {
+        if selected?.id != version.id || selected?.first != version.first {
             saved = nil
             if pendingName == nil { notice = "" }
         }
         selected = version
-        if other?.id == version.id { other = nil }
-        compare(with: other)
+        // Explicit comparisons with a particular version stay pinned. A
+        // session baseline, in contrast, travels with the selected edit.
+        if let other, other.kind != "before", other.id != version.id {
+            readComparison(with: other)
+        } else {
+            let previous = version.kind == "merge" || (version.kind == "edit" && !compareEditsToCurrent)
+            readComparison(with: previous ? version.previous : nil)
+        }
+    }
+
+    var comparingPrevious: Bool {
+        guard let selected, let other else { return false }
+        return other.kind == "before" && other.id == -selected.id
     }
 
     func compare(with version: ProjectVersion?) {
+        guard !applying else { return }
+        if selected?.kind == "edit" { compareEditsToCurrent = version == nil }
+        readComparison(with: version)
+    }
+
+    private func readComparison(with version: ProjectVersion?) {
         guard let selected, !applying else { return }
         other = version
         resetFiles()
@@ -325,7 +291,7 @@ final class ProjectTimeline: ObservableObject {
     }
 
     private func query(_ operation: String, _ version: ProjectVersion) -> JSON {
-        ["op": operation, "generation": generation, "version": version.heads]
+        HistoryUI.query(operation, generation: generation, heads: version.heads)
     }
 
     @MainActor private func source(_ file: ProjectFile?, version: ProjectVersion?, request: Int) async throws
@@ -361,10 +327,8 @@ final class ProjectTimeline: ObservableObject {
 
     /// Render once, off the editing thread. Never open a live project path
     /// to preview an old figure, even when its filename is still in use.
-    private static func thumbnail(_ encoded: String, file: ProjectFile) -> CGImage? {
-        var base64 = encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        base64 += String(repeating: "=", count: (4 - base64.utf8.count % 4) % 4)
-        guard let data = Data(base64Encoded: base64), data.cosetHash == file.asset else { return nil }
+    static func thumbnail(_ encoded: String, file: ProjectFile) -> CGImage? {
+        guard let data = try? VersionAsset.decode(encoded, digest: file.asset) else { return nil }
         if file.ext != "pdf" {
             guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
             let options: [CFString: Any] = [
@@ -428,16 +392,38 @@ final class ProjectTimeline: ObservableObject {
         }
     }
 
+    var latestMerge: Bool {
+        guard let selected else { return false }
+        return HistoryUI.canRevertMerge(
+            merge: selected.kind == "merge", singleHead: selected.heads.count == 1, hasPrior: !selected.prior.isEmpty,
+            latest: selected.id == versions.first?.id && !newerAvailable && !namedOnly,
+            comparingPrevious: comparingPrevious, changedFiles: selected.fileCount > 0)
+    }
+    func revertMerge() {
+        guard let p = project, let selected, latestMerge, canWrite else { return }
+        applying = true
+        p.service.send(["op": "revertMerge", "version": selected.heads, "prior": selected.prior]) { [weak self] answer in
+            guard let self, let project = self.project else { return }
+            self.applying = false
+            do {
+                let result = try answer.get()
+                project.flushDeferred()
+                if project.timeline === self { project.sheet = nil }
+                if result.str("warning").isEmpty { project.notify("Reverted the merge from \(selected.name)") }
+                else { project.issue = result.str("warning") }
+            } catch { self.problem = error.localizedDescription }
+        }
+    }
+
     func restore(whole: Bool) {
         guard let p = project, let pair = comparison, let selected, canRestoreFile else { return }
-        var packet: JSON = ["seq": pair.seq, "stamp": pair.stamp, "id": fileID]
+        let target = HistoryUI.Target(file: fileID, sequence: pair.seq, stamp: pair.stamp)
+        let packet: JSON
         if whole {
-            packet["op"] = "restoreFile"
-            packet["version"] = selected.heads
+            packet = target.fileVersion(selected.heads)
         } else {
-            guard let proposal else { return }
-            packet["op"] = "restore"
-            packet["edits"] = proposal.packet
+            guard actions.restoreSelection, let proposal else { return }
+            packet = target.selection(proposal.packet)
         }
         applying = true
         p.service.send(packet) { [weak self] answer in
@@ -473,8 +459,14 @@ final class ProjectTimeline: ObservableObject {
         }
     }
 
+    func exportProblem(_ error: Error) { problem = error.localizedDescription }
+    func exportPaper() {
+        guard let p = project, let selected, canExport else { return }
+        p.exportPaper(version: query("stagePaper", selected))
+    }
+
     func export() {
-        guard let p = project, let selected, !applying, !loading else { return }
+        guard let p = project, let selected, canExport else { return }
         applying = true
         p.service.send(query("exportVersion", selected)) { [weak self] answer in
             guard let self else { return }
