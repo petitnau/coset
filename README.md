@@ -216,7 +216,9 @@ git clone --recurse-submodules https://github.com/petitnau/coset.git
 cd coset
 ```
 
-In an existing clone, run `git submodule update --init --checkout -- typeset` after pulling. If you have local compiler work, save it in the compiler repository first. For a build without a Git checkout, use the [complete RC3 source ZIP](https://github.com/petitnau/coset/releases/download/v1.0.0-rc3/Coset-1.0.0-rc3-Source.zip). GitHub’s automatic **Download ZIP** omits submodule files.
+In an existing clone, save any compiler edits before pulling. When upgrading from 0.9, run `python3 -B scripts/typeset.py` once. It sets aside old build caches under `.build/` and initializes the submodule. For subsequent compiler updates, run `git submodule update --init --checkout -- typeset`.
+
+For a build without a Git checkout, use the [complete RC3 source ZIP](https://github.com/petitnau/coset/releases/download/v1.0.0-rc3/Coset-1.0.0-rc3-Source.zip). GitHub’s automatic **Download ZIP** omits submodule files.
 
 See the [Ubuntu](linux/README.md#build-from-source) and [Windows](windows/README.md#build-the-desktop-from-macos) guides for their toolchains. On a Mac with Apple command line tools, Rust 1.89 or newer and Python 3, run
 

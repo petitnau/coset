@@ -3,21 +3,41 @@
 import argparse
 from pathlib import Path
 import subprocess as sp
+import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TYPESET = ROOT / "typeset"
 UPDATE = "git submodule update --init --checkout -- typeset"
 
 
+def initialize():
+    # Upgrading from a vendored version leaves ignored caches where Git needs
+    # an empty directory. Keep them out of the new compiler's build and never
+    # move a checkout, a symlink or an unrecognized file.
+    if TYPESET.is_symlink() or (TYPESET.exists() and not TYPESET.is_dir()):
+        raise SystemExit("Expected a directory at typeset/. Move the existing path aside first.")
+    if (TYPESET / ".git").exists():
+        return
+    entries = list(TYPESET.iterdir()) if TYPESET.exists() else []
+    for item in entries:
+        cache = item.name in (".build", ".swiftpm") and item.is_dir()
+        if item.is_symlink() or not (cache or (item.name == ".DS_Store" and item.is_file())):
+            raise SystemExit(f"Found local files in typeset/. Move the directory aside, then run {UPDATE}.")
+    if entries:
+        builds = ROOT / ".build"
+        builds.mkdir(exist_ok=True)
+        backup = Path(tempfile.mkdtemp(prefix="previous-typeset-", dir=builds)) / "typeset"
+        TYPESET.rename(backup)
+        print(f"Saved old compiler caches in {backup}", file=sys.stderr)
+    if sp.run(UPDATE.split(), cwd=ROOT).returncode:
+        raise SystemExit(f"Could not fetch CosetTypeset. Retry with {UPDATE}.")
+
+
 def require_typeset(clean=False):
     if (ROOT / ".git").exists():
         pin = sp.check_output(["git", "rev-parse", "--verify", ":typeset"], cwd=ROOT, text=True).strip()
-        # A plain clone has an empty submodule. Never switch an existing checkout
-        # behind a contributor's back, even when it has no uncommitted changes.
-        if not (TYPESET / ".git").exists() and (not TYPESET.exists() or not any(TYPESET.iterdir())):
-            sp.run(UPDATE.split(), cwd=ROOT, check=True)
-        if not (TYPESET / ".git").exists():
-            raise SystemExit(f"Expected a Git submodule at typeset/. Save any local work before running {UPDATE}.")
+        initialize()
         actual = sp.check_output(["git", "rev-parse", "HEAD"], cwd=TYPESET, text=True).strip()
         if actual != pin:
             raise SystemExit(f"Coset expects CosetTypeset {pin[:12]}, found {actual[:12]}. "
