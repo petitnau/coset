@@ -40,8 +40,17 @@ extension QA {
         _ = try await coauthor.respond(source.id, accept: true)
         let currentKey = try await coauthor.access(source.id).request.str("key")
         let root = app.home.appendingPathComponent("Password Example")
+        // Give the original an actual commit to leave behind.
+        let git = old.git.runner
+        try git.run(["init", "-b", "main"])
+        try git.run(["add", "--", "main.tex"])
+        try git.run(["-c", "core.hooksPath=/dev/null", "-c", "user.name=Curie", "-c",
+                     "user.email=curie@example.invalid", "-c", "commit.gpgSign=false",
+                     "commit", "-m", "Original manuscript"])
         let snapshot = try await old.stagePaper(extras: [])
         try PaperTool.deliver(snapshot, to: root, duplicate: true)
+        try require(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".git").path),
+                    "Duplicate Project copied the Git repository")
         await withCheckedContinuation { c in old.close { c.resume() } }
         old.window?.close()
         try await wait("close original paper") { app.windows.isEmpty }
@@ -64,7 +73,9 @@ extension QA {
         try await wait("local duplicate") { paper.ready && !paper.dirty && paper.active != nil }
         try require(!paper.shared && paper.activeText == oldText, "Duplicate changed contents or shared state")
         let review = try await paper.previewPublication(for: library.username)
-        try require(review.commits == 0 && review.branches.isEmpty && review.notice.isEmpty, "A duplicate inherited Git history")
+        try require(review.commits == 0 && review.branches.isEmpty, "A duplicate inherited Git history")
+        try require(review.notice == "Project history will be shared, including deleted files.",
+                    "Expected the project history notice for a copy without Git")
         try await paper.publishLocal(name: "A small manuscript", using: library, review: review)
         try await wait("new password paper") { paper.synced && !paper.joinInProgress && paper.shared }
         guard let p = library.project(paper.sync.str("room")), let owner = library.client else {
