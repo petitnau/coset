@@ -9,7 +9,6 @@ class QLineEdit;
 class QMenu;
 class QComboBox;
 class QListWidget;
-class QToolButton;
 
 class Writing final : public QObject {
     Q_OBJECT
@@ -74,6 +73,5 @@ private:
     QTreeWidget *references;
     QLineEdit *query;
     QComboBox *scope;
-    QToolButton *refs;
     QJsonArray choices;
 };

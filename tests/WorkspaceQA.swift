@@ -203,7 +203,7 @@ extension QA {
         try await wait("sidebar and editor restored") {
             !controller.navigator.isCollapsed && p.editor?.window === window && p.preview?.document != nil
         }
-        output("PASS  Named controls, all eight navigators, automatic typesetting and real outline numbers")
+        output("PASS  Named controls, seven tabs, on-demand references, automatic typesetting and real outline numbers")
 
         guard let writer = p.editor, let chapter = p.byPath("sections/counting.tex"),
             let label = p.outline.first(where: { $0.label == "thm:lagrange" })

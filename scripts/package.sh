@@ -19,6 +19,7 @@ for key in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion
     if built[key] != source[key]:
         raise SystemExit(f"Rebuild the release app before packaging. The app differs at {key}.")
 PYINFO
+cmp brand/Coset.icns "$app/Contents/Resources/Coset.icns"
 source scripts/distribution.sh
 distribution_identity=$(coset_release_identity .build/Release)
 if [[ "$distribution_identity" != - ]]; then

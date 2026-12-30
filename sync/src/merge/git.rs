@@ -6,7 +6,7 @@ use super::plan::{Choices, Item};
 use crate::{
     branches::valid_name,
     disk::{
-        local_git::{command, reference},
+        local_git::{command, plumbing as run, reference, set_index},
         Workspace,
     },
     store::{Store, MAX_ASSET},
@@ -22,36 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 const MOVED: &str = "The local Git branches changed. Refresh the merge before continuing.";
-
-fn run(mut cmd: Command, args: &[&str], data: Option<&[u8]>) -> Result<Output> {
-    cmd.args(args);
-    let Some(input) = data else {
-        return cmd.output().context("Git is unavailable on this computer.");
-    };
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().context("Git input is unavailable.")?;
-    // Drain both outputs while writing (a large pack can fill a pipe).
-    std::thread::scope(|s| -> Result<_> {
-        let writer = s.spawn(move || stdin.write_all(input));
-        let out = child.wait_with_output()?;
-        let sent = writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("Git input stopped."))?;
-        if out.status.success() {
-            sent?
-        }
-        Ok(out)
-    })
-}
 
 fn checked(out: Output) -> Result<Vec<u8>> {
     ensure!(
@@ -592,7 +566,7 @@ impl Lock {
             let temp = PrivateTempDir::new(&std::env::temp_dir(), "coset-git-")?;
             let next = temp.path().join("index");
             let mut cmd = command(root)?;
-            cmd.env("GIT_INDEX_FILE", &next);
+            set_index(&mut cmd, &next)?;
             checked(run(
                 cmd,
                 &["-c", "core.splitIndex=false", "read-tree", &lock.commit],

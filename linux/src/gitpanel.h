@@ -37,22 +37,25 @@ private:
     void choose(bool push);
     void preview(bool push, QJsonObject fields, QJsonObject result);
     void commit();
+    void reviewSharing();
+    void reviewIncoming(const QJsonObject &plan);
+    void sharedRequest(QJsonObject request, bool commit = false);
     void confirmInitialize();
     void schedule();
     QString pullReason(const QJsonObject &review) const;
     Window *w;
-    QString session, branch;
+    QString session, branch, restoredDraft;
     bool running = false, dirty = false;
     qint64 sequence = -1;
     QTimer timer;
-    QJsonObject data;
+    QJsonObject data, sharedState;
     QTreeWidget *files;
     QPlainTextEdit *message;
     QComboBox *remotes;
     QToolButton *reload, *add;
-    QPushButton *init, *stageFile, *unstageFile, *diff, *save, *fetch, *push, *pull;
+    QPushButton *init, *share, *stageFile, *unstageFile, *diff, *save, *fetch, *push, *pull;
 #ifdef Q_OS_WIN
     QPushButton *getGit;
 #endif
-    QLabel *header, *issue, *summary;
+    QLabel *header, *issue, *summary, *syncNote;
 };

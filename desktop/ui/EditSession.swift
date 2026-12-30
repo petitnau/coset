@@ -24,11 +24,14 @@ struct EditSession {
     enum Status: Equatable {
         case details(String)
         case review
+        case signIn, removed
 
         var label: String {
             switch self {
             case .details(let title): return title
             case .review: return "External changes"
+            case .signIn: return "Sign in to sync"
+            case .removed: return "Access removed"
             }
         }
     }
@@ -44,8 +47,9 @@ struct EditSession {
         if blocked { return .details("Waiting for Git") }
         if !ready { return .details(opening ? "Opening project…" : "Reconnecting…") }
         if error { return .details("Folder sync issue") }
-        if sync.flag("removed") { return .details("Access removed") }
+        if sync.flag("removed") { return .removed }
         if outside { return .review }
+        if sync.flag("signInRequired") { return .signIn }
         if saving { return .details("Saving…") }
         if hidden { return .details("Read only · Suggestions hidden") }
         if sync.str("mode").isEmpty || sync.str("mode") == "local" {

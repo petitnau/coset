@@ -183,8 +183,8 @@ def cursor_from(client, session):
     return client.read(lambda m: m["type"] == "presence" and m["value"].get("session") == session)["value"]
 
 
-def wait(peer, expected):
-    if not select.select([peer.stdout], [], [], 30)[0]:
+def wait(peer, expected, timeout=30):
+    if not select.select([peer.stdout], [], [], timeout)[0]:
         raise TimeoutError("Guest timed out waiting for " + expected)
     if peer.stdout.readline().strip() != expected.encode():
         raise RuntimeError("Guest did not reach " + expected)

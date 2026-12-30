@@ -127,6 +127,8 @@ struct GitTransfer: View {
             } else if !pushing, let review, review.incoming.canAdvance {
                 if let reason = review.blocked(p) {
                     Text(reason).foregroundStyle(Paint.orange).font(.callout)
+                } else if p.sharedGit.enabled {
+                    Text(SharedGitUI.pullInfo).font(.callout)
                 } else if p.shared {
                     Text("These changes will sync with everyone on “\(p.liveName)”.").font(.callout)
                 }

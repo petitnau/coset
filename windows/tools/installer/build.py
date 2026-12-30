@@ -211,7 +211,9 @@ def build(args):
         instructions(work, hashes, args.version, numbers)
         for file in ("setup.nsi", "hash.nsh"):
             shutil.copyfile(HERE / file, work / file)
-        shutil.copyfile(HERE.parents[2] / "brand/Coset.ico", work / "Coset.ico")
+        # unpack() already matched the requested version against Coset.exe.
+        icon = "CosetPreview.ico" if "-" in args.version else "Coset.ico"
+        shutil.copyfile(HERE.parents[2] / "brand" / icon, work / "Coset.ico")
         subprocess.run([compiler, "-NOCONFIG", "-WX", "-V2", "setup.nsi"], cwd=work,
                        env={**os.environ, "NSISDIR": str(kit / "share/nsis")}, check=True)
         setup = work / "Coset-Setup.exe"

@@ -1,4 +1,5 @@
 import AppKit
+import Security
 import SwiftUI
 
 extension QA {
@@ -87,17 +88,37 @@ extension QA {
         // must never offer a new activation or an account import.
         AccountStore.denyAccessForTest(true)
         let denied = ProjectLibrary()
+        let localRow = LibraryItem(remote: nil, folder: URL(fileURLWithPath: "/sample"), modified: .distantPast)
+        denied.issue = "Unrelated project warning"
         denied.start()
-        try await wait("simulate denied Keychain read") { !denied.issue.isEmpty }
+        try await wait("simulate denied Keychain read") { denied.accountIssue != nil }
         try require(
             !denied.canRestore && !denied.loaded && !denied.active,
             "Keychain denial was treated as an empty account")
         try require(denied.accountStatus == "Account unavailable", "Denied Keychain reported as unactivated")
+        let denial = AccountStore.keychainReadError(errSecAuthFailed).message
+        try require(
+            denied.accountIssue == denial && denied.issue == "Unrelated project warning"
+                && localRow.displayedStatus(in: denied) == "On This Mac",
+            "A failed account read hid an unrelated warning or changed a folder's sharing status")
+        denied.issue = ""
+        try require(denied.accountIssue == denial, "Dismissing a project warning lost the Keychain retry")
+        try require(
+            AccountStore.keychainReadError(OSStatus(CSSMERR_CSP_OPERATION_AUTH_DENIED)).message == denial
+                && AccountStore.keychainReadError(errSecUserCanceled).message != denial
+                && AccountStore.keychainReadError(errSecInteractionNotAllowed).message != denial
+                && AccountStore.keychainReadError(-99999).message.contains("-99999"),
+            "Keychain failures were reported as a locked keychain")
+        denied.start()
+        try require(denied.accountIssue == nil && !denied.canRestore, "Retry offered account replacement")
+        try await wait("retry while Keychain still denies access") { denied.accountIssue == denial }
         AccountStore.denyAccessForTest(false)
         denied.start()
         try await wait("retry unlocking the account") { denied.active && !denied.refreshing }
         try require(
-            denied.account?.matches(original) == true && denied.issue.isEmpty, "Could not retry after denial")
+            denied.account?.matches(original) == true && denied.issue.isEmpty && denied.accountIssue == nil
+                && localRow.displayedStatus(in: denied) == "Local", "Could not retry after denial")
+        output("PASS  Denied Keychain access, repeated retry and original account recovery")
 
         library.sheet = .account
         try await wait("account sheet") { window.attachedSheet != nil }

@@ -4,7 +4,7 @@ Choose **Help → Check for Updates** from a paper or the help menu in Projects.
 
 When a compatible version is available, read its notes and choose **Download & Install**. Coset verifies the installer, saves it in a new private folder inside Downloads and opens it with the desktop’s package handler. Approve the installation in Ubuntu. Quit and reopen Coset when installation finishes. If the desktop cannot open the installer, choose **Show in Files** and open the `.deb` with Ubuntu App Center. If you prefer a terminal, run `sudo apt install ./<file>.deb` from the saved directory, replacing the placeholder with the actual filename.
 
-An automatic check stays quiet on network errors and when no newer release matches. A manual check reports unavailable data separately from an up-to-date installation. Until a stable Linux feed is published, a manual check in a candidate build may report that there is no Linux update list. The installer remains usable independently.
+An automatic check stays quiet on network errors and when no newer release matches. A manual check reports unavailable data separately from an up-to-date installation. The installer remains usable independently.
 
 ## Verification
 
@@ -28,15 +28,15 @@ The test also rejects the fixture under the production key and exercises the UI 
 
 ## Prepare a future stable release
 
-1. After approval, set the stable versions on Mac, Linux and Rust. Remove `CosetCandidate`, advance the Mac build above all distributed builds including RC3, and set the Linux suffix to empty in the stable source and CMake configuration. Debian orders the packages as `1.0.0~rc1 < 1.0.0~rc2 < 1.0.0~rc3 < 1.0.0`.
+1. After approval, set the stable versions on Mac, Linux, Windows and Rust. Remove `CosetCandidate`, advance the Mac build above all distributed builds including RC4, and set the Linux and Windows suffixes to empty in the stable source and CMake configuration. Debian orders the packages as `1.0.0~rc1 < 1.0.0~rc2 < 1.0.0~rc3 < 1.0.0~rc3-0nightly44 < 1.0.0~rc4 < 1.0.0`.
 2. Build each target in its own directory. Verify the architecture, Ubuntu release, matching TeX helper, dependencies, source archive, clean install and upgrade. The signing tool checks the package name, architecture and version. The operator supplies the independently tested Ubuntu release.
 3. On the Mac, prepare assets with a short plain-text notes file and the tested stable package. Repeat `--package` for each verified target. Use an empty destination. Omitting `--sign` prepares an unsigned rehearsal. Signing is a separate, explicit action.
 
 ```sh
-python3 -B scripts/linux-update.py \
+python3 -B scripts/desktop-update.py \
   --package 26.04 path/to/coset-linux_1.0.0_amd64.deb \
   --notes path/to/Linux-notes.txt --output dist/1.0.0/Linux --sign
 ```
 
-4. Verify the resulting `Coset-Linux.json` and versioned `.deb` files, then include them with the Mac appcast, Mac ZIP, Ubuntu ZIP, matching compiler sources and combined checksums in the same future GitHub release. The tool has no upload step. Keep the Linux manifest on subsequent releases, including Mac-only fixes, so the latest-release URL keeps working.
+4. Verify the resulting `Coset-Linux.json` and versioned `.deb` files, then include them with the Mac appcast, Mac ZIP, Ubuntu ZIP, matching compiler sources and combined checksums in the same GitHub release. The tool has no upload step. Keep the Linux manifest on subsequent releases, including Mac-only fixes, so the latest-release URL keeps working.
 5. Check the actual published route from the preceding installer on each supported platform. Confirm the upgrade once and verify a second check offers no further installation.

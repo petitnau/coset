@@ -285,7 +285,91 @@ private slots:
         projects->close();
     }
 
+    void passwordSignIn() {
+        Library library;
+        library.showProjects();
+        QTRY_VERIFY(!library.loading());
+        auto projects = surface<Projects>("projects");
+        QVERIFY(projects);
+        library.showAccount(projects);
+        auto sheet = surface<AccountSheet>("accountSheet");
+        QVERIFY(sheet);
+        auto choice = sheet->findChild<QPushButton *>("createAccount");
+        QVERIFY(choice);
+        choice->click();
+        auto entry = [sheet](const QString &id) { return sheet->findChild<QLineEdit *>(id); };
+        QTRY_VERIFY(entry("username") && entry("password") && entry("confirmPassword") && entry("computer") &&
+                    entry("activationKey"));
+        entry("computer")->setText("Writing computer");
+        capture(sheet, "Account-create");
+        QCOMPARE(entry("password")->placeholderText(), "At least 12 characters");
+        const QString pass = "ink fog rain";
+        entry("username")->setText("galois");
+        entry("activationKey")->setText("wrong key");
+        QVERIFY(entry("password")->echoMode() == QLineEdit::Password);
+        entry("password")->setText(pass);
+        entry("confirmPassword")->setText(pass);
+        QTest::keyClick(entry("confirmPassword"), Qt::Key_Return);
+        QTRY_VERIFY(sheet->findChild<QLabel *>("accountIssue")->isVisible());
+        QVERIFY(!entry("newRecoveryCode"));
+        entry("activationKey")->setText(issue());
+        QTest::keyClick(entry("confirmPassword"), Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(entry("newRecoveryCode") && entry("newRecoveryCode")->isVisible(), 30000);
+        QCOMPARE(entry("newRecoveryCode")->echoMode(), QLineEdit::Password);
+        QVERIFY(entry("newRecoveryCode")->text().size() == 39);
+        auto saved = sheet->findChild<QCheckBox *>("savedCode");
+        auto submit = sheet->findChild<QPushButton *>("accountNext");
+        QVERIFY(saved && submit && !submit->isEnabled());
+        saved->setChecked(true);
+        submit->click();
+        QTRY_VERIFY_WITH_TIMEOUT(library.available(), 30000);
+        QVERIFY(library.identity().value("passwordAccount").toBool());
+        QVERIFY(library.identity().value("remembered").toBool());
+        QCOMPARE(library.username(), "galois");
+        QVERIFY(!library.identity().contains("password") && !library.identity().contains("code"));
+        capture(sheet, "Account-password");
+        const auto first = library.identity().value("device");
+        auto result = Features::call({{"feature", "account"}, {"op", "signOut"}});
+        QVERIFY2(!result.contains("error"), qPrintable(result.value("error").toString()));
+        library.updateAccount(result);
+        sheet->reject();
+        QTRY_VERIFY(!surface<AccountSheet>("accountSheet"));
+        Features::call({{"feature", "account"}, {"op", "deny"}, {"deny", true}});
+        library.start();
+        QTRY_VERIFY(!library.loading() && !library.warning().isEmpty());
+        library.showAccount(projects);
+        sheet = surface<AccountSheet>("accountSheet");
+        QVERIFY(sheet && sheet->findChild<QPushButton *>("signIn"));
+        sheet->findChild<QPushButton *>("signIn")->click();
+        auto *user = sheet->findChild<QLineEdit *>("username");
+        auto *secret = sheet->findChild<QLineEdit *>("password");
+        auto *remember = sheet->findChild<QCheckBox *>("remember");
+        auto *computer = sheet->findChild<QLineEdit *>("computer");
+        QVERIFY(user && secret && remember && computer && !remember->isChecked());
+        QVERIFY(secret->placeholderText().isEmpty());
+        computer->setText("Visiting computer");
+        capture(sheet, "Account-login");
+        user->setText("@GALOIS");
+        secret->setText(pass);
+        QTest::keyClick(secret, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(library.available(), 30000);
+        QVERIFY(library.identity().value("device") != first);
+        QVERIFY(!library.identity().value("remembered").toBool());
+        QCOMPARE(library.username(), "galois");
+        QVERIFY(!Features::call({{"feature", "account"}, {"op", "signOut"}}).contains("error"));
+        Features::call({{"feature", "account"}, {"op", "deny"}, {"deny", false}});
+        Features::call({{"feature", "account"}, {"op", "reset"}});
+        sheet->reject();
+        projects->close();
+    }
+
     void lifecycle() {
+        // An activation already staged by an older client can still finish
+        // without converting that account or discarding a recovery file.
+        const auto priorKey = issue();
+        const auto pending = Features::call(
+            {{"feature", "account"}, {"op", "stageLegacy"}, {"name", "hilbert"}, {"key", priorKey}});
+        QVERIFY(pending.value("registering").toBool());
         Library library;
         library.showProjects();
         QTRY_VERIFY(!library.loading());
@@ -306,7 +390,7 @@ private slots:
         capture(sheet, "Activate");
         user->setText("hilbert");
         QVERIFY(key->echoMode() == QLineEdit::Password);
-        key->setText(issue());
+        key->setText(priorKey);
         QTest::keyClick(key, Qt::Key_Return);
         QTRY_VERIFY_WITH_TIMEOUT(library.active() || !sheet->findChild<QLabel *>("accountIssue")->isHidden(),
                                  9000);
@@ -365,10 +449,68 @@ private slots:
             done = true;
             error = r["error"].toString();
         };
-        library.publish(w, "Groups", finish);
-        QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
-        QVERIFY2(error.isEmpty(), qPrintable(error));
+        // Reviewing a local project doesn't publish it. Even the first commit
+        // made while the dialog is open must be disclosed before it can leave.
+        library.promptShare(w);
+        auto *dialog = surface<QDialog>("shareDialog");
+        QVERIFY(dialog);
+        auto *publish = dialog->findChild<QPushButton *>("shareProject");
+        auto *shareName = dialog->findChild<QLineEdit *>("shareName");
+        auto *notice = dialog->findChild<QLabel *>("shareNotice");
+        auto *issue = dialog->findChild<QLabel *>("shareIssue");
+        QVERIFY(publish && shareName && notice && issue);
+        QTRY_VERIFY_WITH_TIMEOUT(publish->isEnabled(), 12000);
+        QCOMPARE(notice->text(), "Project history will be shared, including deleted files.");
+        shareName->setText("  ");
+        QVERIFY(!publish->isEnabled());
+        shareName->setText("Groups");
+        auto git = [&](QStringList args) {
+#ifdef Q_OS_WIN
+            const auto program = WindowsTest::git();
+#else
+            const auto program = QStringLiteral("/usr/bin/git");
+#endif
+            const QStringList options{"-C", local,
+                                      "-c", "user.name=Hilbert",
+                                      "-c", "user.email=h@example.invalid",
+                                      "-c", "commit.gpgSign=false",
+                                      "-c", "core.hooksPath=/dev/null"};
+            return QProcess::execute(program, options + args) == 0;
+        };
+        QVERIFY(git({"init", "-b", "trunk"}));
+        QVERIFY(git({"add", "main.tex"}));
+        QVERIFY(git({"commit", "-m", "Opening"}));
+        QVERIFY(git({"branch", "private-notes"}));
+        publish->click();
+        QTRY_VERIFY_WITH_TIMEOUT(issue->isVisible() && publish->isEnabled(), 15000);
+        QVERIFY2(issue->text().contains("history changed"), qPrintable(issue->text()));
+        QCOMPARE(w->project.access().value("mode").toString(), "local");
+        QVERIFY(notice->isVisible());
+        QCOMPARE(notice->text(), "Git history will be shared, including deleted files.");
+        QVERIFY(!dialog->findChild<QPlainTextEdit *>());
+        dialog->reject();
+        QTRY_VERIFY(!surface<QDialog>("shareDialog"));
+        QCOMPARE(w->project.access().value("mode").toString(), "local");
+
+        library.promptShare(w);
+        dialog = surface<QDialog>("shareDialog");
+        QVERIFY(dialog);
+        publish = dialog->findChild<QPushButton *>("shareProject");
+        shareName = dialog->findChild<QLineEdit *>("shareName");
+        QVERIFY(publish && shareName);
+        QTRY_VERIFY_WITH_TIMEOUT(publish->isEnabled(), 12000);
+        capture(dialog, "ShareProjectGit");
+        shareName->setText("Groups");
+        QSignalSpy accepted(dialog, &QDialog::accepted);
+        QSignalSpy submitted(publish, &QPushButton::clicked);
+        QTest::keyClick(shareName, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(!surface<QDialog>("shareDialog"), 20000);
+        QCOMPARE(accepted.count(), 1);
+        QCOMPARE(submitted.count(), 1);
         QTRY_COMPARE(w->project.access().value("mode").toString(), "project");
+        const auto gitState = [&] { return w->project.serviceStatus().value("sharedGit").toObject(); };
+        QTRY_VERIFY_WITH_TIMEOUT(gitState()["enabled"].toBool() && !gitState()["tag"].toString().isEmpty(),
+                                 20000);
         const auto room = w->project.access().value("room").toString();
         QTRY_VERIFY(!library.project(room).isEmpty());
         QTRY_VERIFY(!library.location(room).isEmpty());

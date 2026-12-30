@@ -17,7 +17,8 @@ def snapshot(source, path, *, old=False):
     with closing(sqlite3.connect(source)) as live, closing(sqlite3.connect(path)) as copy:
         live.backup(copy)
         if old:
-            for table in ("device_operations", "device_grants", "devices", "device_accounts",
+            for table in ("temporary_devices", "password_accounts", "password_setup",
+                          "device_operations", "device_grants", "devices", "device_accounts",
                           "device_approvals", "account_holds"):
                 copy.execute("DROP TABLE " + table)
         copy.commit()

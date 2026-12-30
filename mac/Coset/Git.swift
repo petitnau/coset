@@ -96,6 +96,11 @@ struct GitState {
             throw CosetError("Staged content changed. Review the staged files again.")
         }
     }
+
+    func sharedCommit(message: String, author: String, email: String) -> JSON {
+        ["op": "commitGit", "head": head, "branch": branch, "index": indexIdentity,
+         "message": message, "author": author, "email": email]
+    }
 }
 // The single reader finishes before the owner can inspect diagnostics.
 private final class GitDiagnostics: @unchecked Sendable {
@@ -325,7 +330,7 @@ struct GitRunner {
 
 #if canImport(Combine)
 enum GitPanel {
-    case changes(GitFile?), revision(Revision), remotes, push, pull, fetched
+    case changes(GitFile?), revision(Revision), incoming(JSON), remotes, push, pull, fetched
 }
 
 final class GitController: ObservableObject {

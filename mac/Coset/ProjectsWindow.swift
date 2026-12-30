@@ -15,6 +15,12 @@ struct LibraryItem: Identifiable, Equatable {
     var path: String { (storedPath as NSString).abbreviatingWithTildeInPath }
     var detail: String { remote.map { "@" + $0.owner } ?? path }
     var status: String { presentation(viewer: "").status(.mac) }
+    func displayedStatus(in library: ProjectLibrary) -> String {
+        // Until account lookup succeeds we know the folder exists, but we
+        // cannot tell whether it is also a shared project.
+        if !library.loaded && remote == nil && folder != nil { return LibrarySection.local.title(.mac) }
+        return presentation(viewer: library.username).status(.mac)
+    }
     func presentation(viewer: String) -> ProjectPicker.Paper {
         ProjectPicker.Paper(
             id: id, name: name, owner: remote?.owner, path: storedPath,

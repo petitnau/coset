@@ -10,6 +10,7 @@ mod external;
 pub use external::ReviewedEdit;
 pub mod history;
 pub mod merge;
+pub mod password;
 pub mod paths;
 pub mod records;
 mod suggestions;

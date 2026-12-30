@@ -34,6 +34,20 @@
             let group = [editor, invite, reviewer]
             paper.uploading = true
             try check("wait for first upload", access([]).waitingForUpload && !access([]).canInvite("emmy"))
+            let oneBranch = try ProjectShareUI([
+                "token": "review", "commits": 2, "branches": [["name": "trunk"]],
+            ])
+            let twoBranches = try ProjectShareUI([
+                "token": "review", "commits": 1, "branches": [["name": "trunk"], ["name": "notes"]],
+            ])
+            let noGit = try ProjectShareUI(["token": "local", "commits": 0, "branches": []])
+            let nested = try ProjectShareUI(["token": "nested", "commits": 0, "branches": [], "enclosing": true])
+            try check(
+                "shared Git history notice",
+                oneBranch.notice == "Git history will be shared, including deleted files."
+                    && twoBranches.notice == oneBranch.notice
+                    && noGit.notice == "Project history will be shared, including deleted files."
+                    && nested.notice == noGit.notice)
             paper.uploading = false
             try check(
                 "invite by username",
@@ -89,7 +103,15 @@
             try check(
                 "open the review named by the status",
                 heldStatus(edit) == .review && heldStatus(pending) == .details("Finish branch switch")
-                    && heldStatus(edit, ["removed": true]) == .details("Access removed"))
+                    && heldStatus(edit, ["signInRequired": true]) == .review
+                    && heldStatus(edit, ["removed": true]) == .removed)
+            let held: JSON = ["signInRequired": true, "device": "earlier", "pending": 2]
+            try check(
+                "new sign-in asks before sending the previous queue",
+                FolderReconnect(sync: held, device: "current", through: 18)?.through == 18
+                    && FolderReconnect(sync: held, device: "earlier", through: 18) == nil
+                    && edit.status(sync: held, opening: false, stopped: false, journalIssue: false, error: false,
+                                   outside: false, saving: false, hidden: false, platform: .mac) == .signIn)
             let comment = String(repeating: "α", count: 4096)
             try check(
                 "UTF-8 discussion limit",
@@ -117,6 +139,47 @@
                 "safe pull",
                 pull() && !pull(false) && !pull(diverged: true) && !pull(current: false)
                     && !pull(reviewer: true))
+            func shared(_ data: JSON, reviewer: Bool = false) -> SharedGitUI {
+                SharedGitUI(data: data, localHead: "one", reviewer: reviewer)
+            }
+            let enabled: JSON = ["enabled": true, "head": "one"]
+            let queued = shared(["enabled": true, "head": "one", "queued": true])
+            let paused = shared(["enabled": true, "head": "two", "following": true, "error": "Unstage"])
+            try check(
+                "Git sharing consent",
+                shared([:]).action.isEmpty
+                    && shared(["canShare": true]).action == "previewGitShare"
+                    && shared(["canShare": true], reviewer: true).action.isEmpty
+                    && shared(["available": true]).action == "followGit"
+                    && shared(enabled).commitTitle == "Commit and Share"
+                    && shared(enabled).commitHold == nil && shared(enabled, reviewer: true).commitHold != nil
+                    && shared(["enabled": true, "head": "zero"]).title == "Share Local Commits…")
+            try check(
+                "staging during shared commit review",
+                queued.commitHold != nil && queued.action.isEmpty
+                    && paused.action == "retryGit" && paused.commitHold == "Unstage"
+                    && GitUI(busy: false, switching: false, saved: true, outside: false, blocked: nil,
+                             collaboration: paused).changeIndex)
+            let incoming = shared(["enabled": true, "head": "two", "following": true,
+                                   "error": "Overlap", "review": true])
+            let gitUpdate = IncomingGitUI(plan: [
+                "local": "one", "shared": "two", "token": "reviewed", "branch": "main",
+                "stagedDiff": "+private", "incomingDiff": "+shared", "backup": "coset-saved-123",
+                "savedCount": 1, "saved": ["main.tex"],
+            ])
+            try check(
+                "incoming commit review",
+                incoming.action == "previewGitUpdate" && incoming.title == "Review Incoming…"
+                    && incoming.commitHold != nil && gitUpdate.tabs.count == 3
+                    && gitUpdate.detail.contains("coset-saved-123") && gitUpdate.detail.contains("main.tex")
+                    && gitUpdate.command.str("op") == "applyGitUpdate"
+                    && gitUpdate.command.str("token") == "reviewed"
+                    && gitUpdate.description.array("tabs").last?.str("patch") == "No changes will remain staged.")
+            var fresh = shared(["enabled": true, "head": "one", "draft": ["index": "ours", "message": "Proof"]])
+            fresh.indexReview = "ours"
+            try check("resume matching commit message", fresh.savedMessage == "Proof")
+            fresh.indexReview = "different"
+            try check("discard stale commit message", fresh.savedMessage.isEmpty)
             let branches = LiveBranch.Actions(working: false, pending: false, blocked: false, reviewer: true)
             try check(
                 "reviewer can switch",

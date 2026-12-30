@@ -2,6 +2,17 @@ import Foundation
 
 extension ProjectAccessUI {
     static func describe(_ input: JSON) -> JSON {
+        if input.str("op") == "share" {
+            guard let plan = input["plan"] as? JSON else {
+                return ["checking": ProjectShareUI.checking, "duplicate": ProjectShareUI.duplicateHint]
+            }
+            do {
+                let review = try ProjectShareUI(plan)
+                return ["token": review.token, "notice": review.notice]
+            } catch {
+                return ["error": error.localizedDescription]
+            }
+        }
         let project = WorkspaceProject(input.obj("project"))
         if let latest = input["latest"] as? JSON {
             return ["current": project.sameAccess(as: WorkspaceProject(latest))]
@@ -36,6 +47,15 @@ extension ProjectAccessUI {
 extension AccountUI {
     static func describe(_ input: JSON) -> JSON {
         let account = input.obj("account")
+        if let action = PasswordForm.Action(rawValue: input.str("passwordAction")) {
+            return ["title": action.title, "replace": action.replacesPassword,
+                    "passwordPrompt": action.passwordPrompt]
+        }
+        if let state = input["reconnect"] as? JSON {
+            guard let prompt = FolderReconnect(sync: state, device: account.str("device"), through: input.int("seq"))
+            else { return [:] }
+            return ["title": prompt.title, "message": prompt.message, "fields": prompt.fields]
+        }
         let stage = AccountUI(
             active: account.flag("active"), registering: account.flag("registering"),
             pending: account.flag("pendingDevice"), removed: input.flag("removed"),

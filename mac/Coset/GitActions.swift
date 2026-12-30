@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 extension PullReview {
     func blocked(_ p: Project) -> String? {
@@ -14,11 +14,71 @@ extension PullReview {
 }
 
 extension Project {
+    var sharedGit: SharedGitUI {
+        let data = status.obj("sharedGit")
+        let index = data.obj("draft").isEmpty ? "" : Data(git.state.indexIdentity.utf8).cosetHash
+        return SharedGitUI(data: data, localHead: git.state.head, reviewer: reviewer, indexReview: index)
+    }
+
+    func sendGit(_ request: JSON, done: ((JSON) -> Void)? = nil) {
+        guard !git.busy, !switchingBranch, !checkoutBlocked else { return }
+        let draft = liveID
+        let room = sync.str("room")
+        git.busy = true
+        git.problem = ""
+        service.send(request) { [weak self] result in
+            guard let self else { return }
+            self.git.busy = false
+            self.git.refresh()
+            guard self.liveID == draft, self.sync.str("room") == room else { return }
+            switch result {
+            case .success(let reply): done?(reply)
+            case .failure(let error): self.git.problem = error.localizedDescription
+            }
+        }
+    }
+
+    func reviewSharedGit() {
+        let feature = sharedGit
+        guard !feature.action.isEmpty, let window else { return }
+        let draft = liveID
+        let room = sync.str("room")
+        func confirm(_ plan: JSON?) {
+            let alert = NSAlert()
+            alert.messageText = plan == nil ? "Get Shared Git History?" : "Share Git History?"
+            alert.informativeText = plan.map(SharedGitUI.confirmation) ?? SharedGitUI.followInfo
+            alert.addButton(withTitle: plan == nil ? "Get History" : "Share History")
+            alert.addButton(withTitle: "Cancel")
+            alert.beginSheetModal(for: window) { [weak self] response in
+                guard let self, response == .alertFirstButtonReturn, self.liveID == draft,
+                      self.sync.str("room") == room else { return }
+                if let plan {
+                    self.sendGit(["op": "shareGit", "token": plan.str("token")])
+                } else {
+                    self.sendGit(["op": "followGit"])
+                }
+            }
+        }
+        switch feature.action {
+        case "previewGitUpdate", "previewGitShare":
+            sendGit(["op": feature.action]) { [weak self] plan in
+                guard !plan.str("token").isEmpty else { return }
+                if plan["shared"] != nil {
+                    self?.showGit(.incoming(plan))
+                } else {
+                    confirm(plan)
+                }
+            }
+        case "followGit": confirm(nil)
+        default: sendGit(["op": feature.action])
+        }
+    }
+
     var gitUI: GitUI {
         GitUI(
             busy: git.busy, switching: switchPending || switchingBranch || checkoutBlocked || git.state.nested,
             saved: isConnected && !dirty && syncError.isEmpty && !joinInProgress,
-            outside: !externalChanges.isEmpty, blocked: git.state.blocked)
+            outside: !externalChanges.isEmpty, blocked: git.state.blocked, collaboration: sharedGit)
     }
 
     func showGit(_ panel: GitPanel) {
@@ -45,7 +105,12 @@ extension Project {
                 if live != self.liveID || seq != self.status.int("seq") { self.git.refresh() }
                 return
             }
-            self.git.execute("", work: { try $0.changeIndex(files, against: base) }, done: done)
+            self.git.execute("", work: { try $0.changeIndex(files, against: base) }) {
+                if first.staged && self.git.state.staged.isEmpty && self.sharedGit.waiting {
+                    self.sendGit(["op": "retryGit"])
+                }
+                done?()
+            }
         }
         if first.staged { change() } else { saveNow(change) }
     }

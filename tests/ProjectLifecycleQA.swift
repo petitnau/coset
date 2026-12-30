@@ -109,6 +109,18 @@ extension QA {
         }
         let bob = try await register("bruno", second)
         let carol = try await register("carol", third)
+        let git = paper.git.runner
+        let commit = ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Alice", "-c",
+                      "user.email=alice@example.invalid", "-c", "commit.gpgSign=false", "commit", "-m"]
+        let empty = try await paper.previewPublication(for: library.username)
+        try require(empty.commits == 0 && empty.branches.isEmpty, "An ordinary folder should have no Git warning")
+        try git.run(["init", "-b", "trunk"])
+        try git.run(["add", "--", "main.tex"])
+        try git.run(commit + ["Start"])
+        let original = try git.run(["rev-parse", "HEAD"])
+        try git.run(["branch", "private-notes"])
+        try await accessDenied { try await paper.publishLocal(name: "Cosets", using: library, review: empty) }
+        try require(!paper.shared && library.mine.isEmpty, "A new repo was shared without review")
         let initialText = paper.activeText
         guard let master = paper.master else { throw CosetError("No master for project settings") }
         paper.setMaster(master, automatic: false)
@@ -119,16 +131,55 @@ extension QA {
         paper.setMaster(master, automatic: true)
         paper.editor?.replace(NSRange(location: 0, length: 0), with: "% alternate\n")
         try await wait("alternate local change") { paper.activeText.hasPrefix("% alternate") && !paper.dirty }
+        let earlier = try await paper.previewPublication(for: library.username)
+        try require(earlier.commits == 1 && earlier.branches == ["trunk", "notes"], "Wrong linked branch summary")
+        try git.run(["add", "--", "main.tex"])
+        try git.run(commit + ["Notes"])
+        let notes = try git.run(["rev-parse", "HEAD"])
+        try await accessDenied { try await paper.publishLocal(name: "Cosets", using: library, review: earlier) }
+        let review = try await paper.previewPublication(for: library.username)
+        try require(review.commits == 2 && review.branches == ["trunk", "notes"] && review.notice.contains("deleted files"),
+                    "Git disclosure is missing or counts the common parent twice")
         // Simulate a dropped directory response between creating the room
         // and attaching the original folder. A retry must reuse the room.
-        let seed = try await paper.service.perform(["op":"prepareShare","username":a.account.username,"name":"Cosets"])
+        let seed = try await paper.service.perform(["op":"prepareShare","username":a.account.username,"name":"Cosets",
+                                                    "gitReview": review.token])
         _ = try await a.publish(seed)
         let partial = try await a.request("list")
         try require(partial.array("projects").count == 1 && partial.array("projects")[0].flag("uploading"),
                     "Unfinished project exposed to the directory as complete")
         try await accessDenied { try await a.invite("bruno", to:seed.str("room")) }
-        try await paper.publishLocal(name: "Cosets", using: library)
-        try await wait("publication", timeout: 20) { paper.synced && paper.shared }
+        paper.sheet = .share
+        try await wait("Share Project sheet") { paper.window?.attachedSheet != nil }
+        try await Task.sleep(for: .milliseconds(750))
+        guard let sheet = paper.window?.attachedSheet,
+              let submit = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                  timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
+                  context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false,
+                  keyCode: 36) else { throw CosetError("Missing Share Project dialog") }
+        sheet.contentView?.wantsLayer = true
+        sheet.contentView?.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        capture(sheet, "ShareProjectGit")
+        sheet.sendEvent(submit)
+        do {
+            try await wait("publication", timeout: 20) {
+                paper.synced && paper.shared && paper.sharedGit.enabled && !paper.sharedGit.busy && !paper.sharedGit.waiting
+            }
+        } catch {
+            capture(sheet, "ShareProjectFailed")
+            output("Share state \(paper.shared), pending \(paper.joinInProgress), Git \(paper.sharedGit.activity)")
+            throw error
+        }
+        try await wait("People after sharing") {
+            paper.window?.attachedSheet != nil && library.project(paper.sync.str("room"))?.uploading == false
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        if let people = paper.window?.attachedSheet {
+            people.contentView?.wantsLayer = true
+            people.contentView?.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            capture(people, "PeopleAfterSharing")
+        }
+        paper.sheet = nil
         let room = paper.sync.str("room")
         try require(room == seed.str("room") && library.mine.count == 1, "A retry created a second project")
         library.apply(try await a.request("list"))
@@ -150,6 +201,14 @@ extension QA {
         let grant = try await carol.access(room)
         guard let reviewer = app.open(reviewerFolder, remote: reviewerProject, access: grant) else { throw CosetError("No reviewer") }
         try await wait("reviewer sync") { reviewer.synced && reviewer.activeText == initialText && reviewer.editor != nil && reviewer.reviewer }
+        try await wait("automatic history on the other Mac", timeout: 20) {
+            reviewer.sharedGit.enabled && !reviewer.sharedGit.busy && !reviewer.sharedGit.waiting
+        }
+        let received = reviewer.git.runner
+        try require(try received.run(["rev-parse", "trunk"]) == original && received.run(["rev-parse", "notes"]) == notes,
+                    "The collaborator got different Git history")
+        try require(try received.run(["branch", "--list", "private-notes"]).isEmpty, "A private branch was shared")
+        output("PASS  Share Project sends only reviewed Git tips, counted once, with a single confirmation")
         try require(!reviewer.automaticBibTeX, "New collaborator missed project settings")
         reviewer.setSuggesting(false)
         try require(reviewer.suggesting, "Reviewer entered editing mode")
@@ -199,8 +258,11 @@ extension QA {
         _ = try await carol.request("leave", ["room":room])
         _ = try await bob.request("deleteProject", ["room":room,"confirmRoom":room])
         try await accessDenied { try await bob.access(room) }
-        try await paper.publishLocal(name: "Independent project", using: library)
-        try await wait("fresh shared copy") { paper.synced && paper.sync.str("room") != room }
+        let independent = try await paper.previewPublication(for: library.username)
+        try await paper.publishLocal(name: "Independent project", using: library, review: independent)
+        try await wait("fresh shared copy") {
+            paper.synced && paper.sync.str("room") != room && paper.sharedGit.enabled && !paper.sharedGit.busy
+        }
         let secondRoom = paper.sync.str("room")
         guard let secondProject = library.project(secondRoom) else { throw CosetError("No second room") }
         try await library.changeProject("deleteProject", project: secondProject, fields: ["confirmRoom":secondRoom])

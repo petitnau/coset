@@ -3,7 +3,7 @@
 //! live branch, the checkout, the Git index, or the branch references.
 mod git;
 mod plan;
-mod text;
+pub(crate) mod text;
 
 use crate::{disk::Workspace, store::Store};
 use anyhow::{bail, ensure, Context, Result};

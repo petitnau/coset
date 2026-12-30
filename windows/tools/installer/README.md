@@ -12,11 +12,11 @@ embedded in `Coset.exe`.
 
 ```sh
 python3 windows/tools/installer/build.py --check-only \
-  --zip .build/Coset-Windows-x64.zip --version 1.0.0-rc3
+  --zip .build/Coset-Windows-x64.zip --version 1.0.0
 
 python3 windows/tools/installer/prepare.py
 python3 windows/tools/installer/build.py \
-  --zip .build/Coset-Windows-x64.zip --version 1.0.0-rc3 \
+  --zip .build/Coset-Windows-x64.zip --version 1.0.0 \
   --output .build/Coset-Windows-x64-Setup.exe
 ```
 

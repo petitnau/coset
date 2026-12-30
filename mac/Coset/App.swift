@@ -795,7 +795,7 @@ final class CosetApp: NSObject, NSApplicationDelegate {
         add(project, "Project Settings…", "projectSettings")
         add(project, "People and Sync…", "share", "s", [.command, .shift])
         add(project, "Live Branches…", "branches")
-        add(project, "Local Git", "git", "g", [.control, .command])
+        add(project, NavigationPane.git.title, "git", "g", [.control, .command])
         project.addItem(.separator())
         add(project, "File History…", "history")
         add(project, "Since Last Review…", "catchUp")

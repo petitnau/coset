@@ -1,13 +1,14 @@
-//! Only a local, explicit branch switch, merge or pull may call this module. Nothing
-//! received from the relay schedules Git or chooses a remote.
+//! Working tree changes require an explicit switch, merge or pull. Encrypted
+//! commit sync uses local plumbing only and cannot choose a remote URL.
 use super::{file_type, Workspace, MAX_ASSET, TEXT_LIMIT};
 use crate::branches::{valid_name, Branch};
 use anyhow::{bail, ensure, Context, Result};
 use coset_core::{digest, path_key};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Checkout {
@@ -101,6 +102,40 @@ pub(crate) fn command(root: &Path) -> Result<Command> {
     Ok(cmd)
 }
 
+/// Keep native paths for file I/O, but give Git for Windows a drive path
+/// rather than Rust's verbatim prefix when Git creates its own index.lock.
+pub(crate) fn set_index(cmd: &mut Command, path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let path = coset_files::public_path(path)?;
+    cmd.env("GIT_INDEX_FILE", path);
+    Ok(())
+}
+
+pub(crate) fn plumbing(mut cmd: Command, args: &[&str], data: Option<&[u8]>) -> Result<Output> {
+    cmd.args(args);
+    let Some(input) = data else {
+        return cmd.output().context("Git is unavailable on this computer.");
+    };
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("Git input is unavailable.")?;
+    // Drain both outputs while writing (a large pack can fill a pipe).
+    std::thread::scope(|s| -> Result<_> {
+        let writer = s.spawn(move || stdin.write_all(input));
+        let out = child.wait_with_output()?;
+        let sent = writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("Git input stopped."))?;
+        if out.status.success() {
+            sent?
+        }
+        Ok(out)
+    })
+}
+
 fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = command(root)?
         .args(args)
@@ -116,7 +151,7 @@ fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-fn check_operation(root: &Path) -> Result<()> {
+pub(crate) fn check_operation(root: &Path) -> Result<()> {
     let git_dir = PathBuf::from(
         std::str::from_utf8(&run(root, &["rev-parse", "--absolute-git-dir"])?)?.trim_end(),
     );
@@ -154,7 +189,7 @@ pub(crate) fn reference(root: &Path, name: &str) -> Result<Option<String>> {
     Ok(Some(hash.to_string()))
 }
 
-fn tree(root: &Path, hash: &str) -> Result<BTreeMap<String, String>> {
+pub(crate) fn tree(root: &Path, hash: &str) -> Result<BTreeMap<String, String>> {
     let data = run(root, &["ls-tree", "-r", "-z", "--full-tree", hash])?;
     let mut files = BTreeMap::new();
     for row in data.split(|b| *b == 0).filter(|r| !r.is_empty()) {
@@ -166,7 +201,7 @@ fn tree(root: &Path, hash: &str) -> Result<BTreeMap<String, String>> {
     Ok(files)
 }
 
-fn blob(root: &Path, info: Option<&String>, limit: usize) -> Result<Option<Vec<u8>>> {
+pub(crate) fn blob(root: &Path, info: Option<&String>, limit: usize) -> Result<Option<Vec<u8>>> {
     let Some(info) = info else { return Ok(None) };
     let hash = info
         .strip_prefix("100644 blob ")
@@ -181,13 +216,13 @@ fn blob(root: &Path, info: Option<&String>, limit: usize) -> Result<Option<Vec<u
     Ok(Some(bytes))
 }
 
-fn local_name(head: &str) -> Result<&str> {
+pub(crate) fn local_name(head: &str) -> Result<&str> {
     head.strip_prefix("ref: refs/heads/")
         .filter(|s| valid_name(s))
         .context("Check out a named Git branch with a supported name before switching in Coset.")
 }
 
-fn conflicts(a: &str, b: &str) -> bool {
+pub(crate) fn conflicts(a: &str, b: &str) -> bool {
     let a = a.to_ascii_lowercase();
     let b = b.to_ascii_lowercase();
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))

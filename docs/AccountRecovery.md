@@ -1,4 +1,6 @@
-# Recover a Coset account
+# Legacy account recovery files
+
+If you sign in with a password, see [Password accounts](PasswordAccounts.md). These instructions apply to earlier accounts.
 
 This page describes the original v1 file. If you have enabled individual computers, follow [Device access](Devices.md) for v2 setup, removal and replacement. Your previous v1 files no longer authorize connections after setup.
 

@@ -22,9 +22,16 @@ def roundtrip(module):
     api.coset_secret_write.argtypes = [ctypes.c_char_p]
     api.coset_secret_write.restype = ctypes.c_int
 
-    def read():
+    api.coset_session_read.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    api.coset_session_read.restype = ctypes.c_void_p
+    api.coset_session_write.argtypes = [ctypes.c_char_p]
+    api.coset_session_write.restype = ctypes.c_int
+    api.coset_session_clear.argtypes = []
+    api.coset_session_clear.restype = ctypes.c_int
+
+    def read(session=False):
         error = ctypes.c_int()
-        value = api.coset_secret_read(ctypes.byref(error))
+        value = (api.coset_session_read if session else api.coset_secret_read)(ctypes.byref(error))
         try:
             if error.value:
                 raise RuntimeError("Private keyring lookup failed")
@@ -38,7 +45,12 @@ def roundtrip(module):
         test = secrets.token_hex(32).encode()
         if not api.coset_secret_write(test) or read() != test:
             raise RuntimeError("Keyring readback failed")
-    print("ok  libsecret lookup, save and replacement in an isolated GNOME keyring")
+    signin = secrets.token_hex(32).encode()
+    if read(True) is not None or not api.coset_session_write(signin) or read(True) != signin:
+        raise RuntimeError("Independent sign-in slot failed")
+    if not api.coset_session_clear() or read(True) is not None or read() != test:
+        raise RuntimeError("Signing out did not preserve the original login")
+    print("ok  Separate account and sign-in records in an isolated GNOME keyring")
 
 
 def run():

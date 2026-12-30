@@ -3,8 +3,7 @@ import Foundation
 import CosetTypeset
 #endif
 
-/// Shared instructions reference the same commands and editing behavior on both
-/// platforms. The Qt entries name the native menus, key combinations and tools.
+/// The Qt entries name the native menus, key combinations and tools.
 enum Support {
     static func report(_ v: JSON) -> JSON {
         #if os(Windows)
@@ -40,10 +39,10 @@ enum Support {
         }
         #if os(Windows)
         let updates = "Choose Help → Check for Updates. Quit Coset before updating. If you installed Coset with Setup, run the new installer. For a portable copy, extract the full ZIP into a new folder."
-        let credentials = "Windows protects your account on this computer."
+        let storage = "Windows Data Protection"
         #else
         let updates = "Choose Help → Check for Updates to read release notes. Download & Install verifies the package and opens it in Ubuntu. Finish installation there, then quit and reopen Coset. You can turn off daily checks in Settings."
-        let credentials = "Coset uses the desktop keyring."
+        let storage = "the desktop keyring"
         #endif
         let pages = [
             section(
@@ -69,30 +68,27 @@ enum Support {
                         "Organize projects",
                         "File → Projects opens your project list. Archive moves a project out of the active list. Removing a local entry leaves its files in place. If you move a folder, use Locate to reconnect it."
                     ),
-                    .init(
-                        "Share a project",
-                        "In Projects, open Account and enter a single-use activation key or restore an existing account. \(credentials) Choose Project → Share Project in the editor to share your local paper."
-                    ),
+                    .signIn,
+                    .init("Share a project", "Choose Project → Share Project in the editor to share a local paper."),
                     .scope,
                 ]),
             section(
                 "Account and devices",
                 [
+                    .remember(storage),
+                    .passwordReset("Change Password"),
                     .init(
-                        "Keep access to your account",
-                        "Choose Create Recovery File. Keep the .corec file outside your papers and store its code separately. Anyone with both can use your account. Choose Check Recovery File to verify it offline."
+                        "Remove a missing computer",
+                        "From a remembered computer, open Account → Manage Computers. Check the name and short ID, then choose Sign Out. This stops further sync. Files already on that computer stay there."
                     ),
                     .init(
-                        "Set up devices",
-                        "Choose Set Up Devices, then save and verify the new recovery file. Give the operator only the setup code. Once you confirm, earlier recovery files and older apps lose access to your account."
+                        "Move to another computer",
+                        "Wait for pending uploads before moving. Back up your folders, private drafts and Git repositories separately. Sign in on the new computer and open each shared project in an empty folder."
                     ),
+                    .earlierAccounts,
                     .init(
-                        "Remove a lost device",
-                        "Choose Account and Devices. Check the name and short ID before choosing Remove Access. Verify your recovery file and code. You can also remove the missing computer when restoring on a new one. Check the device list to confirm removal. Existing copies stay on the old computer."
-                    ),
-                    .init(
-                        "Check recent work",
-                        "Check Paper Sync shows which open papers still have changes to upload. Open a closed paper to check it. A recovery file restores your account. Keep separate backups of your papers, local history and private drafts."
+                        "Manage devices with a recovery file",
+                        "For an earlier account, use Check Recovery File to verify the file and code offline. If you choose Set Up Devices, save and verify the new file before confirming. To disconnect a missing computer, open Manage Computers, check its name and short ID, then choose Remove Access."
                     ),
                 ]),
             section(
@@ -217,13 +213,13 @@ enum Support {
                     .merge,
                     .init(
                         "Include Git history",
-                        "The live merge includes uncommitted edits. Select the Git option to combine the two committed versions as well. Review the Git tab separately. Any difference between the merged paper and the resulting commit stays unstaged. Nothing is pushed."
+                        "The live merge includes uncommitted edits. Select the Git option to combine the committed versions as well. Review the Git tab separately. With Git history sharing on, the result syncs with your coauthors. Any difference between the merged paper and the resulting commit stays unstaged."
                     ),
                     .init(
                         "Stage and commit",
                         "Open Git and initialize a repository on main or use an existing checkout. Select a file and choose Stage or Unstage. Use Commit Staged to commit just the staged changes."
                     ),
-                    .index,
+                    .index, .gitHistory, .gitUpdates, .gitIncoming,
                     .init(
                         "Push to a remote",
                         "Choose Git → Add Remote and enter an HTTPS or SSH address or choose a local repository. Push sends committed history to the specified remote branch using your local Git credentials. Set the upstream to use that branch by default."

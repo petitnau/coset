@@ -28,6 +28,9 @@ private:
     void dashboard();
     void checkPapers();
     void activate();
+    void password(const QString &action);
+    void keepCode(QJsonObject plan);
+    void signOut(QString target = {}, QString name = {});
     void create(bool protect);
     void challenge(QString op, QString path = {}, QString hash = {}, QJsonObject target = {});
     void confirm(QJsonObject plan, QString op, QString path, QString code);

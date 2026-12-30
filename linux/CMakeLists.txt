@@ -27,7 +27,7 @@ get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${ROOT}/scripts/typeset.py"
     COMMAND_ERROR_IS_FATAL ANY)
-set(COSET_BUILD "rc3" CACHE STRING "Use rcN, devN or an empty string for a stable release")
+set(COSET_BUILD "" CACHE STRING "Use rcN, devN or an empty string for a stable release")
 set(COSET_VERSION "${PROJECT_VERSION}")
 set(DEB_VERSION "${PROJECT_VERSION}")
 if(NOT COSET_BUILD STREQUAL "")
@@ -94,7 +94,9 @@ target_link_libraries(coset-ui PUBLIC
     "${FEATURES}" "${SESSION}" ${CMAKE_DL_LIBS})
 add_dependencies(coset-ui coset-example coset-swift coset-tex-run)
 
-add_executable(coset-linux src/main.cpp assets.qrc)
+include("${ROOT}/brand/Icons.cmake")
+add_executable(coset-linux src/main.cpp)
+coset_window_icon(coset-linux)
 target_link_libraries(coset-linux PRIVATE coset-ui)
 include(src/updates.cmake)
 target_compile_definitions(coset-linux PRIVATE COSET_VERSION="${COSET_VERSION}")
@@ -147,7 +149,7 @@ if(TARGET coset-worker)
 endif()
 install(PROGRAMS coset-linux DESTINATION bin)
 install(FILES studio.coset.linux.desktop DESTINATION share/applications)
-install(FILES "${ROOT}/brand/Icon-128.png" DESTINATION share/icons/hicolor/128x128/apps
+install(FILES "${COSET_ICON_PNG}" DESTINATION share/icons/hicolor/128x128/apps
     RENAME studio.coset.linux.png)
 
 # Packaging never uploads a release or signs an update feed.

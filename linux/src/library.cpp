@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QMessageBox>
+#include <QPushButton>
 #include <QRegularExpression>
 #include <algorithm>
 
@@ -211,7 +212,8 @@ QJsonObject Library::location(const QString &id) const {
     for (auto const &v : localItems) {
         const auto f = v.toObject();
         if (f["room"] == id && f["member"] == username() &&
-            (f["computer"].toString() == account.value("device").toString() ||
+            (account.value("passwordAccount").toBool() ||
+             f["computer"].toString() == account.value("device").toString() ||
              (f["computer"].toString().isEmpty() && account.value("first").toBool())))
             return f;
     }
@@ -224,6 +226,14 @@ QJsonObject Library::project(const QString &id) const {
             return p;
     }
     return {};
+}
+bool Library::sharedPapersOpen() const {
+    for (auto window : windows) {
+        if (window && window->project.access().value("username").toString() == username() &&
+            window->project.access().value("mode") == "project")
+            return true;
+    }
+    return false;
 }
 bool Library::verified() const {
     return active() &&
@@ -435,19 +445,55 @@ void Library::sync(Window *w) {
     if (item["room"] != room || item["member"] != member ||
         item["computer"].toString() != access["device"].toString())
         bind(w, room, member);
-    if (!available() || member != username() || project(room).isEmpty() || !account.value("first").toBool() ||
-        !access["device"].toString().isEmpty() || w->property("rebinding").toBool())
+    if (!available() || member != username() || project(room).isEmpty() || w->property("rebinding").toBool())
         return;
-    w->setProperty("rebinding", true);
-    directory("access", {{"room", room}, {"rebind", true}}, w, [this, w, room](const QJsonObject &r) {
-        w->setProperty("rebinding", false);
-        if (r.contains("error")) {
-            w->feedback(r["error"].toString());
+    const bool password = account.value("passwordAccount").toBool();
+    QJsonObject fields;
+    if (password) {
+        if (!access["signInRequired"].toBool() || w->property("keepLocal").toBool())
+            return;
+        if (access["removed"].toBool() && access["device"] == account.value("device")) {
+            accessLost();
             return;
         }
-        if (w->project.access().value("room") == room)
-            connectPaper(w, r["packet"].toObject());
-    });
+        const auto decision = Features::call({{"feature", "accountUI"},
+                                              {"account", account},
+                                              {"reconnect", access},
+                                              {"seq", w->project.serviceStatus().value("seq")}});
+        if (!decision["fields"].toObject().isEmpty()) {
+            w->setProperty("rebinding", true);
+            QMessageBox box(QMessageBox::Question, decision["title"].toString(),
+                            decision["message"].toString(), QMessageBox::NoButton, w);
+            auto keep = box.addButton("Keep Local", QMessageBox::RejectRole);
+            auto reconnect = box.addButton("Reconnect", QMessageBox::AcceptRole);
+            box.setDefaultButton(keep);
+            box.exec();
+            w->setProperty("rebinding", false);
+            if (box.clickedButton() != reconnect) {
+                w->setProperty("keepLocal", true);
+                return;
+            }
+            fields = decision["fields"].toObject();
+        }
+    } else if (!account.value("first").toBool() || !access["device"].toString().isEmpty())
+        return;
+    w->setProperty("rebinding", true);
+    directory("access", {{"room", room}, {"rebind", !password}}, w,
+              [this, w, room, fields, identity = account](const QJsonObject &r) {
+                  w->setProperty("rebinding", false);
+                  if (identity != account)
+                      return;
+                  if (r.contains("error")) {
+                      w->feedback(r["error"].toString());
+                      return;
+                  }
+                  if (w->project.access().value("room") == room) {
+                      auto grant = r["packet"].toObject();
+                      for (auto field = fields.begin(); field != fields.end(); ++field)
+                          grant.insert(field.key(), field.value());
+                      connectPaper(w, grant);
+                  }
+              });
 }
 void Library::bind(Window *w, QString room, QString member) {
     const auto path = w->project.folder();
@@ -548,39 +594,50 @@ void Library::disconnectPaper(Window *w, QString room) {
     else
         w->project.request({{"op", "disconnect"}, {"room", room}}, w, done);
 }
-void Library::publish(Window *w, const QString &name, Reply callback) {
+void Library::publish(Window *w, const QString &name, const QString &gitReview, Reply callback) {
     auto &project = w->project;
     if (!available() || !projectSupport || !project.saved() || !project.canEdit() ||
         project.access().value("mode") != "local") {
         callback({{"error", "Wait for local saves and the account connection to finish."}});
         return;
     }
+    if (gitReview.isEmpty() || name.trimmed().isEmpty()) {
+        callback({{"error", "Check the project name and Git history before sharing."}});
+        return;
+    }
     const auto member = username();
     project.request(
-        {{"op", "prepareShare"}, {"name", name}, {"username", member}}, w,
-        [this, w, member, callback](const QJsonObject &seed) {
+        {{"op", "prepareShare"}, {"name", name}, {"username", member}, {"gitReview", gitReview}}, w,
+        [this, w, member, gitReview, callback](const QJsonObject &seed) {
             if (seed.contains("error")) {
                 callback(seed);
                 return;
             }
-            directory("publish", {{"seed", seed}}, w, [this, w, member, callback](const QJsonObject &r) {
-                if (r.contains("error")) {
-                    callback(r);
-                    return;
-                }
-                const auto packet = r["packet"].toObject();
-                if (username() != member || packet["username"] != member || packet["op"] != "publish") {
-                    callback({{"error", "The account changed. Refresh Projects."}});
-                    return;
-                }
-                w->project.request(packet, w, [this, w, member, packet, callback](const QJsonObject &result) {
-                    if (!result.contains("error")) {
-                        bind(w, packet["room"].toString(), member);
-                        reload();
-                    }
-                    callback(result);
-                });
-            });
+            if (seed["gitReview"] != gitReview || username() != member) {
+                callback({{"error", "Reopen the paper to check its Git history before sharing."}});
+                return;
+            }
+            directory("publish", {{"seed", seed}}, w,
+                      [this, w, member, gitReview, callback](const QJsonObject &r) {
+                          if (r.contains("error")) {
+                              callback(r);
+                              return;
+                          }
+                          const auto packet = r["packet"].toObject();
+                          if (username() != member || packet["username"] != member ||
+                              packet["op"] != "publish" || packet["gitReview"] != gitReview) {
+                              callback({{"error", "The account changed. Refresh Projects."}});
+                              return;
+                          }
+                          w->project.request(packet, w,
+                                             [this, w, member, packet, callback](const QJsonObject &result) {
+                                                 if (!result.contains("error")) {
+                                                     bind(w, packet["room"].toString(), member);
+                                                     reload();
+                                                 }
+                                                 callback(result);
+                                             });
+                      });
         });
 }
 

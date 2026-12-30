@@ -119,7 +119,7 @@ fn apply(base: &[&str], mut at: usize, end: usize, edits: &[Edit<'_>], incoming:
     out
 }
 
-pub(super) fn split(path: &str, old: &str, current: &str, source: &str) -> Result<Vec<Part>> {
+pub(crate) fn split(path: &str, old: &str, current: &str, source: &str) -> Result<Vec<Part>> {
     let dir = coset_files::PrivateTempDir::new(&std::env::temp_dir(), "coset-merge-")?;
     fs::write(dir.path().join("base"), old)?;
     let base: Vec<_> = old.split_inclusive('\n').collect();

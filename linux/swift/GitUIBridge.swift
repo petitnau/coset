@@ -3,10 +3,18 @@ import Foundation
 extension GitUI {
     static func describe(_ input: JSON) -> JSON {
         let reason = input.str("blocked")
+        let shared = SharedGitUI(data: input.obj("sharedGit"), localHead: input.str("localHead"),
+                                 reviewer: input.flag("reviewer"), indexReview: input.str("indexReview"))
         let state = GitUI(
             busy: input.flag("busy"), switching: input.flag("switching"), saved: input.flag("saved"),
-            outside: input.flag("outside"), blocked: reason.isEmpty ? nil : reason)
+            outside: input.flag("outside"), blocked: reason.isEmpty ? nil : reason, collaboration: shared)
         switch input.str("op") {
+        case "reviewIncoming":
+            return IncomingGitUI(plan: input.obj("plan")).description
+        case "savedMessage": return ["message": shared.savedMessage]
+        case "confirmSharing":
+            return ["message": input.flag("follow") ? SharedGitUI.followInfo
+                    : SharedGitUI.confirmation(input.obj("plan"))]
         case "pull":
             let hold = state.pullHold(
                 incoming: input.int("incoming"), diverged: input.flag("diverged"), packet: input.flag("packet"),
@@ -24,6 +32,9 @@ extension GitUI {
                 "commitHold": state.commitHold ?? "", "index": state.changeIndex,
                 "commit": state.canCommit(staged: input.flag("staged"), message: input.str("message")),
                 "transfer": state.transfer(hasHead: input.flag("head"), hasRemote: input.flag("remote")),
+                "action": shared.action, "title": shared.title, "activity": shared.activity,
+                "commitTitle": shared.commitTitle, "help": shared.enabled ? SharedGitUI.help : "",
+                "pullInfo": shared.enabled ? SharedGitUI.pullInfo : "",
             ]
         }
     }

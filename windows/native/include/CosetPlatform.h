@@ -16,6 +16,9 @@ void coset_secret_unlock(void *_Nullable lock);
 char *_Nullable coset_secret_read(int *_Nonnull failed);
 void coset_secret_release(char *_Nullable secret);
 int coset_secret_write(const char *_Nonnull encoded);
+char *_Nullable coset_session_read(int *_Nonnull failed);
+int coset_session_write(const char *_Nonnull encoded);
+int coset_session_clear(void);
 
 // Pin the directory chain and exclude project folders by volume + file id.
 // Code 1 is an occupied filename, 2 is a project ancestor. All other errors are generic.

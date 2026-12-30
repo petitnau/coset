@@ -8,6 +8,7 @@ mod merge;
 pub mod net;
 pub mod paper;
 pub mod relay;
+mod shared_git;
 pub mod sharing;
 pub mod store;
 mod timeline;

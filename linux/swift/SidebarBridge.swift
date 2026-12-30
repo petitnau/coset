@@ -16,7 +16,7 @@ extension NavigationPane {
     }
 
     var descriptionForQt: JSON {
-        ["id": qt.key, "icon": qt.icon, "title": title, "shortcut": "Ctrl+Alt+" + shortcut]
+        ["id": qt.key, "icon": qt.icon, "title": title, "shortcut": "Ctrl+Alt+" + shortcut, "tab": showsTab]
     }
 }
 

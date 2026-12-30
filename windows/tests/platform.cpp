@@ -68,6 +68,16 @@ static void platform(const fs::path &root) {
     auto raw = coset_secret_read(&failed);
     check(raw && !failed && !strcmp(raw, test), "DPAPI read");
     coset_secret_release(raw);
+    check(!coset_session_read(&failed) && !failed, "empty sign-in slot");
+    const char *signin = "cHJpdmF0ZSBzZXNzaW9u";
+    check(coset_session_write(signin) == 1, "DPAPI sign-in write");
+    raw = coset_session_read(&failed);
+    check(raw && !failed && !strcmp(raw, signin), "DPAPI remembered sign-in read");
+    coset_secret_release(raw);
+    check(coset_session_clear() == 1 && !coset_session_read(&failed) && !failed, "forget sign-in");
+    raw = coset_secret_read(&failed);
+    check(raw && !failed && !strcmp(raw, test), "legacy login unchanged by password account");
+    coset_secret_release(raw);
     coset_secret_unlock(lock);
     auto account = state / L"Account/Login.dpapi";
     {

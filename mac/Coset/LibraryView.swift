@@ -7,11 +7,11 @@ struct LibraryView: View {
     var body: some View {
         VStack(spacing: 0) {
             UpdateNotice()
+            if let message = library.accountIssue {
+                LibraryBanner(text: message, warning: true, action: "Sign In…") { library.sheet = .password(.login) }
+            }
             if !library.issue.isEmpty {
-                LibraryBanner(text: library.issue, warning: true) {
-                    if !library.loaded { library.start() }
-                    library.issue = ""
-                }
+                LibraryBanner(text: library.issue, warning: true) { library.issue = "" }
             }
             if !library.unavailable.isEmpty && library.active && library.section != .local {
                 if library.accessRemoved || library.account?.pendingDevice != nil {
@@ -29,7 +29,13 @@ struct LibraryView: View {
             Group {
                 switch kind {
                 case .new(let destination): NewProjectSheet(library: library, destination: destination)
-                case .account: AccountSheet(library: library)
+                case .account:
+                    if !library.active && !library.staged && (library.loaded || library.accountIssue != nil) {
+                        PasswordSheet(library: library, action: .login)
+                    } else {
+                        AccountSheet(library: library)
+                    }
+                case .password(let action): PasswordSheet(library: library, action: action)
                 case .devices: DevicesSheet(library: library)
                 case .recovery(let mode): RecoverySheet(mode: mode, library: library)
                 case .people(let project):
@@ -41,16 +47,24 @@ struct LibraryView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if library.section != .invitations {
-            ProjectTable(library: library, catalog: catalog)
-        } else if !library.loaded {
-            if library.issue.isEmpty {
+        if !library.loaded && (library.section == .shared || library.section == .invitations) {
+            if library.accountIssue == nil {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Button("Try Again") { library.start() }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 12) {
+                    Text(library.accountStatus).foregroundStyle(.secondary)
+                    Button("Sign In…") { library.sheet = .password(.login) }
+                    Button("Retry Keychain") { library.start(interactive: true) }.buttonStyle(.link)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        } else if !library.active {
+        } else if library.section != .invitations {
+            ProjectTable(library: library, catalog: catalog)
+        } else if !library.active && library.staged {
             ActivationView(library: library)
+        } else if !library.active {
+            LibraryEmpty(symbol: "tray", title: "Invitations", bodyText: "Sign in to see your invitations.") {
+                Button("Sign In…") { library.sheet = .password(.login) }.buttonStyle(.borderedProminent)
+            }
         } else {
             inbox
         }
@@ -230,7 +244,7 @@ private struct ProjectTable: View {
                     TableColumn(ProjectPicker.Column.status.title, value: \.status) { item in
                         HStack(spacing: 8) {
                             Label(
-                                item.presentation(viewer: library.username).status(.mac),
+                                item.displayedStatus(in: library),
                                 systemImage: item.remote == nil ? "folder" : item.folder == nil ? "cloud" : "laptopcomputer"
                             )
                             .foregroundStyle(.secondary).lineLimit(1)
@@ -334,7 +348,7 @@ private struct ProjectTable: View {
         let searching = !DesktopSearch(library.search).empty
         let first = ProjectPicker.firstUse(
             section: library.section, query: library.search, active: library.active, hasItems: !catalog.items.isEmpty,
-            warning: !library.issue.isEmpty)
+            warning: library.accountIssue != nil || !library.issue.isEmpty)
         if catalog.items.isEmpty && library.refreshing && !library.mine.isEmpty {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if first {
@@ -361,7 +375,7 @@ private struct ProjectTable: View {
                     .font(.headline).multilineTextAlignment(.center)
                 if !searching {
                     if library.section == .shared && !library.active {
-                        Button("Account…") { library.sheet = .account }
+                        Button("Sign In…") { library.sheet = .account }
                     } else if library.section == .projects && !library.pending.isEmpty {
                         Button("View Invitations") { library.section = .invitations }
                     }

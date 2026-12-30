@@ -378,6 +378,7 @@ fn send(clients: &mut Clients, who: &str, value: Value) {
 }
 struct Agent {
     folder: Workspace,
+    git: crate::shared_git::Sync,
     history: crate::history::Reader,
     reviews: Vec<Value>,
     sharing: Sharing,
@@ -405,7 +406,8 @@ impl Agent {
     }
 
     fn status(&self) -> Value {
-        json!({"type":"status","pid":std::process::id(),"sync":self.sharing.summary(&self.folder.store),"diskVersion":13,
+        json!({"type":"status","pid":std::process::id(),"sync":self.sharing.summary(&self.folder.store),"diskVersion":15,
+               "sharedGit":self.git.status(&self.sharing,self.folder.store.branch_id()),
                "live":self.folder.store.branch_status().ok(),
                "switchPending":self.folder.switch_pending().unwrap_or(true),
                "disk":if self.alert.is_some(){"attention"}else if self.disk_pending.is_some(){"writing"}else{"saved"},
@@ -499,7 +501,10 @@ impl Agent {
                     }
                     return Ok(());
                 }
-                Packet::Fork(_) => None,
+                Packet::Fork(_) => {
+                    self.git.draft_arrived();
+                    None
+                }
                 Packet::Edit { id, delta } => (id == active).then_some(delta),
             }
         };
@@ -524,6 +529,10 @@ impl Agent {
             return;
         }
         match event.input {
+            Input::GitHead(tag) => {
+                self.sharing.git_head = tag;
+                self.notify();
+            }
             Input::AccessRemoved => {
                 if self.sharing.access_removed(&self.folder.store).is_err() {
                     self.alert = Some(
@@ -820,6 +829,7 @@ impl Agent {
     }
 
     fn switch_branch(&mut self, op: &str, v: &Value) -> Result<Value> {
+        let parent = self.folder.store.branch_id().to_owned();
         ensure!(
             self.clients.len() == 1,
             "Close other editors connected to this folder before switching live branches."
@@ -829,6 +839,11 @@ impl Agent {
         } else {
             self.scan()?;
             let (to, create) = if op == "createBranch" {
+                if self.git.enabled() {
+                    let oid = crate::disk::local_git::reference(&self.folder.root, "HEAD")?
+                        .context("Missing the current Git commit.")?;
+                    self.git.check_parents(&self.sharing, &[(&parent, &oid)])?;
+                }
                 (
                     "",
                     Some(
@@ -849,6 +864,22 @@ impl Agent {
                 self.notify();
             }
             return Err(error);
+        }
+        if op == "createBranch" && self.git.enabled() {
+            let outcome = (|| -> Result<()> {
+                let oid = crate::disk::local_git::reference(&self.folder.root, "HEAD")?
+                    .context("Missing new Git branch.")?;
+                self.git.advanced(
+                    &self.folder,
+                    &self.sharing,
+                    self.folder.store.branch_id(),
+                    &parent,
+                    &oid,
+                )
+            })();
+            if let Err(e) = outcome {
+                self.git.fail(e);
+            }
         }
         self.history = crate::history::Reader::default();
         // The switch has already committed. Cache the exact snapshot sent
@@ -889,6 +920,19 @@ impl Agent {
             }
             "createBranch" | "switchBranch" | "retryBranch" => self.switch_branch(op, v),
             "pullGit" => self.pull_git(v),
+            "previewGitShare" | "shareGit" | "retryGit" | "followGit" | "commitGit"
+            | "previewGitUpdate" | "applyGitUpdate" => {
+                if op == "commitGit" || op == "shareGit" {
+                    self.scan()?;
+                    ensure!(
+                        self.reviews.is_empty(),
+                        "Review outside changes before sharing commits."
+                    );
+                }
+                let reply = self.git.command(&self.folder, &self.sharing, op, v);
+                self.notify();
+                reply
+            }
             "paperExtras" => {
                 if self.checkout_blocked {
                     return Ok(json!({"files":[]}));
@@ -1013,7 +1057,7 @@ impl Agent {
                     self.reviews.is_empty(),
                     "Review outside changes before sharing."
                 );
-                self.sharing.prepare(&self.folder.store, v)
+                self.sharing.prepare(&self.folder, v)
             }
             "attach" | "publish" | "pause" | "resume" | "disconnect" => {
                 if op == "publish" {
@@ -1034,10 +1078,13 @@ impl Agent {
                         );
                     }
                 }
-                let value = self
-                    .sharing
-                    .configure(&self.folder.store, &self.folder.home, v)
-                    .await?;
+                let fresh = op == "attach"
+                    && self.sharing.config.is_none()
+                    && self.folder.git_head()?.is_none();
+                let value = self.sharing.configure(&self.folder, v).await?;
+                if let Err(e) = self.git.load(&self.folder, &self.sharing, fresh) {
+                    self.git.fail(e);
+                }
                 self.notify();
                 Ok(value)
             }
@@ -1066,6 +1113,13 @@ impl Agent {
                 || self.sharing.summary(&self.folder.store)["synced"] == true,
             "Wait for the shared project to finish syncing before pulling."
         );
+        self.git.check_parents(
+            &self.sharing,
+            &[(
+                self.folder.store.branch_id(),
+                v["head"].as_str().unwrap_or_default(),
+            )],
+        )?;
         let approved = pull.apply(&self.folder)?;
         // HEAD already moved. Surface any import problem separately so the
         // user knows to check the folder instead of retrying the Git command.
@@ -1078,6 +1132,16 @@ impl Agent {
             }
             Ok(()) => None,
         };
+        if let Err(e) = self.git.advanced(
+            &self.folder,
+            &self.sharing,
+            self.folder.store.branch_id(),
+            v["head"].as_str().unwrap_or_default(),
+            v["tip"].as_str().unwrap_or_default(),
+        ) {
+            self.git.fail(e);
+        }
+        self.notify();
         Ok(json!({"status":self.status(), "warning":warning}))
     }
 
@@ -1137,6 +1201,15 @@ impl Agent {
             "The shared project needs to finish syncing before merging."
         );
         let bytes = decode(plan["data"].as_str().context(STALE)?)?;
+        if let Some(tips) = plan["git"].get("tips") {
+            self.git.check_parents(
+                &self.sharing,
+                &[
+                    (from, tips["from"].as_str().context(STALE)?),
+                    (to, tips["to"].as_str().context(STALE)?),
+                ],
+            )?;
+        }
         let git = crate::merge::lock(&self.folder, &plan)?;
         if !bytes.is_empty() {
             if here {
@@ -1163,7 +1236,19 @@ impl Agent {
             json!({"seq":self.folder.store.latest()?,"live":!bytes.is_empty(),"to":to});
         if let Some(lock) = git {
             match lock.finish() {
-                Ok(commit) => result["commit"] = json!(commit),
+                Ok(commit) => {
+                    if let Err(e) = self.git.advanced(
+                        &self.folder,
+                        &self.sharing,
+                        to,
+                        plan["git"]["tips"]["to"].as_str().unwrap_or_default(),
+                        &commit,
+                    ) {
+                        self.git.fail(e);
+                    }
+                    result["commit"] = json!(commit);
+                    self.notify();
+                }
                 Err(e) if !bytes.is_empty() => {
                     result["warning"] = json!(format!(
                         "The live merge was saved. Check local Git before trying again. {e:#}"
@@ -1229,6 +1314,8 @@ impl Agent {
                             Some(
                                 "createBranch"
                                     | "pullGit"
+                                    | "shareGit"
+                                    | "commitGit"
                                     | "edit"
                                     | "create"
                                     | "rename"
@@ -1309,6 +1396,7 @@ impl Agent {
                     v["op"].as_str(),
                     Some(
                         "compareBranch"
+                            | "previewProjectShare"
                             | "previewMerge"
                             | "mergeGitAsset"
                             | "history"
@@ -1394,8 +1482,16 @@ pub async fn run(paths: Paths, stay: bool) -> Result<()> {
     #[cfg(unix)]
     fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600))?;
     let restore = sharing.restore(&folder.store, &folder.home).await;
+    let mut git = crate::shared_git::Sync::default();
+    if let Err(e) = git
+        .load(&folder, &sharing, false)
+        .and_then(|_| crate::shared_git::Sync::recover(&folder))
+    {
+        git.fail(e);
+    }
     let mut agent = Agent {
         folder,
+        git,
         history: crate::history::Reader::default(),
         reviews: Vec::new(),
         clients: BTreeMap::new(),
@@ -1446,13 +1542,16 @@ pub async fn run(paths: Paths, stay: bool) -> Result<()> {
                 }
                 agent.handle(req,&msg_tx).await;
                 if !stay && agent.clients.is_empty() && !hibernating {
-                    agent.sharing.suspend().await;
+                    agent.sharing.idle().await;
                     hibernating = true;
                 }
             },
             Some(event)=events.recv()=>agent.event(event),
             Some(_)=dirty.recv()=>agent.mark_dirty(),
             _=tick.tick()=>{
+                if !hibernating && agent.git.tick(&agent.folder,&mut agent.sharing).await{
+                    agent.notify();
+                }
                 if agent.disk_pending.is_some_and(|d|d.elapsed()>=Duration::from_millis(65))||agent.last_disk.elapsed()>=Duration::from_secs(3){
                     let _=agent.scan();
                 }

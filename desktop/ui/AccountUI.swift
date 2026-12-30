@@ -127,3 +127,28 @@ struct RemovalRequest: Codable, Equatable {
         }
     }
 }
+
+/// A different login needs confirmation before releasing an older queue.
+/// The helper checks both values again inside the folder's command loop.
+struct FolderReconnect {
+    let previous: String
+    let through: Int
+    let removed: Bool
+    let pending: Int
+    var title: String { "Reconnect this folder?" }
+    var message: String {
+        if pending > 0 {
+            return "This folder has unsent edits from a previous sign-in. Reconnecting will share them with your coauthors."
+        }
+        return "Access was removed from the previous sign-in. Reconnecting will resume sync for this folder."
+    }
+    var fields: JSON { ["confirmReconnect": previous, "confirmThrough": through] }
+    init?(sync: JSON, device: String, through: Int) {
+        previous = sync.str("device")
+        removed = sync.flag("removed")
+        pending = sync.int("pending")
+        guard sync.flag("signInRequired"), !previous.isEmpty, !device.isEmpty,
+              removed || (device != previous && pending > 0) else { return nil }
+        self.through = through
+    }
+}

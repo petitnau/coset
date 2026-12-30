@@ -9,6 +9,11 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 anyhow.workspace = true
+argon2 = {version = "0.5.3", default-features = false, features = ["alloc", "zeroize"]}
+opaque-ke.workspace = true
+rand_core.workspace = true
+sha2 = "0.10"
+zeroize.workspace = true
 automerge = {version = "=0.10.0", features = ["utf16-indexing"]}
 base64.workspace = true
 blake3.workspace = true

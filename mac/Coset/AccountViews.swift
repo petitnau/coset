@@ -212,11 +212,13 @@ struct AccountSheet: View {
                 } else {
                     PanelHeading(
                         icon: "person.crop.circle", title: "Account",
-                        detail: library.loaded ? "Activate Coset to join shared projects." : library.accountStatus)
+                        detail: library.loaded ? "Sign in to join shared projects." : library.accountStatus)
                 }
                 Spacer()
             }
-            if library.active {
+            if library.account?.passwordAccount == true {
+                PasswordSettings(library: library)
+            } else if library.active {
                 AccountAccessSection(library: library)
                 if library.accountStage.recovery {
                     VStack(alignment: .leading, spacing: 10) {
@@ -242,21 +244,27 @@ struct AccountSheet: View {
                     }
                     .padding(13).background(Paint.panel, in: RoundedRectangle(cornerRadius: 10))
                 }
+                if !library.staged && library.account?.pendingDevice == nil {
+                    Button("Sign In with a Password…") { library.sheet = .password(.login) }
+                        .buttonStyle(.link).disabled(library.busy)
+                }
             } else if !library.loaded {
-                if library.issue.isEmpty {
-                    ProgressView().controlSize(.small)
+                if let message = library.accountIssue {
+                    Text(message).foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
+                    Button("Retry Keychain") { library.start(interactive: true) }.buttonStyle(OutlineButton())
+                    Button("Sign In…") { library.sheet = .password(.login) }
                 } else {
-                    Text("Allow Keychain access to check this Mac’s account. You can still open local papers.")
-                        .foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
-                    Button("Try Again") { library.start() }.buttonStyle(OutlineButton())
+                    ProgressView().controlSize(.small)
                 }
             } else {
                 if library.canRestore {
                     Button(AccountUI.restoreAccount) { library.sheet = .recovery(.restore) }.buttonStyle(OutlineButton())
                 }
-                Button(library.accountStage == .activating ? AccountUI.continueActivation : AccountUI.activation) {
-                    library.sheet = nil
-                    library.section = .invitations
+                Button(library.staged ? AccountUI.continueActivation : "Sign In…") {
+                    if library.staged {
+                        library.sheet = nil
+                        library.section = .invitations
+                    } else { library.sheet = .password(.login) }
                 }
                 .buttonStyle(OutlineButton())
             }
@@ -268,9 +276,9 @@ struct AccountSheet: View {
                 }
                 .buttonStyle(.plain).foregroundStyle(Paint.accent)
                 Spacer()
-                Button("Done") { library.sheet = nil }.buttonStyle(MainButton()).keyboardShortcut(.cancelAction)
+                Button("Done") { library.sheet = nil }.buttonStyle(MainButton()).keyboardShortcut(.cancelAction).disabled(library.busy)
             }
         }
-        .frame(width: 400).padding(24)
+        .frame(width: 400).padding(24).interactiveDismissDisabled(library.busy)
     }
 }

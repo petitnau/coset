@@ -1,4 +1,4 @@
-/// Instructions shared by both desktop apps. Keep platform shortcuts and
+/// Instructions shared by the desktop apps. Keep platform shortcuts and
 /// window-specific steps in the corresponding guide view.
 struct GuideEntry: Sendable {
     let title: String
@@ -18,11 +18,27 @@ struct GuideEntry: Sendable {
     )
     static let follow = GuideEntry(
         "Link the panes",
-        "Click the chain above the PDF to follow your writing. Turn it off to keep a passage in view while you work elsewhere. Click the page number to jump to a page."
+        "Click the chain above the PDF to scroll the source and preview together. After a jump, the panes keep matching at the height you clicked. Turn linking off to keep a passage in view while you work elsewhere."
+    )
+    static let signIn = GuideEntry(
+        "Sign in",
+        "Open Account in Projects. Sign in with your username and password. To create an account, use a one-time activation key, choose a username and a password of at least 12 characters, then save your recovery code privately. Each coauthor needs their own account."
+    )
+    static func remember(_ storage: String) -> GuideEntry {
+        GuideEntry("Remember this computer",
+                   "Choose Remember me to save your sign-in with \(storage). Leave it off to stay signed in until you quit Coset. If secure storage is unavailable, you can still sign in for this session.")
+    }
+    static func passwordReset(_ action: String) -> GuideEntry {
+        GuideEntry("Keep access to your account",
+                   "On a remembered computer, open Account and choose \(action). You can also choose Forgot password? at sign-in and enter your username and recovery code. Save the new code. Both actions sign out other computers and replace the old code.")
+    }
+    static let earlierAccounts = GuideEntry(
+        "Earlier accounts",
+        "If you registered without a password, keep your recovery file and its separate code. To move that account, choose Use a Recovery File at sign-in. Creating a new account needs a new username and leaves your original projects separate."
     )
     static let scope = GuideEntry(
         "What gets shared",
-        "Sharing includes all Coset branches, earlier versions, deleted files and published discussions. Your Git repository, private drafts and recovery files stay local. To share only the current files, choose File → Duplicate Project and share the new folder."
+        "Share Project includes live branches, earlier versions, deleted files, published discussions and any linked Git history. Private drafts and recovery files stay local. " + ProjectShareUI.duplicateHint
     )
     static let invite = GuideEntry(
         "Invite by username",
@@ -34,7 +50,7 @@ struct GuideEntry: Sendable {
     )
     static let editions = GuideEntry(
         "Choose what to share",
-        "Suggestions sync as you type. Acceptance puts them in your local files and Git. Other editors still change the approved source directly. With pending changes, Export PDF lets you choose Original or Proposed. Neither PDF includes comments or review marks."
+        "Suggestions sync as you type. Accepting one changes the source files. You choose when to stage it in Git. With pending changes, Export PDF lets you choose Original or Proposed. Neither PDF includes comments or review marks."
     )
     static let nameVersion = GuideEntry(
         "Name a draft",
@@ -108,9 +124,21 @@ struct GuideEntry: Sendable {
         "When a file appears twice",
         "Staged shows what the next commit will include. Changes shows edits made since staging, including edits from coauthors. Unstaging a file keeps its current contents in the folder."
     )
+    static let gitHistory = GuideEntry(
+        "Share commits with coauthors",
+        "Share Project shares Git history for each live branch, including deleted files. If you added Git later or shared the paper with an earlier version, choose Git → Share Git History. New working folders receive the commits automatically. In an existing repository, choose Get Shared History."
+    )
+    static let gitUpdates = GuideEntry(
+        "Commit while someone is writing",
+        "Commit and Share sends the staged version. More recent text stays in Changes. If another writer commits first, Coset skips changes their commit already includes. Your independent edits stay staged. Review them before committing again. Use Share Local Commits for commits made outside Coset."
+    )
+    static let gitIncoming = GuideEntry(
+        "Review an incoming commit",
+        "Choose Review Incoming to compare the shared commit with your staging. If you have files staged, check Staged After Update to see what will remain. Keep Staged Changes combines edits to separate lines. For conflicts or separate histories, Save Branch and Continue saves the local commits and staging on the named branch before moving to the shared commit. Working files stay unchanged."
+    )
     static let pull = GuideEntry(
         "Review a pull",
-        "Fetch updates remote branches without changing your files. Pull fetches the selected branch and shows incoming commits and changes. Confirm only when the folder is clean and the live draft has finished syncing. A fast-forward moves your branch straight to the reviewed commit. On a shared draft, Pull and Sync shares the resulting paper edits."
+        "Fetch updates remote branches without changing your files. Pull shows incoming commits and changes. Confirm only when the folder is clean and the live draft has finished syncing. A fast-forward moves your branch straight to the reviewed commit. On a shared draft, Pull and Sync shares the resulting paper edits. With Git history sharing on, it also shares the incoming commits."
     )
     static let checkout = GuideEntry(
         "Using other tools",

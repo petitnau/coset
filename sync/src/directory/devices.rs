@@ -1,5 +1,6 @@
 //! A device can read the directory and obtain its own folder grants. Only
-//! the separately backed-up recovery credential can add or remove a device.
+//! the recovery credential can manage a legacy device kit. Password accounts
+//! have their own enrollment flow and cannot authenticate with a legacy kit.
 //! The existing account seed is always needed to open the actual documents.
 use super::{account, field, fixed, room_id, username};
 use crate::wire::Member;
@@ -84,7 +85,7 @@ pub fn suspend_on_server(path: &Path, who: &str) -> Result<()> {
     Ok(())
 }
 
-fn available(db: &Connection, who: &str) -> Result<()> {
+pub(super) fn available(db: &Connection, who: &str) -> Result<()> {
     ensure!(
         !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM account_holds WHERE username=?)",
@@ -112,7 +113,7 @@ fn public_id(value: &str) -> String {
     }
     id
 }
-fn identifier(token: &str) -> String {
+pub(super) fn identifier(token: &str) -> String {
     public_id(&format!("Coset/device/v1/{token}"))
 }
 fn setup_code(who: &str, v: &Value) -> Result<String> {
@@ -262,6 +263,37 @@ fn label(v: &Value) -> Result<(&str, &str)> {
     Ok((name, platform))
 }
 
+pub(super) fn enroll(db: &Connection, who: &str, v: &Value) -> Result<String> {
+    let (name, platform) = label(v)?;
+    let login = fixed(v, "login", 32)?;
+    let new_id = identifier(login);
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE username=? AND device=?)",
+            params![who, new_id],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "This computer already has an enrollment record. Use a fresh credential."
+    );
+    db.execute(
+        "INSERT INTO devices VALUES(?,?,?,?,?,unixepoch(),unixepoch(),NULL)",
+        params![who, new_id, credential(login), name, platform],
+    )?;
+    Ok(new_id)
+}
+
+pub(super) fn revoke(db: &Connection, who: &str, target: &str) -> Result<()> {
+    db.execute(
+        "UPDATE devices SET removed=unixepoch() WHERE username=? AND device=? AND removed IS NULL",
+        params![who, target],
+    )?;
+    db.execute(
+        "DELETE FROM device_grants WHERE username=? AND device=?",
+        params![who, target],
+    )?;
+    Ok(())
+}
+
 pub(super) fn manage(db: &Connection, who: &str, op: &str, v: &Value) -> Result<Value> {
     available(db, who)?;
     match op {
@@ -353,22 +385,8 @@ pub(super) fn manage(db: &Connection, who: &str, op: &str, v: &Value) -> Result<
     };
     let mut device = None;
     if op != "removeDevice" {
-        let (name, platform) = label(v)?;
-        let login = fixed(v, "login", 32)?;
-        ensure!(v["authority"] != login, "Use independent credentials.");
-        let new_id = identifier(login);
-        ensure!(
-            !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM devices WHERE username=? AND device=?)",
-                params![who, new_id],
-                |r| r.get::<_, bool>(0)
-            )?,
-            "This computer already has an enrollment record. Use a fresh credential."
-        );
-        db.execute(
-            "INSERT INTO devices VALUES(?,?,?,?,?,unixepoch(),unixepoch(),NULL)",
-            params![who, new_id, credential(login), name, platform],
-        )?;
+        ensure!(v["authority"] != v["login"], "Use independent credentials.");
+        let new_id = enroll(db, who, v)?;
         device = Some(new_id);
     } else {
         authenticate(db, who, v)?;
@@ -378,14 +396,7 @@ pub(super) fn manage(db: &Connection, who: &str, op: &str, v: &Value) -> Result<
         );
     }
     if let Some(target) = target {
-        db.execute(
-            "UPDATE devices SET removed=unixepoch() WHERE username=? AND device=? AND removed IS NULL",
-            params![who, target],
-        )?;
-        db.execute(
-            "DELETE FROM device_grants WHERE username=? AND device=?",
-            params![who, target],
-        )?;
+        revoke(db, who, target)?;
     }
     let count: i64 = db.query_row(
         "SELECT count(*) FROM devices WHERE username=? AND removed IS NULL",

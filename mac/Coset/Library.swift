@@ -14,12 +14,14 @@ extension LibrarySection {
 }
 enum LibrarySheet: Identifiable {
     case new(ProjectPicker.Destination), account, devices
+    case password(PasswordForm.Action)
     case recovery(RecoveryMode)
     case people(WorkspaceProject)
     var id: String {
         switch self {
         case .new(let destination): return "new-" + destination.rawValue
         case .account: return "account"
+        case .password(let action): return "password-" + action.rawValue
         case .devices: return "devices"
         case .recovery(let mode): return "recovery-" + mode.rawValue
         case .people(let p): return p.id
@@ -51,6 +53,8 @@ final class ProjectLibrary: ObservableObject {
     @Published private(set) var projects = [WorkspaceProject]()
     @Published private(set) var locations = [String: WorkingFolder]()
     @Published private(set) var loaded = false
+    // A project warning can be dismissed independently of a failed Keychain read.
+    @Published private(set) var accountIssue: String?
     @Published private(set) var refreshing = false
     @Published var busy = false
     @Published var issue = ""
@@ -79,8 +83,8 @@ final class ProjectLibrary: ObservableObject {
     }
     var accountStatus: String {
         if active { return "Account" }
-        if !loaded { return issue.isEmpty ? "Checking Keychain…" : "Account unavailable" }
-        return staged ? "Activation pending" : "Not activated"
+        if !loaded { return accountIssue == nil ? "Checking Keychain…" : "Account unavailable" }
+        return staged ? "Activation pending" : "Sign In"
     }
     var username: String { account?.username ?? "" }
     var picker: ProjectPicker.Context {
@@ -99,6 +103,9 @@ final class ProjectLibrary: ObservableObject {
     // A replacement may be on a recovered Mac. Do not reconnect folders
     // from a previous installation or publish its old outbox.
     private var locationKey: String {
+        if let account, account.passwordAccount, let key = try? account.publicKey {
+            return ".locations.account." + Data(key.utf8).cosetHash
+        }
         guard let device = account?.device, !device.first else { return ".locations" }
         return ".locations." + device.id
     }
@@ -109,20 +116,21 @@ final class ProjectLibrary: ObservableObject {
         guard let data = prefs.data(forKey: cacheKey + suffix) else { return fallback }
         return (try? JSONDecoder().decode(T.self, from: data)) ?? fallback
     }
-    @MainActor func start() {
-        guard !loading else { return }
+    @MainActor func start(interactive: Bool = false) {
+        guard !loading, !busy else { return }
         if loaded {
             refresh()
             return
         }
         loading = true
-        issue = ""
+        accountIssue = nil
         Task {
             defer { loading = false }
             do {
-                let stored = try await Task.detached(priority: .userInitiated) { try AccountStore.read() }.value
+                let stored = try await Task.detached(priority: .userInitiated) {
+                    try AccountStore.read(interactive: interactive)
+                }.value
                 account = stored
-                issue = ""
                 loaded = true
                 if active {
                     locations = cached(locationKey, [:])
@@ -139,7 +147,7 @@ final class ProjectLibrary: ObservableObject {
                         newWhenReady = false
                     }
                 }
-            } catch { issue = error.localizedDescription }
+            } catch { accountIssue = error.localizedDescription }
         }
         if timer == nil && !Application.testing {
             timer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { _ in
@@ -280,6 +288,7 @@ final class ProjectLibrary: ObservableObject {
             let paper = w.project
             if let remote = project(paper.sync.str("room")), paper.sync.str("username") == username {
                 paper.remote = remote
+                connectSignedInFolder(paper)
                 if paper.name != remote.name { paper.name = remote.name }
             }
         }
@@ -292,7 +301,7 @@ final class ProjectLibrary: ObservableObject {
         return mine.first { locations[$0.id]?.path == path && locations[$0.id]?.url != nil }
     }
     @MainActor func create(name: String, body: String? = nil) async throws -> WorkspaceProject {
-        guard let api = client else { throw CosetError("Activate Coset first.") }
+        guard let api = client else { throw CosetError("Sign in to Coset first.") }
         let (room, list) = try await api.create(name, text: body)
         apply(list)
         search = ""
@@ -593,7 +602,7 @@ extension ProjectLibrary {
             service.received = { [weak self, weak service] event in
                 guard let self, let service, event.str("type") == "hello" else { return }
                 let sync = event.obj("status").obj("sync")
-                guard folder.url == url, event.obj("status").int("diskVersion") >= 13,
+                guard folder.url == url, event.obj("status").int("diskVersion") >= ServiceClient.minimumDiskVersion,
                     sync.str("room") == access.room, sync.str("username") == access.username
                 else { self.finish(.failure(CosetError("Folder identity changed."))); return }
                 if sync.str("device") == access.request.str("device") && !sync.flag("removed") {
@@ -617,5 +626,148 @@ extension ProjectLibrary {
         let next = continuation
         continuation = nil
         next?.resume(with: result)
+    }
+}
+
+extension ProjectLibrary {
+    private var hasOpenSharedPapers: Bool {
+        CosetApp.shared.windows.contains { window in
+            let p = window.project
+            return p.joinInProgress || (p.shared && p.sync.str("username") == username)
+        }
+    }
+
+    @MainActor private func showAccount(_ value: Account?) {
+        generation += 1
+        refreshing = false
+        needsRefresh = false
+        account = value
+        accountIssue = nil
+        loaded = true
+        accessRemoved = false
+        pendingRemoval = nil
+        remainingFolders = 0
+        deviceToRemove = nil
+        deviceIssue = ""
+        unavailable = ""
+        lastUpdate = nil
+        deviceSupport = false
+        projectSupport = false
+        computers = []
+        projects = []
+        locations = active ? cached(locationKey, [:]) : [:]
+        if active { loadComputerState() }
+        section = active && section == .invitations ? .invitations : .projects
+        search = ""
+        sheet = nil
+    }
+
+    @MainActor func signIn(_ form: PasswordAccount.Pending) async throws {
+        guard !busy, !loading else { throw CosetError("Wait for the account check to finish.") }
+        if form.action != .change && active && !accessRemoved && hasOpenSharedPapers {
+            throw CosetError("Close your shared papers before switching accounts.")
+        }
+        guard form.action == .change || account?.passwordAccount != true || accessRemoved else {
+            throw CosetError("Sign out before switching accounts.")
+        }
+        busy = true
+        defer { busy = false }
+        let prior = account
+        let result = try await PasswordAccount.confirm(form, current: prior)
+        guard account == prior else { throw CosetError("The account on this Mac changed.") }
+        if form.action == .change {
+            guard result == prior else { throw CosetError("The account changed. Sign in again.") }
+            computers = []
+            sheet = .account
+            message("Password changed. Your other computers were signed out.")
+            return
+        }
+        if let prior, prior.passwordAccount, accessRemoved {
+            _ = try await PasswordSession.end(prior, removed: true)
+        }
+        let warning = try await PasswordSession.begin(result, remember: form.remember)
+        showAccount(result)
+        if !warning.isEmpty { issue = warning }
+        if newWhenReady { sheet = .new(.shared); newWhenReady = false }
+        busy = false
+        refresh()
+    }
+
+    @MainActor func signOut() async throws {
+        guard let current = account, current.passwordAccount, !busy else { return }
+        guard !hasOpenSharedPapers else { throw CosetError("Close your shared papers before signing out.") }
+        busy = true
+        defer { busy = false }
+        let warning = try await PasswordSession.end(current, removed: accessRemoved)
+        showAccount(nil)
+        if !warning.isEmpty { issue = warning }
+    }
+
+    @MainActor func signOutComputer(_ target: AccountDevice) async {
+        guard let user = account, user.passwordAccount, target.id != user.device?.id, !busy else { return }
+        busy = true
+        defer { busy = false }
+        deviceIssue = ""
+        do {
+            try await PasswordAccount.signOut(user, target: target.id)
+            computers.removeAll { $0.id == target.id }
+        } catch { deviceIssue = error.localizedDescription }
+    }
+
+    /// The folder agent can open its local history without a login. Only a
+    /// verified member with a fresh room grant may start network traffic.
+    @MainActor func connectSignedInFolder(_ paper: Project) {
+        let sync = paper.sync
+        let room = sync.str("room")
+        guard sync.flag("signInRequired"), !paper.authorizingFolder, !paper.declinedReconnect,
+              paper.ready, paper.isConnected, !paper.joinInProgress, !room.isEmpty else { return }
+        guard let api = client, api.account.passwordAccount, let device = api.account.device,
+              api.account.username == sync.str("username") else {
+            if !loaded && accountIssue == nil { start() }
+            return
+        }
+        if sync.flag("removed") && sync.str("device") == device.id {
+            recordRemoval(for: api.account)
+            return
+        }
+        if project(room) == nil {
+            if !refreshing && lastUpdate == nil { refresh() }
+            return
+        }
+        if let prompt = FolderReconnect(sync: sync, device: device.id, through: paper.status.int("seq")) {
+            guard let window = CosetApp.shared.windows.first(where: { $0.project === paper })?.window,
+                  window.attachedSheet == nil else { return }
+            let alert = NSAlert()
+            alert.messageText = prompt.title
+            alert.informativeText = prompt.message
+            alert.addButton(withTitle: "Keep Local")
+            alert.addButton(withTitle: "Reconnect")
+            paper.authorizingFolder = true
+            alert.beginSheetModal(for: window) { answer in
+                paper.authorizingFolder = false
+                guard answer == .alertSecondButtonReturn else { paper.declinedReconnect = true; return }
+                self.authorize(paper, api: api, room: room, decision: prompt.fields)
+            }
+            return
+        }
+        authorize(paper, api: api, room: room, decision: [:])
+    }
+
+    @MainActor private func authorize(_ paper: Project, api: DirectoryClient, room: String, decision: JSON) {
+        guard !paper.authorizingFolder, account == api.account else { return }
+        paper.authorizingFolder = true
+        Task {
+            defer { paper.authorizingFolder = false }
+            do {
+                let access = try await api.access(room)
+                guard client?.account == api.account, paper.sync.str("room") == room, paper.isConnected,
+                      paper.sync.flag("signInRequired"), !paper.joinInProgress else { return }
+                _ = try await paper.service.perform(access.request.merging(decision) { _, value in value })
+                bind(room, username: api.account.username, folder: paper.root)
+            } catch {
+                if (error as? CosetError)?.accessRemoved == true { recordRemoval(for: api.account) }
+                else if !decision.isEmpty { paper.issue = error.localizedDescription }
+            }
+        }
     }
 }

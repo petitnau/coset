@@ -1,6 +1,106 @@
 import AppKit
 
 extension QA {
+    @MainActor static func checkSharedGit(
+        _ alice: Project, _ bob: Project, _ writer: SourceView, _ guest: SourceView
+    ) async throws {
+        guard let window = alice.window,
+              ProcessInfo.processInfo.environment["COSET_QA_STORE"] != nil,
+              !FileManager.default.fileExists(atPath: alice.root.appendingPathComponent(".git").path),
+              !FileManager.default.fileExists(atPath: bob.root.appendingPathComponent(".git").path)
+        else { throw CosetError("Expected two disposable working folders") }
+        alice.select(alice.masterID)
+        bob.select(bob.masterID)
+        try await wait("both sources ready") {
+            alice.synced && bob.synced && !writer.string.isEmpty && writer.string == guest.string
+        }
+        let git = alice.git.runner
+        try git.run(["init", "-b", "trunk"])
+        try git.run(["add", "--", "main.tex"])
+        try git.run([
+            "-c", "core.hooksPath=/dev/null", "-c", "user.name=Noether", "-c", "commit.gpgSign=false",
+            "-c", "user.email=ada@example.invalid", "commit", "-m", "The first version",
+        ])
+        let first = try git.run(["rev-parse", "HEAD"])
+        alice.choosePane(.git)
+        bob.choosePane(.git)
+        try await wait("explicit opt-in") { alice.sharedGit.action == "previewGitShare" && !bob.git.state.repository }
+        alice.reviewSharedGit()
+        try await wait("Git disclosure") { window.attachedSheet != nil }
+        guard let sheet = window.attachedSheet else { throw CosetError("No confirmation sheet") }
+        capture(sheet, "GitShareHistory")
+        window.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+        try await wait("two shared repositories", timeout: 20) {
+            alice.sharedGit.enabled && bob.sharedGit.enabled && !alice.sharedGit.busy && !bob.sharedGit.busy
+                && alice.git.state.head == first && bob.git.state.head == first && bob.git.state.branch == "trunk"
+        }
+        let before = writer.string
+        let staged = "% staged\n" + before
+        writer.replace(NSRange(location: 0, length: 0), with: "% staged\n")
+        try await wait("first save on both machines") {
+            alice.synced && bob.synced && !alice.dirty && writer.string == staged && guest.string == staged
+        }
+        alice.git.refresh()
+        try await wait("file to stage") { alice.git.state.working.contains { $0.path == "main.tex" } }
+        alice.changeGitIndex(alice.git.state.working.filter { $0.path == "main.tex" })
+        try await wait("private staged contents") { !alice.git.busy && alice.git.state.staged.count == 1 }
+        let reviewed = alice.git.state
+        let live = "% later\n" + staged
+        guest.replace(NSRange(location: 0, length: 0), with: "% later\n")
+        try await wait("newer live edit") {
+            alice.synced && bob.synced && !alice.dirty && guest.string == live && writer.string == live
+        }
+        try require(alice.gitUI.canCommit(staged: true, message: "Chapter") && bob.git.state.staged.isEmpty,
+                    "A live edit prevented a commit or shared the index")
+        alice.sendGit(reviewed.sharedCommit(message: "Chapter", author: "Noether", email: "ada@example.invalid"))
+        try await wait("shared commit and private working changes", timeout: 20) {
+            let tip = alice.git.state.head
+            return !tip.isEmpty && tip != first && bob.git.state.head == tip
+                && !alice.sharedGit.busy && !bob.sharedGit.busy
+        }
+        for project in [alice, bob] {
+            try require(try project.git.runner.run(["show", "HEAD:main.tex"], trim: false) == staged,
+                        "A later edit leaked into the reviewed commit")
+            try require(project.git.state.staged.isEmpty && project.git.state.working.contains { $0.path == "main.tex" }
+                        && project.externalChanges.isEmpty, "Unexpected shared stage or external review")
+        }
+        try require(writer.string == live && guest.string == live, "A commit changed the paper")
+        capture(window, "GitShared")
+        output("PASS  Native Git confirmation, private staging and identical shared commits over newer live text")
+        try bob.git.runner.run(["add", "--", "main.tex"])
+        let earlier = try bob.git.runner.inspect()
+        let latest = "% final addition\n" + live
+        writer.replace(NSRange(location: 0, length: 0), with: "% final addition\n")
+        try await wait("edit after staging") {
+            alice.synced && bob.synced && !alice.dirty && writer.string == latest && guest.string == latest
+        }
+        try git.run(["add", "--", "main.tex"])
+        let index = try git.run(["write-tree"])
+        bob.sendGit(earlier.sharedCommit(message: "Second author", author: "Emmy", email: "e@example.invalid"))
+        try await wait("concurrent staging review", timeout: 20) {
+            alice.sharedGit.action == "previewGitUpdate" && !bob.sharedGit.busy
+        }
+        alice.reviewSharedGit()
+        try await wait("incoming Git sheet") { window.attachedSheet != nil }
+        try await Task.sleep(for: .milliseconds(300))
+        guard let incoming = window.attachedSheet, case .incoming(let plan) = alice.git.panel else {
+            throw CosetError("Expected a comparison in the Git sheet")
+        }
+        let comparison = IncomingGitUI(plan: plan)
+        capture(incoming, "GitIncoming")
+        try require(!comparison.backup.isEmpty && comparison.tabs.count == 3, "Missing local Git backup")
+        try require(try git.run(["write-tree"]) == index, "Review changed the index")
+        alice.sendGit(comparison.command) { _ in alice.sheet = nil }
+        try await wait("kept local stage and updated history") {
+            window.attachedSheet == nil && alice.git.state.head == bob.git.state.head
+                && !alice.sharedGit.waiting && alice.sharedGit.error.isEmpty
+        }
+        try require(try git.run(["rev-parse", comparison.backup + "^{tree}"]) == index, "Original staging lost")
+        try require(try git.run(["show", "HEAD:main.tex"], trim: false) == live, "Shared version changed")
+        try require(writer.string == latest && guest.string == latest, "Git resolution disturbed writing")
+        output("PASS  Incoming commit sheet, saved local branch and unchanged live paper")
+    }
+
     /// Start with the normal disposable example. Both the Git server and
     /// second checkout are temporary folders under the isolated QA home.
     @MainActor static func checkGit(_ p: Project, _ window: NSWindow) async throws {
@@ -29,12 +129,14 @@ extension QA {
         }
         func dismiss() async throws {
             p.sheet = nil
-            try await wait("dismiss Git sheet") { window.attachedSheet == nil }
+            // AppKit can detach the sheet before SwiftUI clears the previous
+            // comparison. Never mistake that result for the next fetch.
+            try await wait("dismiss Git sheet") { window.attachedSheet == nil && controller.pullReview == nil }
         }
 
         window.setFrame(NSRect(x: 0, y: 0, width: 930, height: 575), display: true)
         try await wait("open local example", timeout: 25) {
-            p.isConnected && !p.dirty && p.status.int("diskVersion") == 13 && p.result != nil
+            p.isConnected && !p.dirty && p.status.int("diskVersion") >= ServiceClient.minimumDiskVersion && p.result != nil
         }
         try git.run(["init", "-b", "main"])
         try configure(git)

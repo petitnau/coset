@@ -78,7 +78,7 @@ Writing::Writing(Window *window)
             menu.addAction("Rename Label…", this, [this, key] { w->finder->open(true, false, key); });
         menu.exec(references->viewport()->mapToGlobal(point));
     });
-    refs = w->addPanel("references", pane);
+    w->addPanel("references", pane);
     connect(references, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem *i) {
         if (i->parent())
             visit(i->data(0, Qt::UserRole).toJsonObject());
@@ -278,7 +278,6 @@ void Writing::index() {
             return;
         indexed = requested;
         issues = result["issues"].toInt();
-        refs->setToolTip(issues ? QString("References · %1 missing or duplicate").arg(issues) : "References");
         auto tree = w->sections;
         QSignalBlocker guard(tree);
         auto scroll = tree->verticalScrollBar()->value();

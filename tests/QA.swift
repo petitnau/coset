@@ -70,6 +70,12 @@ enum QA {
                         await finish(0)
                         return
                     }
+                    if ProcessInfo.processInfo.environment["COSET_QA_PASSWORDS"] == "1" {
+                        try await checkPasswordAccount()
+                        output("PASS  Mac password account and local folder sign-in")
+                        await finish(0)
+                        return
+                    }
                     if ProcessInfo.processInfo.environment["COSET_QA_PROJECTS_ONLY"] == "1" {
                         try await checkProjectLifecycle()
                         output("PASS  Project lifecycle")
@@ -316,6 +322,10 @@ extension QA {
             bob.peers.first?.name == "noether" && alice.peers.first?.name == "hilbert", "Mismatched cursor accounts"
         )
         output("PASS  Two native windows with registered names and a live selection")
+        if ProcessInfo.processInfo.environment["COSET_TEST_SHARED_GIT"] == "1" {
+            try await checkSharedGit(alice, bob, writer, guestEditor)
+            return
+        }
         if ProcessInfo.processInfo.environment["COSET_TEST_COMPARISON"] == "1" {
             bob.createBranch("proof")
             try await wait("new proof draft") { bob.liveName == "proof" && bob.synced && !bob.switchingBranch }
@@ -1044,7 +1054,7 @@ extension QA {
                     && (try? String(contentsOf: peerPaper, encoding: .utf8)) == expected
             }
             try require(reopened.issue.isEmpty && reopened.syncError.isEmpty, "Unexpected issue during recovery")
-            try require(reopened.status.int("diskVersion") == 13, "The new agent did not take over")
+            try require(reopened.status.int("diskVersion") >= ServiceClient.minimumDiskVersion, "The new agent did not take over")
             if pass == 1, let previousPID {
                 try require(reopened.status.int("pid") != previousPID, "Still using the old folder service")
                 output("PASS  New Mac editor replaced an earlier agent and replayed its queued edits")

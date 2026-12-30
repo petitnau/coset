@@ -64,6 +64,8 @@ deploy/coset-backup prepare --archive "$archive" --sha256 "$digest" \
   --approved approved.json --output candidate.sqlite
 ```
 
+For a password-enabled relay, use the matching backup tool and a current v2 access export. It includes the relay setup, password records, encrypted account keys, recovery verifiers and temporary session markers. Rehearse a sign-in and confirm a previously removed computer stays blocked. Keep the access database as private as the full archive. Never substitute an older export to work around a rejected restore.
+
 Preparation drops activation keys, setup approvals, unanswered invitations and unapproved memberships. It requires the retained membership envelopes and account identities to agree with current authorization records. It carries forward the current account and recovery verifiers, suspensions, device records, removal receipts and surviving grants. Each room gets a fresh history identifier so clients replay and offer surviving changes. **Never serve a rolled-back snapshot under its old identifiers.** Sequence numbers can be reused for different edits after a rollback.
 
 4. Rehearse on an isolated relay with authorized test copies. Check membership and removed-user denial, invite state, text, figure digests and another restart. For actual cutover, stop all relay processes, preserve the original database set, use a fresh database location without old sidecars and restore the service's file ownership and private permissions. Start behind restricted access. Reconnect trusted surviving replicas first, then a fresh folder and compare exact content before opening access more broadly. Reissue needed activation keys and invitations individually. Retain the recovery record and take a new verified backup.

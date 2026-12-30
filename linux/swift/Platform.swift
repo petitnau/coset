@@ -5,9 +5,9 @@ import Glibc
 #endif
 
 enum SecretVault {
-    static func read() throws -> Account? {
+    static func read(session: Bool = false) throws -> Account? {
         var failed: Int32 = 0
-        let value = coset_secret_read(&failed)
+        let value = session ? coset_session_read(&failed) : coset_secret_read(&failed)
         defer { coset_secret_release(value) }
         guard failed == 0 else {
             #if os(Windows)
@@ -27,6 +27,10 @@ enum SecretVault {
 
     // Serialize read/check/write/readback across all running copies of Coset.
     static func write(_ value: Account, if allowed: (Account?) -> Bool) throws {
+        try update(value, session: false, if: allowed)
+    }
+
+    static func update(_ value: Account?, session: Bool, if allowed: (Account?) -> Bool) throws {
         #if os(Windows)
         guard let lock = coset_secret_lock() else { throw CosetError("Cannot lock the account settings.") }
         defer { coset_secret_unlock(lock) }
@@ -46,11 +50,18 @@ enum SecretVault {
             throw CosetError("Another copy of Coset is saving the account. Try again.")
         }
         #endif
-        guard try allowed(read()) else {
+        guard try allowed(read(session: session)) else {
             throw CosetError("The saved account changed. Reopen Projects before continuing.")
         }
+        guard let value else {
+            guard session, coset_session_clear() != 0, try read(session: true) == nil else {
+                throw CosetError("Couldn’t remove the saved sign-in. Unlock your account storage and try again.")
+            }
+            return
+        }
         let encoded = try JSONEncoder().encode(value).base64EncodedString()
-        guard coset_secret_write(encoded) != 0, try read() == value else {
+        let saved = session ? coset_session_write(encoded) : coset_secret_write(encoded)
+        guard saved != 0, try read(session: session) == value else {
             #if os(Windows)
             throw CosetError("Windows couldn’t save and verify your account. Check that you can write to your user profile and try again.")
             #else

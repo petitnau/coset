@@ -397,6 +397,8 @@ final class Project: ObservableObject {
     @Published var continueLists = true
     @Published var assetRevision = 0
     @Published var joinInProgress = false
+    var authorizingFolder = false
+    var declinedReconnect = false
     @Published private(set) var switchingBranch = false
 
     var active: ProjectFile? { file(activeID) }
@@ -451,7 +453,21 @@ final class Project: ObservableObject {
                     hidden: suggesting && reviewView == .original, platform: .mac)
     }
     func showSaveDetails() {
-        if saveStatus == .review {
+        let status = saveStatus
+        if status == .signIn || (status == .removed && sync.flag("signInRequired")) {
+            MainActor.assumeIsolated {
+                let library = ProjectLibrary.shared
+                if library.client?.account.username == sync.str("username") {
+                    declinedReconnect = false
+                    library.connectSignedInFolder(self)
+                } else {
+                    CosetApp.shared.showProjects()
+                    library.sheet = .account
+                }
+            }
+            return
+        }
+        if status == .review {
             if canReviewOutside && !externalChanges.isEmpty { showExternalReview(); return }
             if let draft = reviews.first(where: { !$0.external }) { showHistory(draft.fileID); return }
         }
@@ -617,11 +633,24 @@ final class Project: ObservableObject {
                     issue =
                         "This folder is no longer connected to this project. Open Projects to choose a new folder."
                 }
+                if sync.flag("signInRequired") {
+                    MainActor.assumeIsolated { ProjectLibrary.shared.connectSignedInFolder(self) }
+                }
                 announce()
             case "status":
                 guard msg.obj("live").str("id") == liveID else { return }
                 let old = status
                 status = msg
+                let previousGit = old.obj("sharedGit")
+                let currentGit = msg.obj("sharedGit")
+                if previousGit.int("revision") != currentGit.int("revision")
+                    || previousGit.str("tag") != currentGit.str("tag") {
+                    if pane == .git || sheet == .git || sheet == .branches { git.refresh() }
+                }
+                if previousGit.str("error") != currentGit.str("error"),
+                   !currentGit.str("error").isEmpty, pane != .git {
+                    notify(currentGit.str("error"))
+                }
                 if old.str("rules") != msg.str("rules") { try refresh() }
                 if old.obj("sync").str("username") != sync.str("username")
                     || old.obj("sync").str("room") != sync.str("room")

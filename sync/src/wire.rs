@@ -43,6 +43,19 @@ pub struct Hello {
     pub timeline: bool,
     #[serde(default)]
     pub reviews: bool,
+    #[serde(default)]
+    pub shared_git: bool,
+}
+// Use a short-lived connection for the encrypted pack. Its transfer never
+// holds up the paper's edit receipts or cursor traffic.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct GitRequest {
+    #[serde(rename = "type")]
+    pub protocol: String,
+    pub room: String,
+    pub member: Member,
+    pub base: String,
+    pub upload: bool,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -54,6 +67,11 @@ pub enum Control {
         timeline: bool,
         #[serde(default)]
         reviewer: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git: Option<String>,
+    },
+    GitHead {
+        tag: String,
     },
     Ack {
         tag: String,

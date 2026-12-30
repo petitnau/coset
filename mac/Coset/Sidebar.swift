@@ -26,7 +26,7 @@ struct Sidebar: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                ForEach(NavigationPane.allCases, id: \.self) { pane in
+                ForEach(NavigationPane.tabs, id: \.self) { pane in
                     tab(pane)
                 }
             }

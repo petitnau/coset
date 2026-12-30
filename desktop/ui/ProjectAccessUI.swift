@@ -1,5 +1,33 @@
 import Foundation
 
+/// One confirmation covers both histories. The opaque token binds the
+/// disclosure to this folder, account, live branch and exact Git tips.
+struct ProjectShareUI {
+    let token: String
+    let commits: Int
+    let branches: [String]
+    let enclosing: Bool
+
+    init(_ plan: JSON) throws {
+        token = plan.str("token")
+        commits = plan["commits"] as? Int ?? -1
+        branches = plan.array("branches").map { $0.str("name") }
+        enclosing = plan.flag("enclosing")
+        guard !token.isEmpty, commits >= 0, (commits == 0) == branches.isEmpty,
+              branches.allSatisfy({ !$0.isEmpty }), !enclosing || branches.isEmpty else {
+            throw CosetError("Couldn’t check the project’s Git history. Reopen the paper and try again.")
+        }
+    }
+
+    static let checking = "Checking Git history…"
+    static let duplicateHint = "To share only the current files, choose File → Duplicate Project and share the copy."
+    var notice: String {
+        branches.isEmpty
+            ? "Project history will be shared, including deleted files."
+            : "Git history will be shared, including deleted files."
+    }
+}
+
 /// A pending invitation does not confer ownership. A joined reviewer is a
 /// member, but only a joined editor can take over a project.
 struct ProjectAccessUI {

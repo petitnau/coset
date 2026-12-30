@@ -23,6 +23,7 @@ pub enum Signal {
 pub enum Input {
     AccessRemoved,
     Role(bool),
+    GitHead(Option<String>),
     Received {
         kind: u8,
         body: Vec<u8>,
@@ -142,6 +143,7 @@ impl Link {
             version: 2,
             timeline: true,
             reviews: true,
+            shared_git: true,
             room,
             epoch: state.epoch.clone(),
             after: cached,
@@ -152,14 +154,15 @@ impl Link {
         let initial = timeout(Duration::from_secs(12), ws.next())
             .await?
             .context("Relay closed")??;
-        let (epoch, through, timeline, reviewer) =
+        let (epoch, through, timeline, reviewer, git) =
             match serde_json::from_str::<Control>(initial.to_text()?)? {
                 Control::Welcome {
                     epoch,
                     through,
                     timeline,
                     reviewer,
-                } => (epoch, through, timeline, reviewer),
+                    git,
+                } => (epoch, through, timeline, reviewer, git),
                 Control::Error { message } => bail!("{message}"),
                 Control::AccessRemoved => return Err(Removed.into()),
                 _ => bail!("Bad relay handshake"),
@@ -169,6 +172,7 @@ impl Link {
             "Invalid relay epoch"
         );
         self.emit(Input::Role(reviewer)).await?;
+        self.emit(Input::GitHead(git)).await?;
         if state.epoch != epoch || cached > through || !same_epoch {
             let tx = db.write_transaction()?;
             if state.epoch != epoch || state.read > through || cached > through {
@@ -298,6 +302,7 @@ impl Link {
                             }
                         }
                         Some(Message::Text(t))=>match serde_json::from_str::<Control>(&t)?{
+                            Control::GitHead{tag}=>self.emit(Input::GitHead(Some(tag))).await?,
                             Control::Ack{tag}=>{
                                 let(expected,seq,len)=waiting.pop_front().context("Unexpected receipt")?;
                                 pending_bytes-=len;

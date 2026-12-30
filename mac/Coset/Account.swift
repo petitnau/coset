@@ -3,6 +3,7 @@ import Foundation
 import Crypto
 #else
 import CryptoKit
+import LocalAuthentication
 import Security
 #endif
 
@@ -55,7 +56,7 @@ struct InvitationTarget {
     }
 }
 
-/// One local account per macOS login. A lost activation reply can be retried
+/// A shared account identity. An earlier activation reply can be retried
 /// with the same seed. The seed never crosses the network or enters preferences.
 struct Account: Codable, Equatable {
     private let seed: Data
@@ -120,6 +121,8 @@ struct Account: Codable, Equatable {
     func reviewDraftKey(_ scope: String) -> SymmetricKey {
         SymmetricKey(data: derive("private-review/v1/" + scope))
     }
+    var passwordAccount: Bool { device?.passwordAccount == true }
+    var passwordManagement: String { derive("password/v1/manage/" + username).web64 }
     var token: String { device?.login ?? derive("authenticate").web64 }
     func legacyTicket(_ room: String) -> String { derive("folder/" + room).web64 }
     func ticket(_ room: String) -> String { device?.ticket(room) ?? legacyTicket(room) }
@@ -182,24 +185,63 @@ struct Account: Codable, Equatable {
     }
 }
 
-/// The app saves the pending registration first, then replaces it after the
-/// server has committed. Tests use an isolated in-memory wallet.
+/// Existing activation and recovery files keep their original slot. Password
+/// accounts use a separate optional session. Tests use an in-memory wallet.
 enum AccountStore {
+    static func read(interactive: Bool = true) throws -> Account? {
+        try PasswordSession.read(interactive: interactive) {
+            #if os(macOS) && !COSET_QA
+                return try readLegacy(interactive: interactive)
+            #else
+                return try readLegacy()
+            #endif
+        }
+    }
+    #if os(macOS)
+        // Authorization can fail even while the login keychain reports that
+        // it is unlocked. Only errSecItemNotFound means there is no account.
+        static func keychainReadError(_ status: OSStatus) -> CosetError {
+            switch status {
+            case errSecUserCanceled:
+                return CosetError("Keychain access was canceled.")
+            case errSecInteractionNotAllowed, errSecInteractionRequired:
+                return CosetError("macOS couldn’t ask for Keychain access. Unlock your Mac and retry.")
+            case errSecAuthFailed, OSStatus(CSSMERR_CSP_OPERATION_AUTH_DENIED):
+                return CosetError("macOS denied access to your Coset account in Keychain.")
+            case errSecNotAvailable, errSecNoSuchKeychain, errSecInvalidKeychain:
+                return CosetError("Your login keychain is unavailable. Check it in Keychain Access.")
+            default:
+                return CosetError("Coset couldn’t read your account from Keychain (error \(status)).")
+            }
+        }
+    #endif
     #if COSET_QA
         private static let testLock = NSLock()
         private static var testAccount: Account?
         private static var testDenied = false
         static func denyAccessForTest(_ denied: Bool) { testLock.withLock { testDenied = denied } }
-        static func read() throws -> Account? {
+        static func readLegacy() throws -> Account? {
             try testLock.withLock {
-                if testDenied { throw CosetError("Unlock your login Keychain and try again.") }
+                if testDenied {
+                    #if os(macOS)
+                        throw keychainReadError(errSecAuthFailed)
+                    #else
+                        throw CosetError("Account access denied.")
+                    #endif
+                }
                 return testAccount
             }
         }
         static func save(_ account: Account) throws { testLock.withLock { testAccount = account } }
-        static func resetForTest() { testLock.withLock { testAccount = nil } }
+        static func resetForTest() {
+            testLock.withLock { testAccount = nil }
+            PasswordSession.resetForTest()
+        }
+        static func checkForTest() throws {
+            if testLock.withLock({ testDenied }) { throw CosetError("Secure storage unavailable.") }
+        }
     #elseif os(Linux) || os(Windows)
-        static func read() throws -> Account? { try SecretVault.read() }
+        static func readLegacy() throws -> Account? { try SecretVault.read() }
         static func save(_ account: Account) throws {
             try SecretVault.write(account) { existing in
                 guard let existing else { return true }
@@ -210,7 +252,7 @@ enum AccountStore {
             }
         }
     #else
-        private static var query: [String: Any] {
+        static var query: [String: Any] {
             // The nightly is a separate app but connects to the same Coset
             // account. Keychain still controls access for this executable.
             #if COSET_NIGHTLY
@@ -225,17 +267,31 @@ enum AccountStore {
                 kSecAttrSynchronizable as String: false,
             ]
         }
-        static func read() throws -> Account? {
+        static func savedAccount(_ attributes: [String: Any], interactive: Bool) throws -> Account? {
             var item: CFTypeRef?
-            var q = query
+            var q = attributes
             q[kSecReturnData as String] = true
             q[kSecMatchLimit as String] = kSecMatchLimitOne
+            if !interactive {
+                // A background account check should never request authorization
+                // for the whole application. The Retry button can prompt.
+                let context = LAContext()
+                context.interactionNotAllowed = true
+                q[kSecUseAuthenticationContext as String] = context
+            }
             let status = SecItemCopyMatching(q as CFDictionary, &item)
             if status == errSecItemNotFound { return nil }
-            guard status == errSecSuccess, let data = item as? Data else {
-                throw CosetError("Unlock your login Keychain and allow Coset to read your account, then try again.")
+            if !interactive && (status == errSecInteractionNotAllowed || status == errSecInteractionRequired) {
+                throw CosetError("Sign in to sync, or retry Keychain to use your saved account.")
             }
-            return try JSONDecoder().decode(Account.self, from: data)
+            guard status == errSecSuccess else { throw keychainReadError(status) }
+            guard let data = item as? Data, let account = try? JSONDecoder().decode(Account.self, from: data) else {
+                throw CosetError("Coset couldn’t open the account saved in Keychain. The saved item is unchanged.")
+            }
+            return account
+        }
+        static func readLegacy(interactive: Bool) throws -> Account? {
+            try savedAccount(query, interactive: interactive)
         }
         static func save(_ account: Account) throws {
             let data = try JSONEncoder().encode(account)
@@ -257,6 +313,22 @@ enum AccountStore {
             else {
                 throw CosetError("Your account couldn’t be saved to your login Keychain.")
             }
+        }
+    #endif
+
+    #if os(macOS) && !COSET_QA
+        static func locked<T>(_ work: () throws -> T) throws -> T {
+            let changed = CosetError("Another copy of Coset is saving the account. Try again.")
+            let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                     appropriateFor: nil, create: true)
+            let root = support.appendingPathComponent("Coset", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let lock = Darwin.open(root.appendingPathComponent("Account.lock").path,
+                                   O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard lock >= 0 else { throw changed }
+            defer { Darwin.close(lock) }
+            guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw changed }
+            return try work()
         }
     #endif
 
@@ -282,24 +354,18 @@ enum AccountStore {
         #else
             // Stable and Nightly share this account. Serialize device changes
             // between the two executables, including Keychain readback.
-            let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                     appropriateFor: nil, create: true)
-            let root = support.appendingPathComponent("Coset", isDirectory: true)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            let lock = Darwin.open(root.appendingPathComponent("Account.lock").path,
-                                   O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard lock >= 0 else { throw changed }
-            defer { Darwin.close(lock) }
-            guard flock(lock, LOCK_EX | LOCK_NB) == 0, try read() == expected else { throw changed }
-            if expected == nil {
-                try addRestored(next)
-            } else {
-                let value = try JSONEncoder().encode(next)
-                guard SecItemUpdate(query as CFDictionary, [kSecValueData as String: value] as CFDictionary) == errSecSuccess else {
-                    throw CosetError("Couldn’t update your login Keychain. Unlock it and try again.")
+            try locked {
+                guard try read() == expected else { throw changed }
+                if expected == nil {
+                    try addRestored(next)
+                } else {
+                    let value = try JSONEncoder().encode(next)
+                    guard SecItemUpdate(query as CFDictionary, [kSecValueData as String: value] as CFDictionary) == errSecSuccess else {
+                        throw CosetError("Couldn’t update your login Keychain. Unlock it and try again.")
+                    }
                 }
+                guard try read() == next else { throw changed }
             }
-            guard try read() == next else { throw changed }
         #endif
     }
 

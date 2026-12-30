@@ -72,8 +72,10 @@ struct PeoplePanel: View {
                     Button("Invite") { invite() }.buttonStyle(MainButton())
                         .disabled(busy || !access.canInvite(username))
                 }
-                Text(ProjectAccessUI.invitation(reviewer: reviewer, target: InvitationTarget(username)))
-                    .font(.callout).foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
+                if access.canInvite(username) {
+                    Text(ProjectAccessUI.invitation(reviewer: reviewer, target: InvitationTarget(username)))
+                        .font(.callout).foregroundStyle(Paint.faint).fixedSize(horizontal: false, vertical: true)
+                }
             } else {
                 Text("Project owner @\(project.owner) can invite other members.").foregroundStyle(Paint.faint)
             }
@@ -228,6 +230,12 @@ struct SyncOptions: View {
         } else if p.computerRemoved {
             Text("This copy stays on this Mac. Open the shared paper in a new folder after restoring your account.")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
+        } else if !p.sharedGit.error.isEmpty {
+            Label(p.sharedGit.error, systemImage: "arrow.triangle.branch")
+                .font(.callout).foregroundStyle(Paint.orange).fixedSize(horizontal: false, vertical: true)
+        } else if p.sharedGit.busy && !p.sharedGit.data.flag("available") {
+            Label(p.sharedGit.activity, systemImage: "arrow.triangle.branch")
+                .font(.callout).foregroundStyle(.secondary)
         } else if !p.externalChanges.isEmpty {
             Text("External changes are private until you review them.").font(.callout).foregroundStyle(.secondary)
         } else if let held = p.reviews.first {

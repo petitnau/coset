@@ -40,7 +40,7 @@ public:
     void open(const QString &path, QJsonObject packet = {});
     void openShared(const QJsonObject &item, QWidget *owner, bool existing = false);
     void attach(const QString &room, const QString &folder, bool requireNew = false);
-    void publish(Window *, const QString &name, Reply callback);
+    void publish(Window *, const QString &name, const QString &gitReview, Reply callback);
     void create(QWidget *owner, bool remote = false);
     void importPaper(QWidget *owner, QString path = {});
     void example(QWidget *owner);
@@ -53,6 +53,7 @@ public:
     QJsonObject project(const QString &id) const;
     QString username() const { return account.value("name").toString(); }
     bool active() const { return account.value("active").toBool(); }
+    bool sharedPapersOpen() const;
     bool verified() const;
     void checkedRecovery();
     QStringList roots() const;

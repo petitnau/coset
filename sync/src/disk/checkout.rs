@@ -4,7 +4,7 @@ use super::{RootIdentity, Workspace};
 use anyhow::{ensure, Result};
 
 impl Workspace {
-    pub(super) fn git_head(&self) -> Result<Option<String>> {
+    pub(crate) fn git_head(&self) -> Result<Option<String>> {
         ensure!(
             self.root_id.matches(RootIdentity::read(&self.root)?),
             "Project folder was moved or replaced"

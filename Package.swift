@@ -5,7 +5,7 @@ import PackageDescription
 
 let shared = [
     "Bridge", "GuideEntry", "ProblemReport", "BuildTiming", "Account", "AccountRecovery", "Devices", "RecoveryFile",
-    "RecoveryStatus", "Directory", "LocalProjects", "PaperDelivery",
+    "RecoveryStatus", "Directory", "PasswordAccount", "PasswordSession", "LocalProjects", "PaperDelivery",
     "Git", "GitRemote", "BranchMerge", "HistoryDiff", "HistoryModels", "ExternalFileChoice", "PrivateCopy",
     "ReviewPoint", "ProjectReplacement", "ScrollMapping", "SourceEdit", "ReviewMentions", "ReviewModels",
     "ReviewOrder", "ReviewText",

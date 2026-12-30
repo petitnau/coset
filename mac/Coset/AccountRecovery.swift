@@ -44,6 +44,17 @@ struct RecoveryCode: CustomStringConvertible, CustomDebugStringConvertible {
             }
             .joined(separator: "-")
     }
+    // Independent domains for retrieving the encrypted copy and opening it.
+    // Neither the code nor the key that opens the copy goes to the relay.
+    func accountKey(_ username: String, purpose: String) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: digits),
+            salt: Data("Coset/password/v1/\(username)".utf8),
+            info: Data(purpose.utf8), outputByteCount: 32)
+    }
+    func accountProof(_ username: String) -> String {
+        accountKey(username, purpose: "authorize").withUnsafeBytes { Data($0).web64 }
+    }
     fileprivate func key(salt: Data, version: UInt8) -> SymmetricKey {
         HKDF<SHA256>
             .deriveKey(

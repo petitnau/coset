@@ -83,7 +83,7 @@ enum MergeFeature {
             "liveCount": decision.paperRemaining, "gitCount": decision.gitRemaining,
             "liveKeys": Array(live.keys), "gitKeys": Array(git.keys), "record": preview.flag("record"),
             "gitAvailable": git.available, "fastForward": git.fastForward,
-            "gitTitle": MergeUI.gitTitle(fastForward: git.fastForward),
+            "gitTitle": MergeUI.gitTitle(fastForward: git.fastForward, shared: v.flag("sharedGit")),
             "applyTitle": MergeUI.applyTitle(
                 record: decision.record, includeGit: confirm,
                 liveTarget: v.str("liveTarget"), gitTarget: git.target),

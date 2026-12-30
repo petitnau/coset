@@ -2,6 +2,15 @@
 #define COSET_CORE_H
 #include <stddef.h>
 char * _Nonnull coset_digest(const unsigned char * _Nullable, size_t);
+// A single OPAQUE exchange, kept out of the editor's JSON action interface.
+// Request is borrowed. Release each proof with coset_release.
+typedef struct CosetPassword CosetPassword;
+CosetPassword * _Nullable coset_password_start(int, const char * _Nonnull,
+    const unsigned char * _Nonnull, size_t);
+const char * _Nonnull coset_password_request(const CosetPassword * _Nonnull);
+char * _Nullable coset_password_finish(CosetPassword * _Nonnull, const char * _Nonnull,
+    const char * _Nonnull, unsigned char * _Nonnull);
+void coset_password_destroy(CosetPassword * _Nullable);
 typedef struct CosetReplica CosetReplica;
 CosetReplica * _Nonnull coset_create(void);
 void coset_destroy(CosetReplica * _Nullable);

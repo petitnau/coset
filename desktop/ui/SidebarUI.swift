@@ -1,7 +1,7 @@
 import Foundation
 
-/// A navigator's identity is independent of its position. Both the sidebar
-/// and View menu use this order. A pane keeps its shortcut when it moves.
+/// A navigator's identity is independent of its position. Reports opened
+/// from the menu or a reference can keep their shortcut without a permanent tab.
 enum NavigationPane: Int, CaseIterable {
     case files = 1
     case outline = 2
@@ -12,6 +12,9 @@ enum NavigationPane: Int, CaseIterable {
     case history = 7
     case git = 8
 
+    var showsTab: Bool { self != .references }
+    static let tabs = allCases.filter(\.showsTab)
+
     var title: String {
         switch self {
         case .files: return "Files"
@@ -21,7 +24,7 @@ enum NavigationPane: Int, CaseIterable {
         case .issues: return "Issues"
         case .discussions: return "Discussions"
         case .history: return "History"
-        case .git: return "Local Git"
+        case .git: return "Git"
         }
     }
 

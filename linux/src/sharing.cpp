@@ -310,6 +310,128 @@ void Library::showPeople(QWidget *owner, const QString &room) {
     (new People(this, owner, room))->open();
 }
 
+namespace {
+class ShareProject final : public QDialog {
+public:
+    ShareProject(Library *l, Window *w) : QDialog(w), library(l), window(w), member(l->username()) {
+        setObjectName("shareDialog");
+        setAttribute(Qt::WA_DeleteOnClose);
+        setWindowTitle("Share Project");
+        auto *body = new QVBoxLayout(this);
+        body->setContentsMargins(20, 18, 20, 16);
+        body->setSpacing(12);
+        const auto folder = w->project.folder();
+        name = new QLineEdit(l->local(folder).value("name").toString(QFileInfo(folder).fileName()));
+        name->setObjectName("shareName");
+        name->setAccessibleName("Project name");
+        name->setMinimumWidth(390);
+        body->addWidget(name);
+        notice = label("");
+        notice->setObjectName("shareNotice");
+        notice->setWordWrap(true);
+        body->addWidget(notice);
+        issue = label("");
+        issue->setObjectName("shareIssue");
+        issue->setWordWrap(true);
+        body->addWidget(issue);
+        buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+        buttons->button(QDialogButtonBox::Cancel)->setAutoDefault(false);
+        retry = buttons->addButton("Try Again", QDialogButtonBox::ActionRole);
+        retry->setAutoDefault(false);
+        share = buttons->addButton("Share Project", QDialogButtonBox::AcceptRole);
+        share->setObjectName("shareProject");
+        share->setDefault(true);
+        body->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        connect(name, &QLineEdit::textChanged, this, &ShareProject::validate);
+        connect(name, &QLineEdit::returnPressed, share, &QPushButton::click);
+        connect(share, &QPushButton::clicked, this, &ShareProject::submit);
+        connect(retry, &QPushButton::clicked, this, [this] { preview(); });
+        name->setFocus();
+        name->selectAll();
+        preview();
+    }
+
+    void reject() override {
+        if (!publishing)
+            QDialog::reject();
+    }
+
+private:
+    Library *library;
+    Window *window;
+    const QString member;
+    QString token;
+    QLineEdit *name;
+    QLabel *notice, *issue;
+    QDialogButtonBox *buttons;
+    QPushButton *retry, *share;
+    bool publishing = false;
+
+    void validate() {
+        share->setEnabled(!publishing && !token.isEmpty() && !name->text().trimmed().isEmpty());
+    }
+
+    void preview(const QString &priorError = {}) {
+        token.clear();
+        validate();
+        const auto hints = Features::call({{"feature", "projectAccessUI"}, {"op", "share"}});
+        notice->setText(hints["checking"].toString());
+        issue->hide();
+        retry->hide();
+        window->project.request(
+            {{"op", "previewProjectShare"}, {"username", member}}, this,
+            [this, hints, priorError](const QJsonObject &plan) {
+                const auto view =
+                    plan.contains("error")
+                        ? plan
+                        : Features::call({{"feature", "projectAccessUI"}, {"op", "share"}, {"plan", plan}});
+                token = view["token"].toString();
+                if (token.isEmpty()) {
+                    notice->setText(view["error"].toString("Couldn’t check Git history."));
+                    issue->setText(hints["duplicate"].toString());
+                    retry->show();
+                } else {
+                    notice->setText(view["notice"].toString());
+                    issue->setText(priorError);
+                }
+                issue->setVisible(!issue->text().isEmpty());
+                validate();
+                adjustSize();
+            });
+    }
+
+    void submit() {
+        if (!share->isEnabled() || publishing)
+            return;
+        if (member != library->username()) {
+            token.clear();
+            validate();
+            issue->setText("The account changed. Reopen Share Project.");
+            issue->show();
+            return;
+        }
+        publishing = true;
+        buttons->setEnabled(false);
+        name->setEnabled(false);
+        issue->hide();
+        library->publish(window, name->text().trimmed(), token,
+                         [guard = QPointer<ShareProject>(this)](const QJsonObject &reply) {
+                             if (!guard)
+                                 return;
+                             guard->publishing = false;
+                             if (!reply.contains("error")) {
+                                 guard->accept();
+                                 return;
+                             }
+                             guard->name->setEnabled(true);
+                             guard->buttons->setEnabled(true);
+                             guard->preview(reply["error"].toString());
+                         });
+    }
+};
+} // namespace
+
 void Library::promptShare(Window *w) {
     if (w->project.access().value("mode") == "project") {
         showPeople(w, w->project.access().value("room").toString());
@@ -324,57 +446,7 @@ void Library::promptShare(Window *w) {
         }
         return;
     }
-    auto *dialog = new QDialog(w);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle("Share Project");
-    auto *body = new QVBoxLayout(dialog);
-    body->setContentsMargins(20, 18, 20, 16);
-    body->setSpacing(12);
-    body->addWidget(label("Share as @" + username(), true));
-    auto *name = new QLineEdit(
-        local(w->project.folder()).value("name").toString(QFileInfo(w->project.folder()).fileName()));
-    name->setObjectName("shareName");
-    name->setAccessibleName("Project name");
-    name->setMinimumWidth(390);
-    body->addWidget(name);
-    auto *copy =
-        label("Everyone you invite can read all branches, past versions, deleted files and published "
-              "discussions. Private drafts, recovery files and the Git repository stay on this computer.");
-    copy->setWordWrap(true);
-    body->addWidget(copy);
-    auto *error = label("");
-    error->setWordWrap(true);
-    body->addWidget(error);
-    error->hide();
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
-    auto *publishButton = buttons->addButton("Share Project", QDialogButtonBox::AcceptRole);
-    publishButton->setObjectName("shareProject");
-    body->addWidget(buttons);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    QObject::connect(publishButton, &QPushButton::clicked, dialog, [this, w, name, buttons, dialog, error] {
-        if (name->text().trimmed().isEmpty())
-            return;
-        buttons->setEnabled(false);
-        name->setEnabled(false);
-        error->hide();
-        publish(w, name->text().trimmed(),
-                [w, buttons, guard = QPointer<QDialog>(dialog), name, error](const QJsonObject &r) {
-                    if (!guard) {
-                        if (r.contains("error"))
-                            w->feedback(r["error"].toString());
-                        return;
-                    }
-                    if (r.contains("error")) {
-                        name->setEnabled(true);
-                        buttons->setEnabled(true);
-                        error->setText(r["error"].toString());
-                        error->show();
-                    } else
-                        guard->accept();
-                });
-    });
-    dialog->open();
-    name->selectAll();
+    (new ShareProject(this, w))->open();
 }
 
 void addLibraryTools(Window *w) {
@@ -513,8 +585,15 @@ void showSyncStatus(Window *w) {
     });
     QObject::connect(account, &QPushButton::clicked, dialog, [w, dialog] {
         dialog->accept();
-        if (auto l = Library::current())
-            l->showAccount(w);
+        if (auto l = Library::current()) {
+            const auto access = w->project.access();
+            if (access["signInRequired"].toBool() && l->available() &&
+                l->username() == access["username"].toString()) {
+                w->setProperty("keepLocal", false);
+                l->sync(w);
+            } else
+                l->showAccount(w);
+        }
     });
     auto update = [=] {
         const auto access = w->project.access();
@@ -542,11 +621,23 @@ void showSyncStatus(Window *w) {
                 if (!access["synced"].toBool() && n == 0)
                     info += "\nWaiting for server confirmation.";
             }
+            const auto git = w->project.serviceStatus().value("sharedGit").toObject();
+            if (git["busy"].toBool() || git["queued"].toBool() || !git["error"].toString().isEmpty()) {
+                const auto ui = Features::call({{"feature", "gitUI"}, {"sharedGit", git}});
+                const auto activity = ui.value("activity").toString();
+                if (!activity.isEmpty())
+                    info += "\n" + activity;
+            }
             server->setText(info);
         }
         details->setText(w->project.warning());
         details->setVisible(!details->text().isEmpty());
-        pause->setVisible(shared && w->findChild<QAction *>("pauseSync"));
+        const auto library = Library::current();
+        const bool login = access["signInRequired"].toBool();
+        const bool sameUser =
+            library && library->available() && library->username() == access["username"].toString();
+        account->setText(login ? (sameUser ? "Reconnect…" : "Sign In…") : "Account…");
+        pause->setVisible(shared && !login && w->findChild<QAction *>("pauseSync"));
         pause->setEnabled(!access["removed"].toBool());
         pause->setText(access["paused"].toBool() ? "Resume Sync" : "Pause Sync");
         account->setVisible(Library::current() != nullptr);

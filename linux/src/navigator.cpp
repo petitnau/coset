@@ -414,18 +414,21 @@ void Window::finishNavigator() {
     auto view = findChild<QMenu *>("viewMenu");
     view->insertMenu(view->actions().at(view->actions().indexOf(showFiles) + 1), menu);
     const auto order = sidebarUI["panes"].toArray();
+    int tab = 0;
     for (int i = 0; i < order.size(); ++i) {
         const auto pane = order.at(i).toObject();
         const auto key = pane["id"].toString();
-        auto b = findChild<QToolButton *>(key + "Panel");
-        Q_ASSERT(b);
-        panelBar->removeWidget(b);
-        panelBar->insertWidget(i, b);
-        b->setFixedWidth(27);
-        b->setIconSize(QSize(18, 18));
+        if (pane["tab"].toBool(true)) {
+            auto b = findChild<QToolButton *>(key + "Panel");
+            Q_ASSERT(b);
+            panelBar->removeWidget(b);
+            panelBar->insertWidget(tab++, b);
+            b->setFixedWidth(27);
+            b->setIconSize(QSize(18, 18));
+        }
         auto action =
-            menu->addAction(b->icon(), pane["title"].toString(), QKeySequence(pane["shortcut"].toString()),
-                            this, [this, key] { showPanel(key); });
+            menu->addAction(symbol(pane["icon"].toString()), pane["title"].toString(),
+                            QKeySequence(pane["shortcut"].toString()), this, [this, key] { showPanel(key); });
         action->setObjectName(key + "Navigator");
         action->setCheckable(true);
         connect(menu, &QMenu::aboutToShow, action,

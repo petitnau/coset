@@ -110,10 +110,12 @@ struct FolderAccess {
     fileprivate let device: String?
     fileprivate var previous: String?
     var reviewer = false
+    var passwordSession = false
     var request: JSON {
         var fields: JSON = ["op": "attach", "username": username, "room": room, "key": key.web64, "ticket": ticket]
         fields["reviewer"] = reviewer
         if let device { fields["device"] = device }
+        if passwordSession { fields["passwordSession"] = true }
         if let previous { fields["previousTicket"] = previous }
         return fields
     }
@@ -135,7 +137,11 @@ struct DirectoryClient {
         request["username"] = account.username.isEmpty ? account.pendingName : account.username
         request["token"] = account.token
         request["device"] = account.device?.id
-        return try await DirectoryConnection.shared.call(request)
+        let reply = try await DirectoryConnection.shared.call(request)
+        if op == "list", account.passwordAccount, reply.flag("temporary") {
+            await PasswordSession.retryRemembering(account)
+        }
+        return reply
     }
     func register() async throws -> Account {
         guard account.username.isEmpty, !account.pendingKey.isEmpty, Account.valid(account.pendingName) else {
@@ -228,7 +234,8 @@ struct DirectoryClient {
         let reviewer = reply.array("members").first { $0.str("username") == account.username }?.flag("reviewer") == true
         return FolderAccess(room: room, username: account.username, key: key, ticket: account.ticket(room),
                             device: account.device?.id,
-                            previous: rebind && account.device?.first == true ? account.legacyTicket(room) : nil, reviewer: reviewer)
+                            previous: rebind && account.device?.first == true ? account.legacyTicket(room) : nil,
+                            reviewer: reviewer, passwordSession: account.passwordAccount)
     }
     func people(_ room: String) async throws -> [Collaborator] {
         try await request("open", ["room": room]).array("members").map(Collaborator.init)
@@ -271,9 +278,13 @@ extension DirectoryClient {
             "room": room, "name": seed.str("name"), "ticket": grant,
             "sealed": envelope, "events": seed.int("events")
         ])
-        var connect = FolderAccess(room: room, username: account.username, key: key, ticket: grant, device: account.device?.id).request
+        var connect = FolderAccess(room: room, username: account.username, key: key, ticket: grant,
+                                   device: account.device?.id, passwordSession: account.passwordAccount).request
         connect["op"] = "publish"
         connect["through"] = seed.int("through")
+        // The review belongs to the folder service. Only the original
+        // directory fields above cross the network.
+        connect["gitReview"] = seed["gitReview"]
         return (result, connect)
     }
 

@@ -10,9 +10,15 @@ import replicas as r
 def git(path, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    return run(["/usr/bin/git", "-c", "user.name=Test Writer", "-c", "user.email=writer@example.invalid",
+    command = ["/usr/bin/git"]
+    if os.name == "nt":
+        exe = env.get("COSET_TEST_GIT", "")
+        if not os.path.isabs(exe) or not os.path.isfile(exe):
+            raise SystemExit("Set COSET_TEST_GIT to the absolute path of Git for Windows.")
+        command = [exe, "-c", "core.autocrlf=false", "-c", "core.eol=lf"]
+    return run([*command, "-c", "user.name=Test Writer", "-c", "user.email=writer@example.invalid",
                 "-c", "core.hooksPath=/dev/null", *args], cwd=path, env=env,
-               capture_output=True, check=True, text=True).stdout.strip()
+               capture_output=True, check=True, encoding="utf-8").stdout.strip()
 
 
 def switch(tmp, legacy=False, nested=False):

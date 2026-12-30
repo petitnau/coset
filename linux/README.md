@@ -1,18 +1,18 @@
 # Coset for Linux
 
-This is Coset 1.0 RC3 for Linux. It opens to **Projects**. Local papers work without an account. For collaboration, every writer uses their own folder and the same Coset service as the Mac app. Use a copy of a paper while evaluating a development build. Keep an independent backup.
+Coset opens to **Projects**. Local papers work without an account. For collaboration, every writer uses their own folder and the same Coset service as the Mac and Windows apps.
 
 The desktop suite runs on **Ubuntu 24.04 and 26.04 ARM64**. We also test package upgrades, launch, editing and undo in an emulated 64-bit Intel guest on Ubuntu 26.04. Build on the target architecture. The [Linux updater](../docs/LinuxUpdates.md) checks signed release information and hands a verified package to Ubuntu for installation. The Mac release uses Sparkle.
 
 ## Try it
 
-Run `dpkg --print-architecture` on Ubuntu. Choose `amd64` for 64-bit Intel and AMD PCs or `arm64` for an ARM desktop, including the development VM on Apple silicon. Open the matching package in Ubuntu's installer or run the following command in its directory.
+Download the [Ubuntu 26.04 package](https://github.com/petitnau/coset/releases/download/v1.0.0/coset-linux_1.0.0_ubuntu26.04_amd64.deb) for 64-bit Intel and AMD PCs. ARM desktops require a source build. Open the matching package in Ubuntu's installer or run the following command in its directory.
 
 ```sh
-sudo apt install "./coset-linux_1.0.0~rc3_$(dpkg --print-architecture).deb"
+sudo apt install "./coset-linux_1.0.0_ubuntu26.04_amd64.deb"
 ```
 
-RC3 is a [prerelease](https://github.com/petitnau/coset/releases/tag/v1.0.0-rc3). **Help → Check for Updates** checks for stable releases. Until the first Linux release, it may report that no update list is published. Turn daily checks off in Settings if you prefer manual checks.
+**Help → Check for Updates** checks for stable releases. Turn daily checks off in Settings if you prefer manual checks.
 
 Launch **Coset** from the desktop or run `coset-linux`. Each package includes its own Swift runtime. Git, the spelling dictionary and TeX Live come from Ubuntu. **Help → TeX Live Setup** checks for pdfLaTeX and BibTeX. Editing works without TeX. If you skipped recommended packages and the example reports a missing EC font, TeX Live Setup also provides the Ubuntu font installation command.
 
@@ -27,11 +27,15 @@ When another app changes a project file, the comparison opens when you return to
 
 ## Collaborate
 
-Choose **Account** to activate with a single-use key or restore an existing account with a `.corec` file and its separate code. Coset uses the desktop Secret Service for account storage. Check your recovery file and manage trusted computers from Account. Local projects stay accessible if the keyring is unavailable.
+Choose **Account** to [sign in](../docs/PasswordAccounts.md) or create a new account with a single-use activation key. Save your recovery code. **Remember me** uses the desktop Secret Service. If your keyring is unavailable, sign in for this session. Earlier accounts still use a `.corec` file and its separate code. Local projects stay accessible without signing in.
 
 Share a local project from the editor, or create a shared project directly. Sharing includes branches, history, deleted files in history and published discussions. **Duplicate Project** starts a fresh history. Invite editors or reviewers by username. Accept an invitation into a new folder or choose an existing empty one. If the first upload stops, reopen the original folder in Projects to resume. Click an online coauthor to jump to their cursor. You can pause sync, work offline, transfer ownership or disconnect and keep your folder. Sync runs while the paper is open.
 
 Each live branch has its own paper and discussions. Use the branch control in Coset to switch or review a merge. Local Git is optional. Its panel can initialize a repository, stage and commit, set a remote, fetch, inspect a fast-forward pull or push committed history. Compare figure versions side by side before choosing one. A live merge can include an explicit Git merge. The live and Git comparisons keep independent choices. The live text may still have uncommitted changes. Changing the Git checkout in another program pauses editing until the expected checkout is restored.
+
+**Project → Share Project** includes [Git history](../docs/Git.md#share-an-existing-paper) for the live branches, including deleted files. For an existing shared project or a repository added later, use **Git → Share Git History…**.
+
+Each writer keeps their staging area and external remotes private. Newer live text stays in the editor when a commit arrives. Already committed changes clear from staging. Independent edits stay staged. **Review Incoming…** lets you compare overlapping changes or save divergent history on a local branch before accepting the shared commit.
 
 For a checked invitation, ask a coauthor to choose **Account → Copy Public ID** and send it through a trusted channel. Paste the entire ID into the username field in **People**. The account key must match before this invitation can be sent. Bare usernames continue to work.
 
@@ -39,7 +43,7 @@ Full account and reviewer flows require the compatible 1.0 server and clients. T
 
 ## Build from source
 
-Use a [complete checkout](../README.md#build-and-test) with the `typeset/` submodule or the [Ubuntu source ZIP](https://github.com/petitnau/coset/releases/download/v1.0.0-rc3/Coset-1.0.0-rc3-Ubuntu-26.04-Source.zip). Run from the repository root in a path without spaces. Use Ubuntu 24.04 with updates and universe enabled, Rust 1.89 or later and the [Swift toolchain for Linux](https://www.swift.org/install/linux/) for your architecture. The development VM uses Swift 6.3.2. Put its `usr/bin` on PATH. The first build resolves the versions in `Cargo.lock` and `Package.resolved`.
+Use a [complete checkout](../README.md#build-and-test) with the `typeset/` submodule or the Ubuntu source ZIP supplied with 1.0. Run from the repository root in a path without spaces. Use Ubuntu 24.04 with updates and universe enabled, Rust 1.89 or later and the [Swift toolchain for Linux](https://www.swift.org/install/linux/) for your architecture. The development VM uses Swift 6.3.2. Put its `usr/bin` on PATH. The first build resolves the versions in `Cargo.lock` and `Package.resolved`.
 
 ```sh
 sudo apt-get update
@@ -117,6 +121,7 @@ For Mac–Linux checks keep the Ubuntu checkout at `~/src/coset`. Build the Mac 
 
 ```sh
 python3 -B linux/tests/interop.py /path/to/guest
+python3 -B linux/tests/commits.py /path/to/guest
 python3 -B linux/tests/accounts.py /path/to/guest
 python3 -B linux/tests/editors.py /path/to/guest
 ```
@@ -143,7 +148,7 @@ python3 -B typeset/Native/source.py
 
 Keep the matching `typeset/.build/CosetTypeset-source.zip` beside packages that include the optional worker. Omit the final source command when building without it.
 
-For a private preview, use the worker matching the target system. Ubuntu 24.04 uses TeX Live 2023 and Ubuntu 26.04 uses TeX Live 2025. When building for 26.04 on 24.04, run the following from the root of the checkout. Use separate build directories for the two workers.
+Use the worker matching the target system. Ubuntu 24.04 uses TeX Live 2023 and Ubuntu 26.04 uses TeX Live 2025. When building for 26.04 on 24.04, run the following from the root of the checkout. Use separate build directories for the two workers.
 
 ```sh
 export COSET_TEX_BUILD="$PWD/typeset/.build/native26"
@@ -158,7 +163,7 @@ python3 -B linux/bundle.py --ubuntu 26.04 .build/linux26/coset-linux_*_$(dpkg --
 unset COSET_TEX_BUILD
 ```
 
-For the companion source ZIP, run `python3 -B linux/source.py` from a clean checkout after committing the candidate. It archives the complete revision, records its commit ID and adds a matching Podman or Docker recipe for Ubuntu 26.04 on Intel and AMD. It writes to `artifacts` by default. Give it a new directory to make a second copy.
+For the companion source ZIP, run `python3 -B linux/source.py` from a clean checkout after committing the release. It archives the complete revision, records its commit ID and adds a matching Podman or Docker recipe for Ubuntu 26.04 on Intel and AMD. It writes to `artifacts` by default. Give it a new directory to make a second copy.
 
 The binary ZIP includes the installer, matching preview helper sources, installation notes and checksums. Test it on the target Ubuntu version before sharing. See [Linux updates](../docs/LinuxUpdates.md) for private signing tests and the stable feed.
 

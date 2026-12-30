@@ -19,7 +19,7 @@ enum LibrarySection: String, CaseIterable {
         if searching { return self == .invitations ? "No matching invitations" : "No matching projects" }
         switch self {
         case .projects: return "No projects yet"
-        case .shared: return active ? "No shared projects" : "Open Account to activate or restore your account."
+        case .shared: return active ? "No shared projects" : "Sign in to see shared projects."
         case .invitations: return "No invitations"
         case .local: return "No local projects"
         case .archived: return "No archived projects"

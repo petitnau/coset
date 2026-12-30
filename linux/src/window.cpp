@@ -611,7 +611,7 @@ void Window::panes(QVBoxLayout *layout) {
             fileTools = row;
         auto t = tree(heading);
         body->addWidget(t, 1);
-        addPanel(key, pane)->setChecked(key == "files");
+        addPanel(key, pane);
         return t;
     };
     files = makeList("files");
@@ -1430,25 +1430,27 @@ void Window::showSource() {
         showLayout(1);
 }
 
-QToolButton *Window::addPanel(const QString &key, QWidget *view) {
+void Window::addPanel(const QString &key, QWidget *view) {
     const auto panes = Features::workspaceUI()["sidebar"].toObject()["panes"].toArray();
     QJsonObject spec;
     for (const auto &pane : panes)
         if (pane.toObject()["id"] == key)
             spec = pane.toObject();
     Q_ASSERT(!spec.isEmpty());
+    int index = panels->addWidget(view);
+    view->setProperty("panel", key);
+    if (!spec["tab"].toBool(true))
+        return;
     auto b = tool(symbol(spec["icon"].toString()), spec["title"].toString());
     const auto shortcut = QKeySequence(spec["shortcut"].toString()).toString(QKeySequence::NativeText);
     b->setProperty("shortcutHint", " (" + shortcut + ")");
     b->setToolTip(b->accessibleName() + b->property("shortcutHint").toString());
     b->setObjectName(key + "Panel");
     b->setCheckable(true);
-    int index = panels->addWidget(view);
-    view->setProperty("panel", key);
     panelGroup->addButton(b, index);
+    b->setChecked(index == panels->currentIndex());
     panelBar->insertWidget(index, b);
     connect(b, &QAbstractButton::clicked, this, [this, key] { showPanel(key); });
-    return b;
 }
 
 QString Window::currentPanel() const {
@@ -1459,7 +1461,13 @@ void Window::showPanel(const QString &key) {
     for (int i = 0; i < panels->count(); ++i)
         if (panels->widget(i)->property("panel") == key) {
             panels->setCurrentIndex(i);
-            panelGroup->button(i)->setChecked(true);
+            if (auto tab = panelGroup->button(i)) {
+                tab->setChecked(true);
+            } else if (auto old = panelGroup->checkedButton()) {
+                panelGroup->setExclusive(false);
+                old->setChecked(false);
+                panelGroup->setExclusive(true);
+            }
             sidebar->show();
             showFiles->setChecked(true);
             emit panelChanged(key);

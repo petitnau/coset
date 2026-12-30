@@ -18,6 +18,10 @@ struct GitPane: View {
                     Subheading("Git")
                 }
                 Spacer(minLength: 0)
+                if project.sharedGit.enabled && project.sharedGit.activity.isEmpty {
+                    Image(systemName: "person.2").foregroundStyle(Paint.faint)
+                        .accessibilityLabel("Shared Git history").help(SharedGitUI.help)
+                }
                 if git.busy { ProgressView().controlSize(.mini) }
                 ToolButton("arrow.clockwise", "Refresh Git", small: true) {
                     git.problem = ""
@@ -36,6 +40,18 @@ struct GitPane: View {
                     .accessibilityLabel("Git options").help("Git options").disabled(locked)
                 }
             }
+            if !state.nested, !project.sharedGit.action.isEmpty {
+                Button(project.sharedGit.title) { project.reviewSharedGit() }
+                    .frame(maxWidth: .infinity)
+                    .disabled(locked)
+            }
+            if !project.sharedGit.activity.isEmpty {
+                if project.sharedGit.error.isEmpty {
+                    Text(project.sharedGit.activity).font(.callout).foregroundStyle(Paint.faint)
+                } else {
+                    GitProblem(message: project.sharedGit.error)
+                }
+            }
             if state.nested {
                 Text("Inside a larger repository").fontWeight(.semibold)
                 Text("Open the repository root to stage and commit files.").foregroundStyle(Paint.faint)
@@ -50,7 +66,7 @@ struct GitPane: View {
                     Text(state.staged.isEmpty ? "Review Changes…" : "Commit…").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent).disabled(locked || state.changes.isEmpty)
-            } else {
+            } else if !project.sharedGit.enabled && !project.sharedGit.data.flag("available") {
                 Text("No Git repository").fontWeight(.medium)
                 if !project.liveID.isEmpty {
                     Text("Switch to main to initialize Git.").font(.callout).foregroundStyle(Paint.faint)
@@ -256,6 +272,8 @@ struct GitReview: View {
                 GitChanges(p: p, git: git, initial: file)
             case .revision(let revision):
                 GitChanges(p: p, git: git, revision: revision)
+            case .incoming(let plan):
+                IncomingGitReview(p: p, git: git, review: IncomingGitUI(plan: plan))
             case .remotes: GitAddRemote(p: p, git: git)
             case .push, .pull, .fetched:
                 if let target = git.destination {
@@ -267,6 +285,52 @@ struct GitReview: View {
         }
         .interactiveDismissDisabled(git.busy)
         .onDisappear { git.pullReview = nil }
+    }
+}
+
+private struct IncomingGitReview: View {
+    @ObservedObject var p: Project
+    @ObservedObject var git: GitController
+    let review: IncomingGitUI
+    @State private var tab = "incomingDiff"
+    private var stale: Bool {
+        !p.sharedGit.data.flag("review") || p.sharedGit.data.str("tag") != review.plan.str("tag")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(review.title).font(.headline).lineLimit(1).truncationMode(.middle)
+            ForEach(review.commits, id: \.self) { label in
+                Text(label).font(.callout.monospacedDigit()).textSelection(.enabled).lineLimit(1)
+                    .truncationMode(.tail).help(label)
+            }
+            if review.tabs.count > 1 {
+                Picker("Compare", selection: $tab) {
+                    ForEach(review.tabs.indices, id: \.self) { index in
+                        let page = review.tabs[index]
+                        Text(page.str("title")).tag(page.str("key"))
+                    }
+                }.pickerStyle(.segmented).labelsHidden()
+            }
+            GitPatch(value: review.patch(tab)).id(tab)
+                .frame(height: 290).background(Paint.paper)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Paint.line))
+            Text(review.detail).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if stale { GitProblem(message: "Git updated. Reopen the comparison to see the latest commit.") }
+            else if !git.problem.isEmpty { GitProblem(message: git.problem) }
+            HStack {
+                Spacer()
+                Button("Cancel") { p.sheet = nil }.keyboardShortcut(.cancelAction).disabled(git.busy)
+                Button(review.accept) {
+                    p.sendGit(review.command) { reply in
+                        p.sheet = nil
+                        if !reply.str("backup").isEmpty { p.notify("Saved " + reply.str("backup")) }
+                    }
+                }
+                .buttonStyle(.borderedProminent).disabled(stale || p.gitUI.locked)
+            }
+        }.padding(20).frame(width: 720)
     }
 }
 
@@ -352,7 +416,7 @@ private struct GitChanges: View {
                 Button(history ? "Done" : "Cancel") { p.sheet = nil }
                     .keyboardShortcut(.cancelAction).disabled(git.busy)
                 if !history {
-                    Button("Commit Staged", action: commit).keyboardShortcut(.return, modifiers: .command)
+                    Button(p.sharedGit.commitTitle, action: commit).keyboardShortcut(.return, modifiers: .command)
                         .buttonStyle(.borderedProminent).disabled(!canCommit)
                 }
             }
@@ -360,6 +424,7 @@ private struct GitChanges: View {
         .textFieldStyle(.roundedBorder).padding(20).frame(width: 790)
         .onAppear {
             reviewed = git.state
+            if !history && message.isEmpty { message = p.sharedGit.savedMessage }
             author = git.state.author.isEmpty ? p.displayName : git.state.author
             email = git.state.identity
             git.view(file: initial, revision: revision)
@@ -395,6 +460,12 @@ private struct GitChanges: View {
     private func commit() {
         guard canCommit, let reviewed else { return }
         let title = message
+        if p.sharedGit.enabled {
+            p.sendGit(reviewed.sharedCommit(message: title, author: author, email: email)) { _ in
+                p.sheet = nil
+            }
+            return
+        }
         let identity: (String, String)? = needsIdentity ? (author, email) : nil
         git.execute("", work: { try $0.commit(title, against: reviewed, identity: identity) }) {
             p.sheet = nil

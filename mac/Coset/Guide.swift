@@ -95,26 +95,19 @@ struct Guide: View {
                 "See the PDF",
                 "Install MacTeX from the Help menu, then click Check Again in the preview. If the wrong document appears, choose Project → Project Settings to select the main file and set automatic BibTeX for this branch."
             )
-            block(
-                "Share a project",
-                "Choose Project → People and Sync (⇧⌘S). To activate an account, enter a single-use key from the server operator and choose a username. Coset stores the account in your login Keychain. Use Restore Account if you already have a recovery file."
-            )
+            block(.signIn)
+            block("Share a project", "Choose Project → People and Sync (⇧⌘S) to share a local paper and invite your coauthors.")
             block(.scope)
-            block(
-                "Keep access to your account",
-                "In Projects, open Account → Create Recovery File. Save the encrypted file outside your papers and keep the code separately, for example in a password manager. Anyone with both can use your account. Verify the file now or use Verify File later. You can verify offline."
-            )
-            block(
-                "Manage computers",
-                "On servers with device access, choose Account → Devices → Set Up. Save and verify the new recovery file. Give the operator only the setup code. Once you confirm, older apps and previous recovery files lose access to this account. Keep the new file and its recovery code separate."
-            )
+            block(.remember("Keychain"))
+            block(.passwordReset("Change next to Password"))
             block(
                 "Remove a missing computer",
-                "Under Account → Devices, choose Manage and check the name and short ID. Choose Remove and verify your recovery file and code. You can also remove the missing computer when restoring on a new Mac. Existing copies stay on the old computer. If removal is unconfirmed, check Devices again."
+                "From a remembered computer, open Account → Devices → Manage. Check the name and short ID, then choose Sign Out. This stops further sync. Files already on that computer stay there."
             )
+            block(.earlierAccounts)
             block(
                 "Move to another Mac",
-                "Check for pending uploads before moving. Back up local files, unsent work, private drafts and Git history separately. On a Mac with no Coset account or activation in progress, choose Restore Account on the activation screen. Enter the file and code, confirm your username online, then open a project in a new empty folder. Other computers stay signed in unless you choose one to remove."
+                "Check for pending uploads before moving. Back up local files, unsent work, private drafts and Git history separately. Sign in with your username and password, then open each shared project in an empty folder."
             )
             block(
                 "Organize Projects",
@@ -170,7 +163,7 @@ struct Guide: View {
             )
             block(
                 "Navigate the paper",
-                "Click the file name above the source to switch files. View → Navigator opens Files, Outline, Search, References, Issues, Discussions, History or Local Git. Click a heading in Outline to jump there. For a numbered theorem, place its \\label immediately after the opening or optional title. Numbers come from a successful LaTeX build."
+                "Click the file name above the source to switch files. In the sidebar, click a heading in Outline to jump there. For a numbered theorem, place its \\label immediately after the opening or optional title. Numbers come from a successful LaTeX build."
             )
             block(
                 "See what changed",
@@ -271,24 +264,23 @@ struct Guide: View {
             )
             block(.merge)
             block(
-                "Include local commits",
-                "The paper includes uncommitted edits. Select the local Git option to also combine the two committed versions on this Mac. Review the Git tab separately. Any difference between the merged paper and the resulting commit stays unstaged. Nothing is pushed."
+                "Include Git commits",
+                "The paper includes uncommitted edits. Select the Git option to also combine the committed versions. Review the Git tab separately. With Git history sharing on, the result syncs with your coauthors. Any difference between the merged paper and the resulting commit stays unstaged."
             )
             block(
                 "Stage and commit",
-                "Open Project → Local Git. Use an existing repository or initialize one on main. Click + to stage a file, or − to unstage it. Click a file to see its changes. Choose Commit, enter a message and press ⌘↩. Make the first commit before switching Git branches."
+                "Open Project → Git. Use an existing repository or initialize one on main. Click + to stage a file, or − to unstage it. Click a file to see its changes. Choose Commit, enter a message and press ⌘↩. Make the first commit before switching Git branches."
             )
             block(.index)
+            block(.gitHistory)
+            block(.gitUpdates)
+            block(.gitIncoming)
             block(
                 "Push to a remote",
                 "Choose Add Remote and enter an HTTPS or SSH address or choose a local repository. To add another, open the remote menu. Push sends committed history to the specified remote branch. Git uses this Mac’s credentials or SSH key. Set the upstream to use that branch by default."
             )
             block(.pull)
             block(.checkout)
-            block(
-                "Know what travels",
-                "Coset syncs edits to the live paper, including outside changes you approve. The .git directory, credentials, Git references and commit history stay on your Mac unless you explicitly use Git to share them. Live branches do not merge automatically."
-            )
         case .vim:
             block(
                 "Start writing",

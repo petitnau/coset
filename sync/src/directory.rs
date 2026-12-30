@@ -15,9 +15,11 @@ use std::time::Duration;
 use crate::wire::Member;
 
 mod devices;
+mod passwords;
 mod projects;
 pub use devices::{approve_on_server, suspend_on_server};
 pub(crate) use devices::{removed, touch};
+pub(crate) use passwords::expire_sessions;
 pub(crate) use projects::{needs_review_client, reviewer};
 
 pub fn initialize(db: &Connection) -> Result<()> {
@@ -43,7 +45,8 @@ pub fn initialize(db: &Connection) -> Result<()> {
             seq INTEGER PRIMARY KEY REFERENCES frames(seq), received INTEGER NOT NULL,
             uploader TEXT NOT NULL);")?;
     projects::initialize(db)?;
-    devices::initialize(db)
+    devices::initialize(db)?;
+    passwords::initialize(db)
 }
 
 pub fn username(s: &str) -> Result<String> {
@@ -144,10 +147,9 @@ pub fn issue_on_server(path: &Path, valid_hours: u32) -> Result<String> {
     issue(&db, valid_hours)
 }
 
-fn activate(db: &Connection, v: &Value, who: &str) -> Result<Value> {
+fn claim(db: &Connection, v: &Value, who: &str, verifier: &str) -> Result<Value> {
     let code = field(v, "key")?;
     ensure!(code.len() <= 128, "Check the activation key.");
-    let verifier = account(v)?;
     let public = fixed(v, "public", 32)?;
     // handle() wraps this in one immediate transaction. The delete rolls
     // back if the name is taken or any later part of the signup fails.
@@ -348,7 +350,7 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
     let who = who.as_str();
     let op = field(v, "op")?;
     if op == "activate" {
-        return activate(db, v, who);
+        return claim(db, v, who, &account(v)?);
     }
     if matches!(
         op,
@@ -364,7 +366,20 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
     }
     let public = devices::authenticate(db, who, v)?;
     match op {
-        "list" => return list(db, who),
+        "list" => {
+            let mut answer = list(db, who)?;
+            if let Some(device) = v["device"].as_str() {
+                let temporary: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM temporary_devices WHERE username=? AND device=?)",
+                    params![who, device],
+                    |r| r.get(0),
+                )?;
+                if temporary {
+                    answer["temporary"] = json!(true);
+                }
+            }
+            return Ok(answer);
+        }
         "identity" => return Ok(json!({"username":who,"public":public})),
         _ => {}
     }
@@ -454,6 +469,9 @@ fn dispatch(db: &Connection, v: &Value) -> Result<Value> {
 }
 
 pub fn handle(db: &mut Connection, v: &Value) -> Result<Value> {
+    if passwords::handles(v["op"].as_str().unwrap_or_default()) {
+        return passwords::handle(db, v);
+    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let result = dispatch(&tx, v)?;
     tx.commit()?;

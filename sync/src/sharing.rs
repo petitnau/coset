@@ -1,6 +1,8 @@
 //! Each attachment has a single route, fixed in the client binary.
 //! There is no host field in project state or in editor commands.
+use crate::disk::Workspace;
 use crate::net::{Event, Link, Signal};
+use crate::shared_git::{ProjectShare, PROJECT_CHANGED};
 use crate::store::Store;
 use crate::wire::Member;
 use anyhow::{bail, ensure, Context, Result};
@@ -19,11 +21,17 @@ struct Pending {
     user: String,
     name: String,
     count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_review: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     key: RecordKey,
     member: Member,
+    // Password sign-ins grant this process a ticket. Never persist one in
+    // the project database, including on pause, a role change or shutdown.
+    #[serde(default)]
+    password_session: bool,
     pub paused: bool,
     #[serde(default)]
     reviewer: bool,
@@ -33,8 +41,29 @@ pub struct Settings {
     #[serde(default)]
     pub removed: bool,
 }
+impl Settings {
+    fn save(&self, db: &Store) -> Result<()> {
+        if self.password_session {
+            let mut local = self.clone();
+            local.member.ticket.clear();
+            db.set(STATE, &local)
+        } else {
+            db.set(STATE, self)
+        }
+    }
+    fn needs_sign_in(&self) -> bool {
+        self.password_session && self.member.ticket.is_empty()
+    }
+    fn forget_session(&mut self) {
+        if self.password_session {
+            self.member.ticket.clear();
+        }
+    }
+}
+
 pub struct Sharing {
     pub config: Option<Settings>,
+    pub(crate) git_head: Option<String>,
     pub signal: broadcast::Sender<Signal>,
     pub generation: u64,
     pub links: Vec<Value>,
@@ -49,6 +78,24 @@ impl Drop for Sharing {
     }
 }
 impl Sharing {
+    pub(crate) fn git_access(&self) -> Option<(RecordKey, Member)> {
+        let current = self.config.as_ref()?;
+        if current.removed
+            || current.paused
+            || current.needs_sign_in()
+            || !self
+                .links
+                .first()
+                .is_some_and(|link| link["online"] == true)
+        {
+            return None;
+        }
+        Some((current.key.clone(), current.member.clone()))
+    }
+
+    pub(crate) fn room(&self) -> Option<String> {
+        self.config.as_ref().map(|settings| settings.key.room())
+    }
     pub fn reviewer(&self) -> bool {
         self.config.as_ref().is_some_and(|s| s.reviewer)
     }
@@ -56,7 +103,7 @@ impl Sharing {
         if let Some(c) = &mut self.config {
             if c.reviewer != reviewer {
                 c.reviewer = reviewer;
-                db.set(STATE, c)?;
+                c.save(db)?;
             }
         }
         Ok(())
@@ -70,6 +117,7 @@ impl Sharing {
     pub fn new(sender: mpsc::Sender<Event>) -> Self {
         Self {
             config: None,
+            git_head: None,
             signal: broadcast::channel(128).0,
             generation: 0,
             links: vec![],
@@ -92,6 +140,7 @@ impl Sharing {
                 "online":self.links.first().is_some_and(|l|l["online"]==true),
                 "synced":pending==Some(0) && self.links.first().is_some_and(|l|l["synced"]==true),
                 "device":c.member.device,"removed":c.removed,
+                "passwordSession":c.password_session,"signInRequired":c.needs_sign_in(),
                 "paused":c.paused})
             }
         }
@@ -100,7 +149,8 @@ impl Sharing {
         self.links.clear();
         if let Some(settings) = &mut self.config {
             settings.removed = true;
-            db.set(STATE, settings)?;
+            settings.forget_session();
+            settings.save(db)?;
         }
         Ok(())
     }
@@ -108,9 +158,10 @@ impl Sharing {
         // Old peer settings can never reconnect. Keep original history intact.
         self.config = db.get(STATE)?;
         if let Some(c) = &mut self.config {
+            c.forget_session();
             if c.background {
                 c.background = false;
-                db.set(STATE, c)?;
+                c.save(db)?;
             }
         }
         if let Some(c) = &self.config {
@@ -119,7 +170,14 @@ impl Sharing {
         self.start(home).await;
         Ok(())
     }
-    pub async fn suspend(&mut self) {
+    pub async fn idle(&mut self) {
+        self.suspend().await;
+        if let Some(c) = &mut self.config {
+            c.forget_session();
+        }
+    }
+    async fn suspend(&mut self) {
+        self.git_head = None;
         self.generation += 1;
         self.links.clear();
         if let Some(task) = self.task.take() {
@@ -130,7 +188,7 @@ impl Sharing {
     pub async fn start(&mut self, home: &Path) {
         self.suspend().await;
         let Some(c) = &self.config else { return };
-        if c.paused || c.removed {
+        if c.paused || c.removed || c.needs_sign_in() {
             return;
         }
         let link = Link {
@@ -148,8 +206,9 @@ impl Sharing {
     }
     /// Retry after a lost directory reply with the same room and ticket.
     /// The raw key never leaves the local editor/helper connection.
-    pub fn prepare(&self, db: &Store, v: &Value) -> Result<Value> {
+    pub fn prepare(&self, folder: &Workspace, v: &Value) -> Result<Value> {
         ensure!(self.config.is_none(), "This project is already shared.");
+        let db = &folder.store;
         let user = crate::directory::username(
             v["username"]
                 .as_str()
@@ -159,25 +218,32 @@ impl Sharing {
         let count: i64 =
             db.0.query_row("SELECT count(*) FROM events", [], |row| row.get(0))?;
         ensure!(count > 0, "Create a file before sharing this project.");
-        let pending = if let Some(p) = db.get::<Pending>(PREPARING)? {
+        let git_review = ProjectShare::confirmed(folder, v)?.map(|review| review.token);
+        let pending = if let Some(mut p) = db.get::<Pending>(PREPARING)? {
             ensure!(p.user == user, "Finish sharing with the original account.");
+            p.git_review = git_review;
             p
         } else {
-            let p = Pending {
+            Pending {
                 key: RecordKey::fresh(),
                 user,
                 name,
                 count,
-            };
-            db.set(PREPARING, &p)?;
-            p
+                git_review,
+            }
         };
-        Ok(
-            json!({"key":coset_core::encode(&pending.key.key),"room":pending.key.room(),"name":pending.name,
-            "events":pending.count,"through":db.latest()?}),
-        )
+        db.set(PREPARING, &pending)?;
+        let mut seed = json!({"key":coset_core::encode(&pending.key.key),"room":pending.key.room(),"name":pending.name,
+            "events":pending.count,"through":db.latest()?});
+        if let Some(review) = pending.git_review {
+            seed["gitReview"] = json!(review);
+        }
+        Ok(seed)
     }
-    pub async fn configure(&mut self, db: &Store, home: &Path, v: &Value) -> Result<Value> {
+    pub async fn configure(&mut self, folder: &Workspace, v: &Value) -> Result<Value> {
+        let db = &folder.store;
+        let home = &folder.home;
+        let mut git = None;
         let op = v["op"].as_str().context("Expected a sync operation")?;
         let mut next = self.config.clone();
         match op {
@@ -207,6 +273,11 @@ impl Sharing {
                             .context("Invalid computer ID.")
                     })
                     .transpose()?;
+                let password_session = v["passwordSession"] == true;
+                ensure!(
+                    !password_session || device.is_some(),
+                    "Missing computer ID."
+                );
                 if let Some(c) = &next {
                     ensure!(
                         c.key.room() == key.room() && c.member.username == username,
@@ -218,7 +289,24 @@ impl Sharing {
                     let migration = c.member.device.is_none()
                         && device.is_some()
                         && v["previousTicket"] == c.member.ticket;
-                    ensure!(migration || (!c.removed && c.member.device==device && c.member.ticket==ticket),
+                    let same = !c.removed
+                        && c.member.device == device
+                        && c.member.ticket == ticket
+                        && c.password_session == password_session;
+                    let renew = c.needs_sign_in() && password_session;
+                    if renew {
+                        // Only the same account, unsealing the same room, may
+                        // reconnect. Do not send an older installation's edits
+                        // silently, even after a successful password reset.
+                        let pending = crate::net::uploads(db, &key.room())?.0;
+                        ensure!(
+                            !c.removed && (c.member.device == device || pending == 0)
+                                || (v["confirmReconnect"].as_str() == c.member.device.as_deref()
+                                    && v["confirmThrough"] == db.latest()?),
+                            "Review this folder’s local changes before reconnecting it."
+                        );
+                    }
+                    ensure!((migration && !password_session) || same || renew,
                         "This folder belongs to a previous installation. Open a new folder and review any private changes separately.");
                 } else if op == "publish" {
                     let p = db
@@ -229,6 +317,15 @@ impl Sharing {
                             && p.key.room() == key.room()
                             && v["through"] == db.latest()?,
                         "The paper changed. Confirm sharing again."
+                    );
+                    ensure!(
+                        p.git_review.as_deref() == v["gitReview"].as_str(),
+                        PROJECT_CHANGED
+                    );
+                    git = ProjectShare::confirmed(folder, v)?;
+                    ensure!(
+                        git.is_none() || v["reviewer"] != true,
+                        "Only editors can share Git history."
                     );
                 } else {
                     ensure!(
@@ -246,6 +343,7 @@ impl Sharing {
                         ticket,
                         device,
                     },
+                    password_session,
                     removed: false,
                     reviewer: v["reviewer"].as_bool().unwrap_or_else(|| self.reviewer()),
                     paused: next.as_ref().is_some_and(|c| c.paused),
@@ -276,11 +374,15 @@ impl Sharing {
         let result = (|| -> Result<()> {
             let tx = db.write_transaction()?;
             if op == "publish" && self.config.is_none() {
-                db.prepare_room(&next.as_ref().context("Missing new project.")?.key)?;
+                let key = &next.as_ref().context("Missing new project.")?.key;
+                db.prepare_room(key)?;
+                if let Some(plan) = git {
+                    plan.enqueue(db, &key.room())?;
+                }
                 db.delete(PREPARING)?;
             }
             match &next {
-                Some(c) => db.set(STATE, c)?,
+                Some(c) => c.save(db)?,
                 None => db.delete(STATE)?,
             }
             tx.commit()?;

@@ -70,11 +70,19 @@ def bundle(package, source, release, output):
    Press Ctrl+Enter to typeset. F10 opens the main menu.
    If the example needs TeX Live or a font, choose Help → TeX Live Setup.
 
-3. To collaborate, open Account and use your own one-use activation key.
-   Choose a username and give it to the person inviting you. In Projects,
-   accept the invitation into a new, empty folder.
+3. Open Account to sign in with your username and password. To register, use
+   your own one-time activation key. Store your recovery code privately.
+   Tell the person inviting you just your username. Accept the invitation in
+   Projects and choose an empty folder.
 
-4. Help → Check for Updates shows published versions for this Ubuntu release
+4. Git is optional. Share Project includes Git history for the live
+   branches, including deleted files. To add it later, use Share Git History.
+   Commit and Share sends staged changes through Coset. Push goes to a separate
+   Git remote. If another writer commits first, open Review Incoming for any
+   overlaps. Save Branch and Continue preserves the original state on the
+   named local Git branch. Working files stay in place.
+
+5. Help → Check for Updates shows published versions for this Ubuntu release
    and processor. Coset checks GitHub daily unless you turn that off in Settings.
    It asks before downloading, verifies the installer and opens it in Ubuntu.
 

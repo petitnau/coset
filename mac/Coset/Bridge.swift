@@ -141,6 +141,8 @@ final class Replica: SourcePositions {
 /// Long-lived stdin/stdout bridge to the per-folder Unix socket. Line parsing
 /// and blocking writes are off the UI thread, each in strict stream order.
 final class ServiceClient {
+    // Older helpers cannot bind the Share Project disclosure to the Git upload.
+    static let minimumDiskVersion = 15
     let root: URL
     private let queue = DispatchQueue(label: "studio.coset.send", qos: .userInitiated)
     private var process: Process?
@@ -218,7 +220,7 @@ final class ServiceClient {
             // still own this socket. Let it checkpoint and exit before the
             // new app replays any unsent edits. Never attach to a second
             // legacy helper if another app wins the race to open the folder.
-            if message.obj("status").int("diskVersion") < 13 {
+            if message.obj("status").int("diskVersion") < Self.minimumDiskVersion {
                 let repeated = retiringGeneration != nil
                 retiringGeneration = token
                 send(["op": "stop"])

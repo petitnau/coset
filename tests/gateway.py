@@ -5,6 +5,7 @@ Needs openssl, caddy and python3-websockets. No system trust changes.
 """
 import argparse
 import asyncio
+import base64
 import http.client
 import json
 import os
@@ -35,6 +36,46 @@ async def exercise(port, context, key):
     assert result["ok"] and result["result"]["projects"] == []
     assert result["result"]["deviceAccess"] == result["result"]["projectAccess"] == 1
     print("ok  TLS, HTTPS, WebSocket upgrade, private test account and single-use registration")
+
+    def encoded(data):
+        return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+    room, ticket = secrets.token_hex(32), secrets.token_urlsafe(32)
+    project = await request(dict(auth, op="create", room=room, ticket=ticket,
+                                 first=encoded(b"\x01" + secrets.token_bytes(128)),
+                                 sealed=secrets.token_urlsafe(80), name="Synthetic TLS test"))
+    assert project["ok"]
+
+    async def transfer(base="", body=None):
+        msg = dict(type="git-v1", room=room, member=dict(username="fixture", ticket=ticket),
+                   base=base, upload=body is not None)
+        async with websockets.connect(f"wss://127.0.0.1:{port}/sync", ssl=context,
+                                      open_timeout=10, close_timeout=2, max_size=32 * 1024**2,
+                                      compression=None) as conn:
+            await conn.send(json.dumps(msg))
+            reply = await asyncio.wait_for(conn.recv(), 12)
+            if body is not None:
+                assert json.loads(reply) == {"ready": True}
+                await conn.send(body)
+                reply = await asyncio.wait_for(conn.recv(), 35)
+            await asyncio.wait_for(conn.wait_closed(), 5)
+            assert conn.close_code == 1000, conn.close_code
+            return reply if isinstance(reply, bytes) else json.loads(reply)
+
+    # Opaque records through the actual proxy. Paired clients test the contents.
+    assert await transfer() == {"current": True}
+    packet = b"\x02" + secrets.token_bytes(24 * 1024**2 + 72)
+    tag = encoded(packet[1:33])
+    receipt = await transfer(body=packet)
+    assert receipt == {"ok": True, "tag": tag}
+    assert await transfer(body=packet) == receipt
+    assert await transfer() == packet
+    assert await transfer(tag) == {"current": True}
+    extra = b"\x02" + secrets.token_bytes(220)
+    assert await transfer(body=extra) == {"conflict": True, "head": tag}
+    assert await transfer(tag, extra) == {"ok": True, "tag": encoded(extra[1:33])}
+    assert await transfer(tag) == extra
+    print("ok  24 MiB Git transfer over TLS, clean close, duplicate receipt, conflicting and next commits")
 
 
 def run(folder, relay, caddy):

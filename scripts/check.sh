@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python3 -B scripts/typeset.py
+python3 -B tests/icons.py
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CFLAGS="${CFLAGS:--mmacosx-version-min=14.0}"
 cargo fmt --all -- --check
@@ -13,13 +14,15 @@ scripts/build.sh --tests
 tests/distribution.sh
 common=(-swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos14.0" -module-cache-path .build/modules
     -import-objc-header mac/Bridge.h -L .build/check-service/release -lcoset_core mac/Coset/Bridge.swift)
-wallet=(-D COSET_QA mac/Coset/{Account,AccountRecovery,RecoveryFile,Directory,Devices}.swift)
+wallet=(-D COSET_QA mac/Coset/{Account,AccountRecovery,RecoveryFile,Directory,Devices,PasswordAccount,PasswordSession}.swift)
 swiftc "${common[@]}" "${wallet[@]}" tests/DirectorySmoke.swift -o .build/DirectorySmoke
 swiftc "${common[@]}" "${wallet[@]}" tests/DeviceSmoke.swift -o .build/DeviceSmoke
+swiftc "${common[@]}" "${wallet[@]}" tests/PasswordSmoke.swift -o .build/PasswordSmoke
 swiftc "${common[@]}" "${wallet[@]}" tests/AccountRecoverySmoke.swift -o .build/AccountRecoverySmoke
 .build/AccountRecoverySmoke
 python3 -B tests/account_recovery.py
 python3 -B tests/devices.py
+python3 -B tests/passwords.py
 python3 -B tests/operations.py
 python3 -B tests/replicas.py
 python3 -B tests/history.py
@@ -27,6 +30,7 @@ python3 -B tests/external.py
 python3 -B tests/timeline.py
 python3 -B tests/checkout.py
 python3 -B tests/pull.py
+python3 -B tests/shared_git.py
 python3 -B tests/branches.py
 python3 -B tests/merges.py
 if command -v gpg >/dev/null && command -v gpgconf >/dev/null; then
@@ -57,7 +61,9 @@ swiftc "${common[@]}" mac/Coset/{VimConfiguration,VimText,TeXPairs,SourceEdit,Vi
 scripts/qa.sh --workspace
 scripts/qa.sh --workspace --git
 scripts/qa.sh --reading
+COSET_QA_PASSWORDS=1 scripts/qa.sh --integration
 COSET_QA_PROJECTS_ONLY=1 scripts/qa.sh --integration
+COSET_TEST_SHARED_GIT=1 scripts/qa.sh --integration
 scripts/qa.sh --integration
 python3 -B tests/updater.py
 python3 -B tests/linux_updater.py

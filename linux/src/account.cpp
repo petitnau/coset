@@ -1,6 +1,7 @@
 #include "account.h"
 #include "ui.h"
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
 #include <QDateTime>
@@ -10,6 +11,7 @@
 #include <QHeaderView>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPushButton>
 #include <QSysInfo>
 
@@ -177,12 +179,19 @@ void AccountSheet::dashboard() {
         page("Coset Account", "", {}, false);
         if (!library->warning().isEmpty())
             detail(library->warning());
+        if (!account["notice"].toString().isEmpty())
+            detail(account["notice"].toString());
         if (stage == "activating")
             detail("Finish activation for @" + account["pendingName"].toString() + ".");
         QList<QPushButton *> entry;
-        entry << button(ui["activation"].toString(), "activate", [this] { activate(); });
+        if (stage == "activating")
+            entry << button(ui["activation"].toString(), "activate", [this] { activate(); });
+        else {
+            entry << button("Sign In…", "signIn", [this] { password("login"); });
+            entry << button("Create Account…", "createAccount", [this] { password("create"); });
+        }
         if (ui["restore"].toBool())
-            entry << button(ui["restoreTitle"].toString(), "restore", [this] { challenge("restoreCheck"); });
+            entry << button("Use a Recovery File…", "restore", [this] { challenge("restoreCheck"); });
         options(entry);
         auto reload = button("Reload", "reloadAccount", [this] {
             send("local", {}, [this](QJsonObject result) { finish(result, false); });
@@ -198,6 +207,13 @@ void AccountSheet::dashboard() {
         button(ui["finishSetup"].toString(), "resumeDevice", [this] { challenge("resumeDevice"); });
         return;
     }
+    const bool usesPassword = account["passwordAccount"].toBool();
+    if (usesPassword && stage == "removed") {
+        detail("This computer was signed out. Local files and unsent edits stay here.");
+        button("Sign In Again…", "signIn", [this] { password("login"); });
+        button("Forget This Sign-In", "signOut", [this] { signOut(); });
+        return;
+    }
     if (stage == "removed") {
         detail(ui["removedDetail"].toString());
         button(ui["restoreTitle"].toString(), "restore", [this] { challenge("restoreCheck"); });
@@ -210,6 +226,22 @@ void AccountSheet::dashboard() {
         copy->setToolTip(ui["publicIDHelp"].toString());
         connect(copy, &QPushButton::clicked, this, [publicID] { QApplication::clipboard()->setText(publicID); });
     }
+    if (usesPassword) {
+        if (!account["notice"].toString().isEmpty())
+            detail(account["notice"].toString());
+        QList<QPushButton *> actions;
+        actions << button("Manage Computers…", "devices",
+                          [this] { send("devices", {}, [this](const QJsonObject &r) { devices(r); }); });
+        if (account["remembered"].toBool())
+            actions << button("Change Password…", "changePassword", [this] { password("change"); });
+        else if (account["notice"].toString().isEmpty())
+            detail("Signed in until you quit Coset. Use a remembered computer or your recovery code to "
+                   "change your password.");
+        actions << button("Sign Out…", "signOut", [this] { signOut(); });
+        options(actions);
+        return;
+    }
+    button("Sign In with a Password…", "signIn", [this] { password("login"); });
     body->addWidget(label("Recovery", true));
     detail(library->verified() ? "File and code checked."
                                : "Keep your recovery file and code in separate safe places.");
@@ -453,10 +485,19 @@ void AccountSheet::devices(const QJsonObject &result) {
         row->setData(0, Qt::UserRole, item);
         row->setToolTip(0, item["id"].toString().left(10));
     }
-    auto *remove = button("Remove Access…", "removeDevice", [this, table] {
-        if (auto item = table->currentItem())
-            challenge("removeDevice", {}, {}, item->data(0, Qt::UserRole).toJsonObject());
-    });
+    const bool usesPassword = account["passwordAccount"].toBool();
+    if (usesPassword && !account["remembered"].toBool())
+        return;
+    auto *remove =
+        button(usesPassword ? "Sign Out…" : "Remove Access…", "removeDevice", [this, table, usesPassword] {
+            if (auto item = table->currentItem()) {
+                auto target = item->data(0, Qt::UserRole).toJsonObject();
+                if (usesPassword)
+                    signOut(target["id"].toString(), target["name"].toString());
+                else
+                    challenge("removeDevice", {}, {}, target);
+            }
+        });
     remove->setEnabled(false);
     connect(table, &QTreeWidget::currentItemChanged, this, [=](QTreeWidgetItem *i) {
         const auto id = i ? i->data(0, Qt::UserRole).toJsonObject().value("id").toString() : QString();
@@ -466,8 +507,156 @@ void AccountSheet::devices(const QJsonObject &result) {
                                           {"removing", pending.value("id")}});
         remove->setEnabled(pending.isEmpty() && view.value("canRemove").toBool());
     });
+    if (usesPassword)
+        return;
     button("Add a Computer…", "addDevice", [this, account] {
         const auto ui = Features::call({{"feature", "accountUI"}, {"account", account}});
         QMessageBox::information(this, "Add a Computer", ui.value("addDetail").toString());
     });
+}
+
+void AccountSheet::password(const QString &action) {
+    const auto ui = Features::call({{"feature", "accountUI"}, {"passwordAction", action}});
+    const bool login = action == "login", change = action == "change";
+    if (!change && library->active() && !library->lost() && library->sharedPapersOpen()) {
+        problem("Close your shared papers before switching accounts.");
+        return;
+    }
+    page(ui["title"].toString(), login ? "Sign In" : "Continue", [this, action, change] {
+        auto value = [this](const QString &id) {
+            auto *edit = panel->findChild<QLineEdit *>(id);
+            return edit ? edit->text() : QString();
+        };
+        auto *remember = panel->findChild<QCheckBox *>("remember");
+        const QJsonObject fields{{"action", action},
+                                 {"name", change ? library->username() : value("username")},
+                                 {"password", value("password")},
+                                 {"confirm", value("confirmPassword")},
+                                 {"key", value("activationKey")},
+                                 {"code", value("recoveryCode")},
+                                 {"computer", value("computer")},
+                                 {"remember", remember && remember->isChecked()}};
+        send("password", fields, [this](QJsonObject result) {
+            if (result.contains("nonce"))
+                keepCode(result);
+            else
+                finish(result, false);
+        });
+    });
+    if (ui.value("replace").toBool())
+        detail("Your other computers will be signed out and you’ll get a new recovery code.");
+    if (login && library->active() && !library->identity().value("passwordAccount").toBool())
+        detail("Your original account stays on this computer.");
+    QLineEdit *user = nullptr;
+    if (!change) {
+        user = field("Username", "username");
+        user->setMaxLength(25);
+        if (library->identity().value("passwordAccount").toBool())
+            user->setText(library->username());
+    }
+    if (action == "create")
+        field("Activation key", "activationKey", true)->setMaxLength(128);
+    if (action == "reset")
+        field("Recovery code", "recoveryCode", true)->setPlaceholderText("32 characters");
+    auto *secret = field(ui.value("replace").toBool() ? "New password" : "Password", "password", true);
+    secret->setPlaceholderText(ui.value("passwordPrompt").toString());
+    if (!login) {
+        field("Confirm password", "confirmPassword", true);
+    } else {
+        button("Forgot password?", "forgotPassword", [this] { password("reset"); })->setFlat(true);
+        if (library->active() && !library->identity().value("passwordAccount").toBool())
+            button("Create Account…", "createAccount", [this] { password("create"); })->setFlat(true);
+    }
+    if (!change) {
+        auto *computer = field("Computer name", "computer");
+        computer->setMaxLength(48);
+        computer->setText(QSysInfo::machineHostName().left(48));
+        auto *remember = new QCheckBox("Remember me");
+        remember->setObjectName("remember");
+        remember->setChecked(library->warning().isEmpty());
+        body->addWidget(remember);
+    }
+    if (user && user->text().isEmpty())
+        user->setFocus();
+    else
+        secret->setFocus();
+}
+
+void AccountSheet::keepCode(QJsonObject plan) {
+    const auto nonce = plan["nonce"].toString();
+    page("Save your recovery code", plan["title"].toString(), [this, nonce] {
+        auto *saved = panel->findChild<QCheckBox *>("savedCode");
+        if (!saved || !saved->isChecked()) {
+            problem("Save the recovery code before continuing.");
+            return;
+        }
+        send("confirmPassword", {{"nonce", nonce}, {"saved", true}},
+             [this](QJsonObject user) { finish(user, false); });
+    });
+    detail("Keep this code in your password manager. It lets you reset your password if you lose access to "
+           "every signed-in computer.");
+    auto *code = new QLineEdit(plan["code"].toString());
+    code->setObjectName("newRecoveryCode");
+    code->setReadOnly(true);
+    code->setEchoMode(QLineEdit::Password);
+    code->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    code->setInputMethodHints(Qt::ImhHiddenText | Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
+    body->addWidget(code);
+    auto *actions = new QHBoxLayout;
+    auto *reveal = new QPushButton("Reveal");
+    auto *copy = new QPushButton("Copy Code");
+    for (auto *item : {reveal, copy}) {
+        item->setAutoDefault(false);
+        actions->addWidget(item);
+    }
+    actions->addStretch();
+    body->addLayout(actions);
+    connect(reveal, &QPushButton::clicked, code, [code, reveal] {
+        bool hidden = code->echoMode() == QLineEdit::Password;
+        code->setEchoMode(hidden ? QLineEdit::Normal : QLineEdit::Password);
+        reveal->setText(hidden ? "Hide" : "Reveal");
+    });
+    connect(copy, &QPushButton::clicked, code, [copy, code] {
+        auto *clipboard = QApplication::clipboard();
+        auto *data = new QMimeData;
+        data->setData("x-kde-passwordManagerHint", "secret");
+        data->setText(code->text());
+        clipboard->setMimeData(data);
+        copy->setText("Copied");
+        auto clear = [clipboard, own = QPointer<QMimeData>(data)] {
+            if (own && clipboard->mimeData() == own.data())
+                clipboard->clear();
+        };
+        QTimer::singleShot(60000, code, clear);
+        QObject::connect(code, &QObject::destroyed, clipboard, clear);
+    });
+    auto *saved = new QCheckBox("I’ve saved my recovery code");
+    saved->setObjectName("savedCode");
+    body->addWidget(saved);
+    auto *submit = buttons->findChild<QPushButton *>("accountNext");
+    submit->setEnabled(false);
+    connect(saved, &QCheckBox::toggled, submit, &QPushButton::setEnabled);
+}
+
+void AccountSheet::signOut(QString target, QString name) {
+    const bool here = target.isEmpty();
+    if (here && library->sharedPapersOpen()) {
+        problem("Close your shared papers before signing out.");
+        return;
+    }
+    QMessageBox confirm(QMessageBox::Question, "Sign Out",
+                        here ? "Sign out on this computer?" : "Sign out " + name + "?", QMessageBox::Cancel,
+                        this);
+    confirm.setTextFormat(Qt::PlainText);
+    confirm.setInformativeText(
+        "Sync will stop on that computer. Its local files and unsent edits will stay there.");
+    auto *yes = confirm.addButton("Sign Out", QMessageBox::DestructiveRole);
+    confirm.setDefaultButton(QMessageBox::Cancel);
+    confirm.exec();
+    if (confirm.clickedButton() != yes)
+        return;
+    if (here)
+        send("signOut", {}, [this](QJsonObject result) { finish(result, false); });
+    else
+        send("signOutComputer", {{"target", target}}, [this](const QJsonObject &r) { devices(r); });
 }

@@ -39,6 +39,7 @@ def inspect(db):
             "Expected a Coset relay backup with accounts")
     require(not db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger'").fetchone(),
             "Unexpected triggers in relay database")
+    password_tables(db, tables)
     # A new shared paper remains private to its owner until the complete
     # initial history has arrived. It can legitimately have zero records.
     waiting = "NOT EXISTS (SELECT 1 FROM initial_upload i WHERE i.room=p.room)" if "initial_upload" in tables else "1"
@@ -94,6 +95,31 @@ def publish(path, output):
 # Keep the deployed extension schemas for upgrades from older paper backups.
 EXTENSIONS = ("member_options", "review_rooms", "account_holds", "device_accounts",
               "devices", "device_operations", "device_grants", "device_approvals")
+PASSWORD_TABLES = ("password_setup", "password_accounts", "temporary_devices")
+
+
+def password_tables(db, tables):
+    # A v1 access export has no password records. Never interpret a partial
+    # export as a pre-password one or silently promote a temporary session.
+    present = set(PASSWORD_TABLES).intersection(tables)
+    if not present:
+        if "device_accounts" in tables:
+            require(not db.execute("""
+                SELECT 1 FROM device_accounts WHERE recovery_hash='!password/'||username LIMIT 1
+                """).fetchone(), "Missing password account data")
+        return ()
+    require(present == set(PASSWORD_TABLES), "Incomplete password account data")
+    require(db.execute("""
+        SELECT version,typeof(material),length(material)>0 FROM password_setup
+        """).fetchall() == [(1, "blob", 1)], "Missing password server setup")
+    require(not db.execute("""
+        SELECT 1 FROM device_accounts d LEFT JOIN password_accounts p USING(username)
+        WHERE (d.recovery_hash='!password/'||d.username) <> (p.username IS NOT NULL)
+        OR p.revision<1 OR length(p.credential)<>43 OR (p.username IS NOT NULL AND typeof(p.record)<>'blob') OR length(p.record)=0
+        OR length(p.wrapped)<>112 OR length(p.backup)<>112
+        OR length(p.recovery_hash)<>64 OR length(p.management_hash)<>64 LIMIT 1
+        """).fetchone(), "Invalid password account data")
+    return PASSWORD_TABLES
 
 
 def inspect_access(db):
@@ -102,10 +128,11 @@ def inspect_access(db):
     require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "Access integrity check failed")
     require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "Inconsistent access records")
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-    require(tables == {"coset_authority", "accounts", "projects", "members", *EXTENSIONS} and
+    passwords = password_tables(db, tables)
+    require(tables == {"coset_authority", "accounts", "projects", "members", *EXTENSIONS, *passwords} and
             not db.execute("SELECT 1 FROM sqlite_schema WHERE type IN ('trigger','view')").fetchone(),
             "Expected a separate access export")
-    require(db.execute("SELECT version FROM coset_authority").fetchall() == [(1,)],
+    require(db.execute("SELECT version FROM coset_authority").fetchall() == [(2 if passwords else 1,)],
             "Unsupported access export")
     require(not db.execute("SELECT 1 FROM device_approvals").fetchone(), "Unexpected setup permissions")
     require(not db.execute("""
@@ -124,11 +151,11 @@ def copy_access(source, target):
     try:
         ddl = dict(source.execute("SELECT name,sql FROM sqlite_schema WHERE type='table'"))
         require(set(EXTENSIONS) <= set(ddl), "Use a device-aware 1.0 relay for access exports")
+        passwords = password_tables(source, ddl)
         target.executescript("""
             PRAGMA foreign_keys=ON;
             PRAGMA trusted_schema=OFF;
             CREATE TABLE coset_authority(version INTEGER NOT NULL);
-            INSERT INTO coset_authority VALUES(1);
             CREATE TABLE accounts(username TEXT PRIMARY KEY,verifier TEXT NOT NULL,
                 public_key TEXT NOT NULL,created INTEGER NOT NULL);
             CREATE TABLE projects(room TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES accounts(username));
@@ -142,10 +169,11 @@ def copy_access(source, target):
             target.executemany(f"INSERT INTO {table} VALUES(" + ",".join("?" for _ in rows.description) + ")", rows)
 
         with target:
+            target.execute("INSERT INTO coset_authority VALUES(?)", (2 if passwords else 1,))
             copy("accounts", "SELECT username,verifier,public_key,created FROM accounts")
             copy("projects", "SELECT room,owner FROM projects")
             copy("members", "SELECT room,username,sealed,access_hash FROM members WHERE access_hash IS NOT NULL")
-            for table in EXTENSIONS:
+            for table in (*EXTENSIONS, *passwords):
                 target.execute(ddl[table])
                 if table == "member_options":
                     copy(table, """SELECT o.* FROM member_options o JOIN members m USING(room,username)
@@ -269,6 +297,19 @@ def reconcile_devices(db, args):
         require(set(tables) <= set(schemas), "Current device authorization records are required")
         require(not auth.execute("PRAGMA foreign_key_check").fetchone(), "Inconsistent device records")
         old_tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        passwords = password_tables(auth, schemas)
+        if password_tables(db, old_tables):
+            require(passwords, "Current password account records are required")
+            setup = "SELECT material FROM password_setup WHERE version=1"
+            require(db.execute(setup).fetchone() == auth.execute(setup).fetchone(),
+                    "Password server setup does not match the archive")
+            # A password change or recovery rotates both the OPAQUE record
+            # and the code. Equal revisions must describe the same change.
+            for old in db.execute("SELECT * FROM password_accounts"):
+                current = auth.execute("SELECT * FROM password_accounts WHERE username=?", old[:1]).fetchone()
+                require(current and (current == old or (current[1] > old[1] and current[-1] == old[-1])),
+                        "Password authorization is older than or inconsistent with the archive")
+        tables.extend(passwords)
         accounts = {r[0]: r for r in auth.execute("SELECT username,verifier,public_key,created FROM accounts")}
         archived = dict(db.execute("SELECT username,public_key FROM accounts"))
         require(all(name in accounts and accounts[name][2] == key for name, key in archived.items()),

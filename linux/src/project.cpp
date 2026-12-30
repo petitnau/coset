@@ -455,9 +455,13 @@ bool Project::saved() const {
 
 QJsonObject Project::saveStatus() const {
     const auto sync = access();
-    const QJsonObject facts{{"mode", sync["mode"]},       {"paused", sync["paused"]},
-                            {"online", sync["online"]},   {"pending", sync["pending"]},
-                            {"removed", sync["removed"]}, {"synced", sync["synced"]},
+    const QJsonObject facts{{"mode", sync["mode"]},
+                            {"paused", sync["paused"]},
+                            {"online", sync["online"]},
+                            {"pending", sync["pending"]},
+                            {"removed", sync["removed"]},
+                            {"synced", sync["synced"]},
+                            {"signInRequired", sync["signInRequired"]},
                             {"links", sync["links"]}};
     const QJsonObject input{
         {"feature", "sessionStatus"},

@@ -33,6 +33,7 @@ struct AccountRecoverySmoke {
             let output: JSON
             switch CommandLine.arguments[1] {
             case "create": output = try await provision(input)
+            case "password": output = try await signIn(input)
             case "restore": output = try await restore(input)
             case "offline":
                 let candidate = try recovered(input)
@@ -242,6 +243,23 @@ struct AccountRecoverySmoke {
         account.pendingKey = key
         return try await DirectoryClient(DirectoryClient(account).register())
     }
+    // Only the isolated interop runner uses these synthetic credentials.
+    static func signIn(_ input: JSON) async throws -> JSON {
+        let create = !input.str("key").isEmpty
+        let form = PasswordForm(action: create ? .create : .login, name: input.str("name"),
+                                password: input.str("password"), confirm: input.str("password"),
+                                activation: input.str("key"), computer: "Mac")
+        let pending = try await PasswordAccount.prepare(form)
+        let user = try await PasswordAccount.confirm(pending)
+        let api = DirectoryClient(user)
+        let room: String
+        if create { (room, _) = try await api.create("Interoperability", text: "One shared page.") }
+        else { room = input.str("room") }
+        var result: JSON = ["publicID": try user.publicID, "packet": try await api.access(room).request]
+        result["code"] = pending.code?.formatted
+        return result
+    }
+
     static func provision(_ input: JSON) async throws -> JSON {
         let owner = try await register("ada", input.str("first"))
         let peer = try await register("noether", input.str("second"))

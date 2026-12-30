@@ -24,11 +24,15 @@ private func deviceKey(_ material: Data, _ context: String) -> String {
 /// connection. Neither the login token nor any ticket opens another room.
 struct DeviceCredential: Codable, Equatable, CustomDebugStringConvertible {
     private let secret: Data
-    fileprivate let kitID: String
+    fileprivate let kitID: String?
+    private let passwordVersion: Int?
     let first: Bool
     var debugDescription: String { "<private computer credential>" }
-    var valid: Bool { secret.count == 32 && kitID.count == 64 }
-    fileprivate init(kitID: String, first: Bool) {
+    var passwordAccount: Bool { passwordVersion == 1 && kitID == nil && !first }
+    var valid: Bool { secret.count == 32 && (passwordAccount || (passwordVersion == nil && kitID?.count == 64)) }
+    static func forPassword() -> DeviceCredential { DeviceCredential(kitID: nil, first: false) }
+    fileprivate init(kitID: String?, first: Bool) {
+        self.passwordVersion = kitID == nil ? 1 : nil
         self.secret = randomKey()
         self.kitID = kitID
         self.first = first
@@ -111,11 +115,11 @@ struct DeviceEnrollment: Codable, Equatable {
 /// This object is deliberately not Codable and is never placed in the vault.
 struct DeviceKit: CustomDebugStringConvertible {
     #if os(Windows)
-    private static let platform = "Windows"
+    static let platform = "Windows"
     #elseif os(Linux)
-    private static let platform = "Linux"
+    static let platform = "Linux"
     #else
-    private static let platform = "macOS"
+    static let platform = "macOS"
     #endif
     let account: Account
     private let authority: String

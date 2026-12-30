@@ -15,6 +15,7 @@
 #include <QPushButton>
 #include <QSplitter>
 #include <QSyntaxHighlighter>
+#include <QTabWidget>
 #include <QUuid>
 
 using namespace CosetUi;
@@ -80,6 +81,16 @@ GitPanel::GitPanel(Window *window)
     issue->hide();
     issue->setObjectName("gitIssue");
     column->addWidget(issue);
+    share = new QPushButton;
+    share->setObjectName("gitSharing");
+    share->hide();
+    column->addWidget(share);
+    syncNote = label("");
+    syncNote->setWordWrap(true);
+    syncNote->setTextFormat(Qt::PlainText);
+    syncNote->setObjectName("gitSyncStatus");
+    syncNote->hide();
+    column->addWidget(syncNote);
     init = new QPushButton("Initialize Repository…");
     init->setObjectName("gitInit");
     column->addWidget(init);
@@ -188,6 +199,7 @@ GitPanel::GitPanel(Window *window)
             menu.exec(files->viewport()->mapToGlobal(p));
     });
     connect(save, &QPushButton::clicked, this, &GitPanel::commit);
+    connect(share, &QPushButton::clicked, this, &GitPanel::reviewSharing);
     connect(message, &QPlainTextEdit::textChanged, this, &GitPanel::buttons);
     connect(add, &QToolButton::clicked, this, &GitPanel::addRemote);
     connect(fetch, &QPushButton::clicked, this,
@@ -204,9 +216,20 @@ GitPanel::GitPanel(Window *window)
             refresh();
     });
     connect(&w->project, &Project::changed, this, &GitPanel::schedule);
-    connect(&w->project, &Project::stateChanged, this, &GitPanel::buttons);
+    connect(&w->project, &Project::stateChanged, this, [this] {
+        const auto next = w->project.serviceStatus().value("sharedGit").toObject();
+        const auto changed = next["revision"] != sharedState["revision"] || next["tag"] != sharedState["tag"];
+        if (next["error"] != sharedState["error"] && !next["error"].toString().isEmpty() &&
+            w->currentPanel() != "git")
+            w->feedback(next["error"].toString());
+        sharedState = next;
+        if (changed)
+            schedule();
+        buttons();
+    });
     connect(&w->project, &Project::branchChanging, this, [this] {
         data = {};
+        restoredDraft.clear();
         message->clear();
         timer.stop();
     });
@@ -263,6 +286,10 @@ QJsonObject GitPanel::actions(QJsonObject fields) const {
     fields["saved"] = w->project.saved();
     fields["outside"] = !w->project.outsideSaves().isEmpty();
     fields["blocked"] = data.value("blocked");
+    fields["localHead"] = data.value("head");
+    fields["indexReview"] = data.value("indexReview");
+    fields["sharedGit"] = w->project.serviceStatus().value("sharedGit");
+    fields["reviewer"] = w->project.reviewer();
     return Features::call(fields);
 }
 void GitPanel::buttons() {
@@ -283,6 +310,13 @@ void GitPanel::buttons() {
                                   {"message", message->toPlainText()},
                                   {"staged", staged}});
     const auto index = repo && allowed.value("index").toBool();
+    share->setText(allowed["title"].toString());
+    share->setVisible(!share->text().isEmpty() && !data.value("nested").toBool());
+    share->setEnabled(!blocked() && data.value("installed").toBool());
+    syncNote->setText(allowed["activity"].toString());
+    syncNote->setVisible(!syncNote->text().isEmpty());
+    save->setText(allowed["commitTitle"].toString() + "…");
+    save->setAccessibleDescription(allowed["help"].toString());
     stageFile->setEnabled(index && area == "working" && w->project.saved());
     unstageFile->setEnabled(index && area == "staged");
     save->setEnabled(repo && allowed.value("commit").toBool());
@@ -303,7 +337,8 @@ void GitPanel::render() {
     const bool repo = data.value("repository").toBool(), any = !data.isEmpty();
     const bool empty = any && !repo && !data.value("nested").toBool();
     const bool installed = data.value("installed").toBool();
-    init->setVisible(empty && installed);
+    init->setVisible(empty && installed && !sharedState["available"].toBool() &&
+                     !sharedState["enabled"].toBool());
 #ifdef Q_OS_WIN
     getGit->setVisible(empty && !installed);
 #endif
@@ -343,7 +378,7 @@ void GitPanel::render() {
 #endif
         else if (!w->project.draft().isEmpty())
             text = "Switch to main to initialize Git.";
-        else
+        else if (!sharedState["available"].toBool() && !sharedState["enabled"].toBool())
             text = "No Git repository";
     }
     summary->setVisible(!text.isEmpty());
@@ -378,6 +413,16 @@ void GitPanel::render() {
              {"conflict", "Conflicts"}, {"staged", "Staged"}, {"working", "Changes"}})
         group(p.first, p.second, data.value("changes").toArray());
     group("commit", "Commits", data.value("history").toArray());
+    if (sharedState["draft"].isObject()) {
+        const auto key = sharedState["tag"].toString() + data.value("indexReview").toString();
+        if (key != restoredDraft && message->toPlainText().isEmpty()) {
+            const auto draft = actions({{"op", "savedMessage"}})["message"].toString();
+            if (!draft.isEmpty()) {
+                restoredDraft = key;
+                message->setPlainText(draft);
+            }
+        }
+    }
     buttons();
     emit updated();
 }
@@ -435,6 +480,7 @@ void GitPanel::execute(QString op, QJsonObject options, Features::Reply callback
             report(hold);
             return;
         }
+        options["shared"] = w->project.serviceStatus().value("sharedGit").toObject()["enabled"];
     }
     timer.stop();
     running = true;
@@ -460,6 +506,10 @@ void GitPanel::execute(QString op, QJsonObject options, Features::Reply callback
                 schedule();
                 return;
             }
+            if (op == "commit" && answer.contains("request")) {
+                sharedRequest(answer["request"].toObject(), true);
+                return;
+            }
             if (answer.contains("error")) {
                 report(answer["error"].toString());
                 if (op == "inspect") {
@@ -479,6 +529,13 @@ void GitPanel::execute(QString op, QJsonObject options, Features::Reply callback
                 if (op == "fetch")
                     w->feedback("Fetch complete");
                 render();
+                if (op == "index" && sharedState["following"].toBool()) {
+                    bool staged = false;
+                    for (const auto &row : data.value("changes").toArray())
+                        staged |= row.toObject()["area"] == "staged";
+                    if (!staged)
+                        sharedRequest({{"op", "retryGit"}});
+                }
             }
             buttons();
             emit finished(op);
@@ -545,10 +602,148 @@ void GitPanel::inspectDiff() {
                 d->open();
             });
 }
+void GitPanel::sharedRequest(QJsonObject request, bool commit) {
+    if (blocked())
+        return;
+    running = true;
+    buttons();
+    report({});
+    w->project.request(request, this, [this, commit](const QJsonObject &reply) {
+        running = false;
+        if (reply.contains("error"))
+            report(reply["error"].toString());
+        else if (commit)
+            message->clear();
+        else if (!reply["backup"].toString().isEmpty())
+            w->feedback("Saved " + reply["backup"].toString());
+        buttons();
+        emit finished(commit ? "commit" : "sharedGit");
+        schedule();
+    });
+}
+
+void GitPanel::reviewIncoming(const QJsonObject &plan) {
+    if (plan["token"].toString().isEmpty())
+        return;
+    const auto model = actions({{"op", "reviewIncoming"}, {"plan", plan}});
+    auto *dialog = new QDialog(w);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName("incomingGit");
+    dialog->setWindowTitle(model["title"].toString());
+    dialog->resize(fittedSize(dialog, {780, 560}));
+    auto *column = new QVBoxLayout(dialog);
+    auto line = [column](const QString &text) {
+        auto *item = new QLabel;
+        item->setTextFormat(Qt::PlainText);
+        item->setText(text);
+        item->setWordWrap(true);
+        item->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+        column->addWidget(item);
+        return item;
+    };
+    for (const auto &row : model["commits"].toArray())
+        line(row.toString());
+    const auto pages = model["tabs"].toArray();
+    if (pages.size() == 1) {
+        column->addWidget(patch(pages.first().toObject()["patch"].toString()), 1);
+    } else {
+        auto *tabs = new QTabWidget;
+        for (const auto &page : pages) {
+            const auto row = page.toObject();
+            tabs->addTab(patch(row["patch"].toString()), row["title"].toString());
+        }
+        column->addWidget(tabs, 1);
+    }
+    line(model["detail"].toString());
+    auto *warning = line("Git updated. Reopen the comparison to see the latest commit.");
+    auto *box = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    auto *accept = box->addButton(model["accept"].toString(), QDialogButtonBox::AcceptRole);
+    accept->setObjectName("confirmGitUpdate");
+    box->button(QDialogButtonBox::Cancel)->setDefault(true);
+    column->addWidget(box);
+    const auto tag = plan["tag"];
+    const auto room = w->project.access().value("room");
+    const auto draft = w->project.draft();
+    auto valid = [this, tag, room, draft] {
+        const auto next = w->project.serviceStatus().value("sharedGit").toObject();
+        return next["review"].toBool() && next["tag"] == tag && draft == w->project.draft() &&
+               room == w->project.access().value("room");
+    };
+    auto check = [warning, accept, valid] {
+        const auto current = valid();
+        accept->setEnabled(current);
+        warning->setVisible(!current);
+    };
+    connect(&w->project, &Project::stateChanged, dialog, check);
+    check();
+    connect(box, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(box, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+    connect(dialog, &QDialog::accepted, this, [this, valid, command = model["command"].toObject()] {
+        if (valid())
+            sharedRequest(command);
+    });
+    dialog->open();
+}
+
+void GitPanel::reviewSharing() {
+    if (blocked())
+        return;
+    const auto action = actions().value("action").toString();
+    if (action == "retryGit") {
+        sharedRequest({{"op", action}});
+        return;
+    }
+    const auto draft = w->project.draft();
+    const auto room = w->project.access().value("room");
+    const auto follow = action == "followGit";
+    auto ask = [this, draft, room, follow, action](const QJsonObject &plan) {
+        running = false;
+        buttons();
+        if (plan.contains("error")) {
+            report(plan["error"].toString());
+            return;
+        }
+        if (draft != w->project.draft() || room != w->project.access().value("room"))
+            return;
+        if (plan["retry"].toBool())
+            return;
+        if (action == "previewGitUpdate" || plan.contains("shared")) {
+            reviewIncoming(plan);
+            return;
+        }
+        QMessageBox dialog(QMessageBox::Question, follow ? "Get Shared Git History" : "Share Git History", {},
+                           QMessageBox::Cancel, w);
+        dialog.setTextFormat(Qt::PlainText);
+        dialog.setText(actions({{"op", "confirmSharing"}, {"plan", plan}, {"follow", follow}})
+                           .value("message")
+                           .toString());
+        auto confirm = dialog.addButton(follow ? "Get History" : "Share History", QMessageBox::AcceptRole);
+        dialog.exec();
+        if (dialog.clickedButton() != confirm || draft != w->project.draft() ||
+            room != w->project.access().value("room"))
+            return;
+        if (follow)
+            sharedRequest({{"op", "followGit"}});
+        else
+            sharedRequest({{"op", "shareGit"}, {"token", plan["token"]}});
+    };
+    if (follow)
+        ask({});
+    else if (action == "previewGitShare" || action == "previewGitUpdate") {
+        running = true;
+        buttons();
+        w->project.request({{"op", action}}, this, ask);
+    }
+}
+
 void GitPanel::commit() {
     if (!save->isEnabled())
         return;
-    const auto token = data.value("token");
+    // A peer may keep typing throughout this dialog. A refresh invalidates
+    // the inspection token even when the reviewed index is identical.
+    const auto reviewed = data;
+    const auto draft = w->project.draft();
+    const auto room = w->project.access().value("room");
     QDialog d(w);
     d.setWindowTitle("Commit Staged Changes");
     d.resize(520, 360);
@@ -573,14 +768,19 @@ void GitPanel::commit() {
     text->setAccessibleName("Commit message");
     layout->addWidget(text, 1);
     auto box = new QDialogButtonBox(QDialogButtonBox::Cancel);
-    box->addButton("Commit", QDialogButtonBox::AcceptRole)->setObjectName("confirmCommit");
+    const auto shared = sharedState["enabled"].toBool();
+    box->addButton(shared ? "Commit and Share" : "Commit", QDialogButtonBox::AcceptRole)
+        ->setObjectName("confirmCommit");
     layout->addWidget(box);
     connect(box, &QDialogButtonBox::rejected, &d, &QDialog::reject);
     connect(box, &QDialogButtonBox::accepted, &d, &QDialog::accept);
     if (d.exec() != QDialog::Accepted)
         return;
     message->setPlainText(text->toPlainText());
-    if (token != data.value("token")) {
+    if (draft != w->project.draft() || room != w->project.access().value("room") ||
+        shared != sharedState["enabled"].toBool() || reviewed.value("branch") != data.value("branch") ||
+        reviewed.value("head") != data.value("head") ||
+        reviewed.value("indexReview") != data.value("indexReview")) {
         report("The staged content changed. Review it again.");
         return;
     }
@@ -771,7 +971,9 @@ void GitPanel::preview(bool pushing, QJsonObject fields, QJsonObject result) {
                 detail = "No matching tracking branch. Showing the local commit history.";
             else if (count == 0)
                 detail = "No outgoing commits.";
-        } else
+        } else if (sharedState["enabled"].toBool())
+            detail = actions().value("pullInfo").toString();
+        else
             detail = w->project.access().value("mode") == "project"
                          ? "Fast-forward the local checkout and share the new contents with everyone on this "
                            "live branch."

@@ -68,7 +68,9 @@ To install the resulting package, run
 
 Launch Coset from Applications. Choose Example Paper for a local project.
 Press Ctrl+Enter to typeset. F10 opens the main menu.
-To collaborate, use a one-use activation key in Account and choose your username.
+For collaboration, sign in under Account. To register, use a one-time
+activation key, choose a username and password and save your recovery code.
+Share Project includes linked Git history, including deleted files.
 
 The container builds on Ubuntu 24.04 for library compatibility and uses the
 TeX Live 2025 helper for Ubuntu 26.04. Keep CosetTypeset-source.zip beside

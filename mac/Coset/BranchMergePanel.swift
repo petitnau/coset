@@ -234,7 +234,7 @@ struct BranchMergePanel: View {
     @ViewBuilder private var gitToggle: some View {
         if review.git.available {
             VStack(alignment: .leading, spacing: 2) {
-                Toggle(MergeUI.gitTitle(fastForward: review.git.fastForward),
+                Toggle(MergeUI.gitTitle(fastForward: review.git.fastForward, shared: p.sharedGit.enabled),
                     isOn: Binding(get: { review.includeGit }, set: { review.localGit($0) }))
                     .toggleStyle(.checkbox).disabled(review.busy)
                 let detail = review.git.fastForward

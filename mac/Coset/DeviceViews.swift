@@ -62,6 +62,8 @@ struct AccountAccessSection: View {
 struct DevicesSheet: View {
     @ObservedObject var library: ProjectLibrary
     @State private var adding = false
+    @State private var signingOut: AccountDevice?
+    private var password: Bool { library.account?.passwordAccount == true }
     private var current: String? { library.account?.device?.id }
     private var ordered: [AccountDevice] {
         AccountUI.ordered(library.computers, current: current)
@@ -121,7 +123,7 @@ struct DevicesSheet: View {
             }
             Divider()
             HStack {
-                if !library.accessRemoved {
+                if !library.accessRemoved && !password {
                     Button("Add Computer…") { adding = true }
                         .popover(isPresented: $adding) {
                             VStack(alignment: .leading, spacing: 9) {
@@ -135,12 +137,21 @@ struct DevicesSheet: View {
                 Button("Done") { library.sheet = .account }.keyboardShortcut(.cancelAction)
             }
         }
-        .frame(width: 456).padding(22)
+        .frame(width: 456).padding(22).interactiveDismissDisabled(library.busy)
+        .alert("Sign out \(signingOut?.name ?? "this computer")?",
+               isPresented: Binding(get: { signingOut != nil }, set: { if !$0 { signingOut = nil } }),
+               presenting: signingOut) { item in
+            Button("Cancel", role: .cancel) {}
+            Button("Sign Out", role: .destructive) { Task { await library.signOutComputer(item) } }
+        } message: { _ in
+            Text("Sync will stop on that computer. Its local files and unsent edits will stay there.")
+        }
         .task { await library.loadDevices() }
     }
 
     private func confirm(_ item: AccountDevice) {
         guard AccountUI.canRemove(item.id, current: current, pending: library.pendingRemoval?.target.id) else { return }
+        if password { signingOut = item; return }
         library.deviceToRemove = item
         library.sheet = .recovery(.removeDevice)
     }
@@ -161,10 +172,10 @@ struct DevicesSheet: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 2)
-            if !local {
-                Button("Remove…") { confirm(item) }
-                    .disabled(library.pendingRemoval != nil || library.checkingDevices)
-                    .accessibilityLabel("Remove \(item.name)")
+            if !local && (!password || PasswordSession.remembered) {
+                Button(password ? "Sign Out…" : "Remove…") { confirm(item) }
+                    .disabled(library.pendingRemoval != nil || library.checkingDevices || library.busy)
+                    .accessibilityLabel((password ? "Sign out " : "Remove ") + item.name)
             }
         }
         .frame(height: 80).padding(.horizontal, 12)

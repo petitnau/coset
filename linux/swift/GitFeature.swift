@@ -20,6 +20,7 @@ extension GitState {
         }
         return [
             "repository": repository, "nested": nested, "branch": branch, "head": head,
+            "indexReview": Data(indexIdentity.utf8).cosetHash,
             "tracking": tracking, "ahead": ahead, "behind": behind, "author": author, "email": identity,
             "changes": files, "history": history.map(\.wire), "remotes": addresses,
             "preferred": preferredRemote?.name ?? "", "trackingBranches": trackingBranches,
@@ -111,6 +112,9 @@ final class GitFeature {
                 (name + email).rangeOfCharacter(from: .controlCharacters) == nil
             else {
                 throw CosetError("Enter the name and email for this commit.")
+            }
+            if v.flag("shared") {
+                return ["request": base.sharedCommit(message: v.str("message"), author: name, email: email)]
             }
             try runner.commit(v.str("message"), against: base, identity: (name, email))
         case "addRemote":

@@ -6,8 +6,7 @@
   <key>CFBundleExecutable</key><string>Coset</string>
   <key>CFBundleIdentifier</key><string>studio.coset.editor</string>
   <key>CFBundleShortVersionString</key><string>1.0.0</string>
-  <key>CFBundleVersion</key><string>14</string>
-  <key>CosetCandidate</key><string>RC3</string>
+  <key>CFBundleVersion</key><string>16</string>
   <key>SUFeedURL</key><string>https://github.com/petitnau/coset/releases/latest/download/appcast.xml</string>
   <key>SUPublicEDKey</key><string>RRHkoG86HfIW5oxSuQD6EWTeYXOYysVYag8XZKuXfcs=</string>
   <key>SURequireSignedFeed</key><true/>

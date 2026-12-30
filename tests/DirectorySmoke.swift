@@ -97,7 +97,21 @@ struct DirectorySmoke {
         }
         let out: JSON = ["a": owner.request, "b": guest.request, "c": late.request]
         FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: out) + Data([10]))
-        guard readLine() == "remove" else { return }
+        let action = readLine()
+        if action == "publish", let line = readLine() {
+            let seed = try parseJSON(Data(line.utf8))
+            let (_, packet) = try await a.publish(seed)
+            try check(packet.str("gitReview") == seed.str("gitReview"), "Lost local Git review")
+            FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: packet) + Data([10]))
+            guard readLine() == "invite" else { return }
+            let shared = seed.str("room")
+            _ = try await a.invite("bruno", to: shared)
+            _ = try await b.respond(shared, accept: true)
+            let access = try await b.access(shared)
+            FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: access.request) + Data([10]))
+            return
+        }
+        guard action == "remove" else { return }
         _ = try await a.remove("celine", from: room)
         try await denied { try await c.access(room) }
         try check(try await c.request("list").array("projects").isEmpty, "Removed project still listed")

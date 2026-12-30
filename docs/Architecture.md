@@ -4,10 +4,12 @@ Coset opens to Projects. Each open paper has its own working folder. A single se
 
 ## Activation and project access
 
-[Device access](Devices.md) adds an optional enrollment per OS login. The account seed continues to open encrypted projects. A separately generated secret authorizes each enrolled computer and its folder grants. Legacy grants stop working when the operator-approved migration commits. A server or app update alone leaves legacy behavior in place.
+New [password accounts](PasswordAccounts.md) use an independent grant on each computer. The account seed is encrypted locally and recovered during sign-in. Saving that sign-in uses the operating system’s secure storage and is optional.
+
+For earlier accounts, [device access](Devices.md) adds an optional enrollment per OS login. The account seed continues to open encrypted projects. A separately generated secret authorizes each enrolled computer and its folder grants. Legacy grants stop working when the operator-approved migration commits. A server or app update alone leaves legacy behavior in place.
 
 - The server operator generates a random 150-bit activation key locally. Only its hash is stored in the activation table. New codes expire after seven days by default. The operator can choose 1–720 hours. The client generates a private account seed before sending a registration request. In one SQLite transaction the server deletes the key and creates the account. Failure rolls back both operations. Duplicate usernames and invalid input leave the key usable.
-- The shared [account model](../mac/Coset/Account.swift) derives separate account, key agreement and per-project credentials. The OS stores the account using Keychain on Mac, [Secret Service](../linux/native/secret.c) on Linux and [Data Protection](../windows/native/CosetPlatform.cpp) on Windows. An interrupted signup can confirm the account using its independent authentication credential. The server keeps no redeemed key record.
+- The shared [account model](../mac/Coset/Account.swift) derives separate account, key agreement and per-project credentials. For remembered sign-ins, the OS stores the account using Keychain on Mac, [Secret Service](../linux/native/secret.c) on Linux and [Data Protection](../windows/native/CosetPlatform.cpp) on Windows. An interrupted signup can confirm the account using its independent authentication credential. The server keeps no redeemed key record.
 - [Project creation](../engine/src/records.rs) prepares a random project key and encrypts the first Automerge change locally. A transaction commits the name, owner, initial membership and ciphertext together. The first open on each computer materializes that same draft.
 - The [directory client](../mac/Coset/Directory.swift) looks up a registered recipient by exact username. It encrypts the project key for that person using authenticated [HPKE](https://www.rfc-editor.org/rfc/rfc9180.html) through [CryptoKit](https://developer.apple.com/documentation/cryptokit/hpke) on Mac and [Swift Crypto](https://github.com/apple/swift-crypto) on Linux and Windows. The encryption context includes project, owner and recipient. Username-only invitations trust the directory’s key association. For an independent check, copy the public ID from Account through a trusted channel and paste it into People. The app compares the included SHA-256 fingerprint with the exact key used to seal that invitation before sharing anything. The ID is stable across recovery and enrollment. It contains no account secret. The check is per invitation. Ownership changes, later username lookups and project titles still depend on the directory.
 - Pending invitations show up in the recipient’s account. The server withholds the encrypted key and sync access until acceptance. The folder process receives only a project-specific credential and the project key. The server verifies membership when connecting and transferring records, and identifies the writer in forwarded cursor messages.
@@ -54,7 +56,7 @@ The edit must use the latest `result.seq` and UTF-16 offsets. On a stale sequenc
 
 The default Mac state directory is `~/Library/Application Support/Coset`. The [Linux editor](../linux/README.md) keeps the folder service state in `~/.local/share/coset`. Windows uses `%LOCALAPPDATA%\Coset`. Treat this directory as sensitive. It contains project history, recovery copies and per-project credentials. Use `coset status`, `pause`, `resume`, `flush` and `stop` with the folder path. When the last client leaves, an automatically started helper closes its network session, checkpoints and exits after a short grace period. A manually started foreground agent stays up until stopped. The release app asks older helpers with private monitor entries to retire the former background option without closing active editors. Nightly leaves unrelated release helpers alone.
 
-## Project lifecycle in 1.0
+## Project lifecycle
 
 The [project guide](Projects.md) describes the user-visible rules. A new local project has working files and an independent SQLite journal. Moving a folder on the same volume can migrate its private directory after the helper verifies the filesystem identity and obtains the writer lock. The old path stays pinned until the exclusive rename commits. Opening the new location can finish a pending migration. A copy needs its own journal.
 
@@ -62,7 +64,7 @@ A directory with `projectAccess` enabled accepts publication from local history.
 
 Reviewers use authenticated packet types 4 and 5 for proposals and comments on the original and alternate branches. The server checks membership and role before storage. Editors inspect the underlying Automerge operations at their causal version before applying reviewer packets. The client skips a rejected review after recording its sequence privately. A reviewer’s acceptance locks that room to clients that understand reviewer records. Ordinary 0.9 collaborations can continue independently.
 
-## Live branches in 0.5
+## Live branches
 
 The [folder service](../sync/src/agent.rs) owns the active branch for one working folder. All project members can open all branches. A branch is identified by its immutable random ID. The original draft has ID `""` and the display name `main`, regardless of its local Git branch name. A branch switch starts in a local client. Receiving a record from another Mac never triggers a checkout.
 
@@ -97,7 +99,25 @@ While blocked, incoming project records still reach the local journal. The edito
 
 The Git panel runs explicit operations at the project root. For a chapter within a larger repository, use the repository's own tools to avoid committing a parent index from the chapter. Pull, reset, merge or a single-file checkout on the same branch can change the shared draft. For an isolated experiment use a separate working tree outside the shared folder. See the [two-writer branch test](../tests/checkout.py).
 
-### Git review and remotes in 1.0
+### Shared Git history
+
+The [folder writer](../sync/src/shared_git/mod.rs) keeps a Git cursor per project in the private replica. Before the first share, [the publication check](../sync/src/shared_git/project.rs) takes the tips of the Git branches linked to the local drafts, counts the union of reachable commits and checks the compressed transfer limits on a worker. The [same model](../desktop/ui/ProjectAccessUI.swift) supplies all three dialogs with a single warning about deleted files. A repository enclosing the project stays private. A missing linked branch or an unreadable or oversized history blocks confirmation.
+
+The local review token binds the account, folder, active draft, enclosing repository flag and exact branch mappings and commit IDs. It covers the empty list too. The writer checks it before reserving a room and again before attachment. The [directory client](../mac/Coset/Directory.swift) carries it locally, outside the server request. The transaction that starts the room also queues the reviewed tips. This lets a restart resume publication without selecting newer commits.
+
+Opening or reconnecting a folder never publishes local commits. Earlier clients that omit the token continue to share the paper alone. For an existing shared project, **Share Git History** binds the room, last accepted record and selected live branch IDs, names and commit IDs. Git history can contain deleted or ignored files outside the live file policy. Collaborators receive the listed branches and their ancestors. No Git transport URL, configuration, hooks, reflogs or working index is copied by Coset.
+
+The [relay](../sync/src/relay/git.rs) announces an opaque Git head to clients that opt into the protocol. A second authenticated socket reads or appends one encrypted record. The relay rechecks membership and the editor role before committing an upload. Each row extends the previous tag in a transaction and counts toward the shared project byte limit. Retrying an accepted packet is idempotent. Competing writers fetch the winner before publishing further work. Git rows are included in paper snapshots and cascade on project deletion. Existing paper and cursor traffic uses the original protocol.
+
+The [exchange](../sync/src/shared_git/exchange.rs) encrypts the previous tag, branch metadata and a bounded Git pack under a project-specific key for Git. The [object verifier](../sync/src/shared_git/objects.rs) uses a private bare repository, checks pack integrity, object types and ancestry and repacks reachable history. The relay can observe membership, upload times, record sizes and ordering. An editor with the project key can supply new content and Git author metadata. A commit’s author string is distinct from an authenticated account.
+
+For a shared commit the writer checks the reviewed HEAD and staged object IDs, creates a candidate with Git plumbing and retains it under a private ref while awaiting acceptance. A [guarded update](../sync/src/shared_git/checkout.rs) journals index replacement and never rewrites working files. Replaying a backlog advances each branch to its latest tip. Only approved Git merges, pulls and branch creation can also initiate publication. An outside Git commit requires a new review.
+
+[Incoming Git updates](../sync/src/shared_git/incoming.rs) compare the old commit, a private copy of the index and the new commit. Already shared files need no further staging. Independent staged entries keep their exact modes and objects. For overlapping source edits, a review uses the same line comparison as branch merges. It combines independent lines only after approval. Binary conflicts, structural collisions and conflicting source changes can be saved on a local branch. Divergent history stays put until the writer approves saving the old tip and following the shared one.
+
+The review token binds the project, record, branch mapping, old and incoming tips, staged and proposed trees, files set aside and backup name. Confirmation recomputes the plan under the index lock. A Git ref transaction creates the backup and moves the linked branch together. Recovery checks the intended refs before installing the new index. An unrelated branch, a local-only backup or a newer working copy is never added to the outgoing queue by this operation. See the [two-writer, upgrade and recovery tests](../tests/shared_git.py).
+
+### Git review and remotes
 
 The [Git panel](../mac/Coset/GitViews.swift) maps the two columns of Git’s porcelain status to separate staged and working rows. The working patch compares the file to the index. The staged patch compares the index to HEAD. Both lists use explicit paths. A commit rechecks the reviewed branch, HEAD and staged object IDs before asking Git to commit its index. Later local and shared edits can continue in the working tree.
 
@@ -129,9 +149,9 @@ The folder service handles `compareBranch` on its bounded history worker. A read
 
 The first draft also needs a common Automerge object. Its creation depends on the fork and the operations that supplied the selected characters on the parent. The `branch.1.` revision marker records any gaps left by deletions between those characters. Acceptance follows the first replaced character so a newly inserted paragraph immediately before it stays in place. Earlier clients can read the thread and reply, but cannot approve this revision. The branch writer supplies the initial text credit. A separate `submittedBy` value records who brought it over and when. If two people submit it offline, the earliest submission supplies the displayed owner. Replies and approval markers merge independently on the same thread.
 
-See [Branch suggestions](BranchSuggestions.md) for the walkthrough, fallback cases and test commands.
+The [0.9 branch suggestions guide](https://github.com/petitnau/coset/blob/v0.9.0/docs/BranchSuggestions.md) documents the old review workflow and its test commands.
 
-## Project History in 0.5
+## Project History
 
 The service already stores encrypted changes and content-addressed assets in its ordered relay log. The [relay](../sync/src/relay.rs) adds a receipt for each new record, including project creation. It writes the authenticated uploader and server time in milliseconds to `frame_info` in the same SQLite transaction. A duplicate upload never changes the receipt. The uploader can be the coauthor who supplied the record after recovery. Receipt time orders neither authorship nor offline composition. Old records have no receipt metadata.
 
@@ -182,7 +202,7 @@ The [outline](../mac/Coset/PaperOutline.swift) follows the reference index in do
 
 Run `scripts/qa.sh --workspace` after `scripts/build.sh --tests` to check the native controls, outline, coauthor jumps, minimum window size and layout stability during build errors.
 
-## Source navigation in 0.8
+## Source navigation
 
 The [reference index](../mac/Coset/ReferenceIndex.swift) follows literal includes and bibliography links from the selected main document. A serial worker uses in-memory text snapshots and reuses scans of unchanged files. The [navigator](../mac/Coset/ReferenceNavigation.swift) discards stale results across edits, branch switches and changes of main document. A return position uses the same movable anchors as other editor actions.
 
@@ -204,7 +224,7 @@ Each successful pdfLaTeX pass captures its own plain or compressed SyncTeX sidec
 
 A live source anchor and the visible fraction identify a passage when possible. With an older visible map, an exact unique source line can provide continuity. Staging first restores the usual viewport and zoom, then refines the position if a passage survives. Before swapping, `PaperStack` checks the front viewport again. Without reliable correspondence the existing viewport is retained. See [Keep your place](KeepYourPlace.md) for limits and verification.
 
-## Inline review in 0.7
+## Inline review
 
 The [editor](../mac/Coset/Suggestions.swift) keeps approved source separate from [proposed text](../mac/Coset/ReviewText.swift). Showing suggestions projects those changes into the editor using UTF-16 offsets. Deleted text is a [TextKit decoration](../mac/Coset/ReviewDrawing.swift). Search, marks, line numbers, SyncTeX and all TeX input files refer to the current view. An optional thread ID and relative offset augment normal presence marks. Hiding suggestions shows approved source and makes it read-only in Suggesting mode. Comment markers stay visible in both views. External saves and history restores continue to modify approved text.
 
@@ -226,7 +246,7 @@ Stale and overlapping alternatives stay available for discussion. They are exclu
 
 For a local typing command the engine returns the affected thread IDs. The editor reuses the other anchors while the approved document is unchanged. An edit within one proposal can reuse TextKit spacing and recompute the location of each deletion after wrapping. Incoming merges, external edits and structural changes revalidate the source and anchors. [PDF export](../mac/Coset/ReviewExport.swift) captures both editions before the save panel opens and the selected edition runs through the normal clean compiler.
 
-## File History and review in 0.5
+## File History and review
 
 The [history reader](../sync/src/history.rs) opens the local journal read-only on a separate worker. It indexes a single active text file by ID, skips asset records and keeps each revision’s Automerge heads. [Batch replay](../engine/src/history.rs) checks ordinary changes and their dependencies in order, then reads the markers at each set of heads. Compound records, duplicates and queued dependencies use normal Automerge loading. It discards the in-memory cache after a minute of inactivity. A checkpoint speeds up normal opening without removing earlier records.
 
@@ -294,7 +314,7 @@ A username invitation relies on the service directory. To check a specific recip
 
 The service has no independent security audit. Use trusted coauthors, keep backups, and inspect projects before running external tools. A new activation key cannot recover a lost account. The preview has no automatic history pruning.
 
-### Account recovery in 0.7
+### Legacy account recovery
 
 On an activated Mac, **Account → Create Recovery File** uses device-owner authentication and saves an encrypted account backup. A separate random code unlocks the file. The writer can check it offline. On a fresh login, **Restore Account** authenticates the recovered identity with the existing directory before showing the username and again after confirmation. The final Keychain operation can only add an account. A pending activation or existing account blocks restore.
 
@@ -306,7 +326,7 @@ The editor keeps each unacknowledged change in a private per-branch `Outbox` und
 
 External saves are private decisions. A reviewed text selection is relative to the live version displayed in the comparison. A second outside save invalidates the first approval. Pending comparisons, editor outbox entries and received changes survive service restarts independently.
 
-Version 0.5 retains existing changes and negotiates optional receipt metadata with the server. New local tables are additive. If an older background service is running, the editor requests a graceful local shutdown once and reconnects before sending its journal. Service `diskVersion` 8 adds batched branch loading and caches completed switches. Each writer gets these improvements by updating their own Mac.
+The Mac checks the running folder service before sending its journal. If the service is older, the editor requests a graceful local shutdown once and reconnects. Service `diskVersion` 15 adds the first-share Git review. Each writer updates their own app.
 
 ## Mac releases
 

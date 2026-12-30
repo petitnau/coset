@@ -20,7 +20,7 @@ TOOLS = runpy.run_path(str(ROOT / "scripts/desktop-update.py"))
 def windows_order():
     """Windows file properties must order candidates the same way as the feed."""
     numbers = runpy.run_path(str(ROOT / "windows/tools/installer/build.py"))["version_numbers"]
-    versions = ["0.9.0", "1.0.0-dev10", "1.0.0-rc1", "1.0.0-rc3", "1.0.0", "1.0.1-dev1"]
+    versions = ["0.9.0", "1.0.0-dev10", "1.0.0-rc1", "1.0.0-rc3", "1.0.0-rc4", "1.0.0", "1.0.1-dev1"]
     values = [tuple(map(int, numbers(v).split("."))) for v in versions]
     assert all(len(v) == 4 and max(v) <= 65535 for v in values)
     assert all(a < b for a, b in zip(values, values[1:]))

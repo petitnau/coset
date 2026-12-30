@@ -1,20 +1,24 @@
 # Coset for Windows
 
-The x64 development build opens **Projects**. Choose **Example Paper…** for a disposable paper, create a local project, or open a folder on a local NTFS volume. You can write, save and export local projects without a Coset account. Use a copy of a paper for first tests and keep an independent backup.
+Coset for Windows 11 x64 opens **Projects**. Choose **Example Paper…** for a disposable paper, create a local project, or open a folder on a local NTFS volume. You can write, save and export local projects without a Coset account. Keep an independent backup.
 
-## Run the release candidate
+## Install Coset
 
-Run **Coset-Windows-x64-1.0.0-rc3-Setup.exe** and open **Coset** from Start. Setup installs for the current Windows user. Explorer’s **Open with** menu offers Coset for `.tex`, `.ltx` and `.bib` files. You keep your default editor. No administrator access is needed. The [RC3 build](https://github.com/petitnau/coset/releases/tag/v1.0.0-rc3) is unsigned. Check its origin and SHA-256 digest before running it.
+Run **Coset-Windows-x64-Setup.exe** and open **Coset** from Start. Setup installs for the current Windows user. Explorer’s **Open with** menu offers Coset for `.tex`, `.ltx` and `.bib` files. You keep your default editor. No administrator access is needed. This build is unsigned. Check its origin and SHA-256 digest before running it.
 
 For a portable copy, extract the complete ZIP into a new local folder and open **Coset.exe**. Keep the files together.
 
 - If the preview asks for TeX Live, choose **Get TeX Live…** to open the [installer page](https://tug.org/texlive/windows.html). Once installed, choose **Check Again** in the open paper. Coset looks for a year directory under `C:\texlive` or `%LOCALAPPDATA%\Programs\texlive`. Use **Help → TeX Live Setup** to check pdfLaTeX and BibTeX. The full scheme includes the fonts, bibliography styles and preview packages used by the example. The first compilation copies the TeX files it needs into a private runtime under `%LOCALAPPDATA%\Coset\Typeset`. Allow extra time and disk space on the first run and after a TeX Live update.
 - Open the Git panel, choose **Get Git for Windows…** to visit [the publisher](https://gitforwindows.org/), install it in the standard system or per-user folder, then refresh the panel. Stage, inspect and commit locally. Fetch before reviewing an incoming change. Use Coset's branch switcher on a shared paper so the checkout and live branch stay together.
 - Windows supplies the spelling dictionaries, print dialog and file chooser. If Windows has no printers, **Print** offers **Export PDF…** before starting a build. Sharing by email needs a compatible desktop mail app.
-- The app stores local settings, project records and account data under `%LOCALAPPDATA%\Coset`. It uses Windows Data Protection for the account. Save a separate encrypted recovery file before moving to another PC. Papers stay in the folders you choose.
-- Close Coset before installing a newer version. Use the [installer](tools/installer/README.md) again for an installed copy or extract the new ZIP to a fresh directory for a portable copy. Keep personal files outside the program directory. This development build has no public Windows update feed.
+- The app stores local settings, project records and account data under `%LOCALAPPDATA%\Coset`. For [password accounts](../docs/PasswordAccounts.md), **Remember me** uses Windows Data Protection. Save your recovery code and sign in with your username and password on a new PC. Earlier accounts still use a separate encrypted recovery file. Papers stay in the folders you choose.
+- Close Coset before installing a newer version. Use the [installer](tools/installer/README.md) again for an installed copy or extract the new ZIP to a fresh directory for a portable copy. Keep personal files outside the program directory. Use **Help → Check for Updates** to look for new versions.
 
 ## What the clients share
+
+**Project → Share Project** includes [Git history](../docs/Git.md#share-an-existing-paper) for the live branches, including deleted files. For an existing shared project or a repository added later, use **Git → Share Git History…**.
+
+Each writer keeps their staging area and external remotes private. Newer live text stays in the editor when a commit arrives. Already committed changes clear from staging. Independent edits stay staged. **Review Incoming…** lets you compare overlapping changes or save divergent history on a local branch before accepting the shared commit.
 
 Windows and Ubuntu build the same [Qt workspace](../linux/src/desktop.cmake) and the same [desktop checks](../linux/tests/workspace.cpp). This includes Projects, the editor, PDF view and navigation, review, history, sharing, branches, Git and export. The display model, command rules, Vim engine, document engine, folder service, encryption, editing history and typesetting pipeline also run on the Mac. The shared Swift sources are listed in [Package.swift](../Package.swift).
 
@@ -58,7 +62,7 @@ for flavor in release qa; do
   build="$PWD/.build/windows-qt-$flavor"
   cmake -S windows -B "$build" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$PWD/windows/llvm-mingw.cmake" \
-    -DCMAKE_BUILD_TYPE=Release -DCOSET_BUILD=rc3 \
+    -DCMAKE_BUILD_TYPE=Release -DCOSET_BUILD= \
     -DOPENSSL_ROOT_DIR="$qt" -DOPENSSL_USE_STATIC_LIBS=ON \
     -DCOSET_ENGINE_DIR="$engine" -DCOSET_FEATURES_DIR="$features" \
     -DBUILD_TESTING="$testbuild" -DCOSET_LOOPBACK_TESTS="$testbuild"
@@ -75,7 +79,7 @@ Package only the user stage. Point `--std` to the extracted Windows Rust standar
 python3 windows/tools/package.py --stage .build/windows-stage-release \
   --std .build/winrust/rust-std-1.89.0-x86_64-pc-windows-gnullvm \
   --openssl "$qt/share/licenses/openssl/LICENSE" \
-  --output artifacts/Coset-Windows-x64-1.0.0-rc3.zip
+  --output artifacts/Coset-Windows-x64.zip
 ```
 
 The stage checks x64 image types, imports, matching exports and test-only markers. Packaging rechecks file digests, collects notices and reads back the ZIP. A checksum sidecar identifies the resulting archive. The Git and TeX installations are independent and are excluded from the payload.
@@ -84,9 +88,9 @@ For installation and upgrade checks, build a per-user installer from the verifie
 
 ```sh
 python3 windows/tools/installer/prepare.py
-python3 windows/tools/installer/build.py --version 1.0.0-rc3 \
-  --zip artifacts/Coset-Windows-x64-1.0.0-rc3.zip \
-  --output artifacts/Coset-Windows-x64-1.0.0-rc3-Setup.exe
+python3 windows/tools/installer/build.py --version 1.0.0 \
+  --zip artifacts/Coset-Windows-x64.zip \
+  --output artifacts/Coset-Windows-x64-Setup.exe
 ```
 
 ## Test on Windows
@@ -119,9 +123,19 @@ Each launcher takes the disposable relay’s port as its only argument. Forward 
 
 The test compares all three writers’ text and line authors after offline edits. Windows creates an alternate branch, Ubuntu adds a proof there and the Mac continues on main. Both guests switch back, restart and verify the owner’s latest text.
 
+### Shared Git between macOS and Windows
+
+Use the same private launcher protocol with the Windows guest running `python.exe -X utf8 -B linux/tests/commits.py --qt-peer`. Set `COSET_TEST_GIT` in the guest to the absolute path of the test copy of Git for Windows. For an emulated x64 guest, set `COSET_TEST_EMULATED=1` on both sides to allow extra time for the test. On the Mac run
+
+```sh
+python3 -B linux/tests/commits.py --windows /path/to/windows-launcher
+```
+
+The Mac stages a line, Windows edits it again, and both check that the commit contains only the staged text. Windows then commits the newer version and creates another branch. The Mac verifies both authors, the exact commit IDs and the inactive branch without leaving its own draft.
+
 ## Update checks
 
-Coset takes the update verification key from the same source as the Mac and Ubuntu builds. This candidate has no public feed entry. Check for Updates may report that a Windows release list is unavailable. The Windows and Ubuntu readers use the same release selection, download and verification code. Each accepts a distinct signing domain, asset name and target platform. Setup installations receive the installer. Portable copies receive the ZIP. Both go through Windows Attachment Services. Coset reveals the verified download in File Explorer and leaves installation to the user.
+Coset takes the update verification key from the same source as the Mac and Ubuntu builds. The Windows and Ubuntu readers use the same release selection, download and verification code. Each accepts a distinct signing domain, asset name and target platform. Setup installations receive the installer. Portable copies receive the ZIP. Both go through Windows Attachment Services. Coset reveals the verified download in File Explorer and leaves installation to the user.
 
 To rehearse the protocol, run `python3 -B tests/linux_updater.py --fixture .build/update-fixture` on macOS. This generates one disposable signing identity and inert Linux and Windows files. Copy only the fixture directory to the test PC, set `COSET_SIGNER_FIXTURE` to that directory, and run `coset-update-check.exe -platform offscreen` from the QA stage. The same fixture works with the Ubuntu updater tests.
 

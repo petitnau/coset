@@ -311,7 +311,7 @@ struct Vault {
         base = root + L"\\Account";
         return ensurePrivate(base, directories);
     }
-    wstring file() const { return base + L"\\Login.dpapi"; }
+    wstring file(bool session) const { return base + (session ? L"\\Session.dpapi" : L"\\Login.dpapi"); }
 };
 
 struct ProtectedBytes {
@@ -337,12 +337,12 @@ void *coset_secret_lock() {
 
 void coset_secret_unlock(void *lock) { delete static_cast<Vault *>(lock); }
 
-char *coset_secret_read(int *failed) {
+static char *readLogin(bool session, int *failed) {
     *failed = 1;
     Vault vault;
     if (!vault.open()) return nullptr;
     std::vector<uint8_t> buffer(1024 * 1024);
-    int size = readBounded(vault.file(), buffer.data(), buffer.size());
+    int size = readBounded(vault.file(session), buffer.data(), buffer.size());
     if (size == -2) { *failed = 0; return nullptr; }
     if (size <= 0) return nullptr;
     DATA_BLOB encoded{DWORD(size), buffer.data()};
@@ -358,12 +358,15 @@ char *coset_secret_read(int *failed) {
     return result;
 }
 
+char *coset_secret_read(int *failed) { return readLogin(false, failed); }
+char *coset_session_read(int *failed) { return readLogin(true, failed); }
+
 void coset_secret_release(char *secret) {
     if (secret) SecureZeroMemory(secret, strlen(secret));
     free(secret);
 }
 
-int coset_secret_write(const char *text) {
+static int writeLogin(bool session, const char *text) {
     Vault vault;
     const auto size = strlen(text);
     if (!size || size > 512 * 1024 || !vault.open()) return 0;
@@ -376,10 +379,19 @@ int coset_secret_write(const char *text) {
     if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, suffix, 40)) return 0;
     auto temporary = vault.base + L"\\" + suffix;
     if (saveExclusive(temporary, encrypted.blob.pbData, encrypted.blob.cbData)) return 0;
-    if (MoveFileExW(temporary.c_str(), vault.file().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (MoveFileExW(temporary.c_str(), vault.file(session).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return 1;
     DeleteFileW(temporary.c_str());
     return 0;
+}
+
+int coset_secret_write(const char *text) { return writeLogin(false, text); }
+int coset_session_write(const char *text) { return writeLogin(true, text); }
+
+int coset_session_clear() {
+    Vault vault;
+    if (!vault.open()) return 0;
+    return DeleteFileW(vault.file(true).c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND;
 }
 
 namespace {

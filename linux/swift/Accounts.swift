@@ -16,6 +16,12 @@ enum Accounts {
     }
     private static let serial = NSLock()
     private static var prepared: Enrollment?
+    private struct PasswordPlan {
+        let nonce = UUID().uuidString
+        let date = Date()
+        let request: PasswordAccount.Pending
+    }
+    private static var passwordPlan: PasswordPlan?
 
     // Called from the account worker thread. Qt does not run DispatchQueue.main.
     static func call(_ v: JSON) throws -> JSON {
@@ -36,12 +42,13 @@ enum Accounts {
         guard let a else { return ["active": false] }
         var value: JSON = [
             "active": a.activated, "name": a.username, "pendingName": a.pendingName,
+            "passwordAccount": a.passwordAccount, "remembered": a.passwordAccount && PasswordSession.remembered,
             "registering": !a.pendingKey.isEmpty, "device": a.device?.id ?? "",
             "pendingDevice": a.pendingDevice != nil, "first": a.device?.first == true,
             "pendingFirst": a.pendingDevice?.credential.first == true,
         ]
         if a.activated, let key = try? a.publicKey {
-            let version = a.device == nil ? "v1" : "v2"
+            let version = a.passwordAccount ? "password1" : a.device == nil ? "v1" : "v2"
             value["checkID"] = version + "." + Data(key.utf8).cosetHash
             value["publicID"] = try? a.publicID
         }
@@ -84,10 +91,16 @@ enum Accounts {
         let op = v.str("op")
         if op == "cancel" {
             prepared = nil
+            passwordPlan = nil
             return [:]
         }
         if let plan = prepared, Date().timeIntervalSince(plan.date) > 300 { prepared = nil }
         #if COSET_QA
+            if op == "stageLegacy" {
+                let pending = try Account().preparingRegistration(name: v.str("name"), key: v.str("key"))
+                try AccountStore.save(pending)
+                return summary(pending)
+            }
             if op == "deny" {
                 if v.flag("deny") { PrivateReviews.use(nil) }
                 AccountStore.denyAccessForTest(v.flag("deny"))
@@ -97,9 +110,12 @@ enum Accounts {
                 PrivateReviews.use(nil)
                 AccountStore.resetForTest()
                 prepared = nil
+                passwordPlan = nil
                 return [:]
             }
         #endif
+        // Password sign-in works even when read() would prompt or fail.
+        if op == "password" || op == "confirmPassword" { return try await password(v) }
         let prior: Account?
         do { prior = try AccountStore.read() } catch {
             if op == "local" { PrivateReviews.use(nil) }
@@ -157,7 +173,7 @@ enum Accounts {
             return summary(result)
         }
         guard let account = prior, account.activated else {
-            throw CosetError("Activate or restore your account first.")
+            throw CosetError("Sign in to Coset first.")
         }
         if !v.str("user").isEmpty && account.username != v.str("user") {
             throw CosetError("Your account changed. Refresh Projects.")
@@ -166,6 +182,15 @@ enum Accounts {
         let room = v.str("room")
         let target = v.str("target")
         switch op {
+        case "signOut":
+            let message = try await PasswordSession.end(account)
+            var reply = summary(nil)
+            reply["notice"] = message
+            return reply
+        case "signOutComputer":
+            guard account.device?.id != target else { throw CosetError("Choose another computer.") }
+            try await PasswordAccount.signOut(account, target: target)
+            return try await deviceList(api)
         case "checkEnrollment":
             if let pending = account.pendingDevice {
                 let ready = try await pending.confirmed(account)
@@ -240,6 +265,45 @@ enum Accounts {
             return try await api.request(op, fields)
         default: throw CosetError("Unknown account action.")
         }
+    }
+
+    private static func password(_ v: JSON) async throws -> JSON {
+        let request: PasswordAccount.Pending
+        if v.str("op") == "password" {
+            passwordPlan = nil
+            guard let action = PasswordForm.Action(rawValue: v.str("action")) else {
+                throw CosetError("Choose how to sign in.")
+            }
+            let form = PasswordForm(action: action, name: v.str("name"), password: v.str("password"),
+                confirm: v.str("confirm"), activation: v.str("key"), recovery: v.str("code"),
+                computer: v.str("computer"), remember: v.flag("remember"))
+            request = try await PasswordAccount.prepare(form, current: action == .change ? AccountStore.read() : nil)
+            if let code = request.code {
+                let plan = PasswordPlan(request: request)
+                passwordPlan = plan
+                let nonce = plan.nonce
+                DispatchQueue.global().asyncAfter(deadline: .now() + 300) {
+                    serial.withLock { if passwordPlan?.nonce == nonce { passwordPlan = nil } }
+                }
+                return ["nonce": nonce, "code": code.formatted, "title": action.title]
+            }
+        } else {
+            guard let plan = passwordPlan, plan.nonce == v.str("nonce"), v.flag("saved"),
+                  Date().timeIntervalSince(plan.date) < 300 else {
+                throw CosetError("Start again to get a new recovery code.")
+            }
+            request = plan.request
+        }
+        let prior = request.action == .change ? try AccountStore.read() : nil
+        let result = try await PasswordAccount.confirm(request, current: prior)
+        passwordPlan = nil
+        var notice = ""
+        if request.action != .change {
+            notice = try await PasswordSession.begin(result, remember: request.remember)
+        }
+        var response = summary(result)
+        response["notice"] = notice
+        return response
     }
 
     private static func prepare(_ kit: DeviceKit, _ prior: Account?, _ v: JSON, first: Bool) async throws -> JSON {

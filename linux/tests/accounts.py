@@ -74,6 +74,32 @@ def mac(root, wrapper):
     call("deny",deny=True)
     call("local",failure=True)
     call("deny",deny=False)
+    # The same public identity and project key must survive both a login on
+    # another OS and a password reset there. The credential itself stays local.
+    text = "École de géométrie, session Δ"
+    created = wallet("password", dict(name="cartan", key=issue(), password=text))
+    packet = created["packet"]
+    signin = call("password", action="login", name="@CARTAN", computer="Study",
+                  password="E\u0301cole de ge\u0301ome\u0301trie, session Δ", remember=True)
+    assert signin["remembered"] and signin["publicID"] == created["publicID"]
+    second = call("access", room=packet["room"])["packet"]
+    assert second["passwordSession"] and second["key"] == packet["key"]
+    assert second["device"] != packet["device"] and second["ticket"] != packet["ticket"]
+    call("signOut")
+    replacement = "ink fog rain"  # Reset with exactly 12 characters, then sign in on Mac.
+    plan = call("password", action="reset", name="cartan", computer="Study", password=replacement,
+                confirm=replacement, code=created["code"], remember=False)
+    assert plan["code"] != created["code"]
+    assert not call("local")["active"]
+    call("confirmPassword", nonce=plan["nonce"], saved=False, failure=True)
+    reset = call("confirmPassword", nonce=plan["nonce"], saved=True)
+    assert reset["publicID"] == created["publicID"] and not reset["remembered"]
+    mac_again = wallet("password", dict(name="cartan", room=packet["room"], password=replacement))
+    assert mac_again["publicID"] == created["publicID"] and mac_again["packet"]["key"] == packet["key"]
+    call("signOut")
+    call("password", action="login", name="cartan", computer="Study", password=text, failure=True)
+    assert not call("local")["active"]
+    print("ok  Mac and Linux password login, device isolation, recovery and original paper key", flush=True)
     kit = root / "mac.corec"
     original = wallet("create",dict(first=issue(),second=issue(),file=str(kit)))
     call("receive",data=base64.b64encode(kit.read_bytes()).decode())

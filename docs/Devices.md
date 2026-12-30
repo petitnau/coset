@@ -1,4 +1,6 @@
-# Computer access in Coset 1.0
+# Legacy device enrollment
+
+If you sign in with a password, see [Password accounts](PasswordAccounts.md). These instructions apply to earlier accounts.
 
 Device access is an **opt-in pilot**. Updating the client or the relay does not migrate an account. Existing activation keys, invitations, recovery files and project history continue working for accounts that have not opted in. A relay without this feature leaves **Devices** unavailable.
 

@@ -4,33 +4,41 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <link rel="icon" type="image/png" href="icon.png">
+  <link rel="icon" type="image/png" href="preview.png">
   <link rel="stylesheet" href="coset.css">
-  <title>Coset · 1.0 Nightly</title>
+  <title>Coset · Preview builds</title>
 </head>
 <body>
   <header>
-    <a class="brand" href="index.html" aria-label="Coset home"><img src="icon.png" alt="" width="42" height="42">Coset</a>
+    <a class="brand" href="index.html" aria-label="Coset home"><img src="preview.png" alt="" width="42" height="42">Coset</a>
     <nav aria-label="Main"><a href="index.html#start">Get started</a><a href="index.html#privacy">Privacy</a><a href="https://github.com/petitnau/coset">GitHub</a></nav>
   </header>
   <main class="notes">
-    <h1>Coset 1.0 Nightly</h1>
-    <p>These changes are in testing on macOS. The <a href="https://github.com/petitnau/coset/releases/latest">public download</a> is still 0.9.0. Use a copy of your paper for testing. Nightly shares your Mac’s account and folder service with the regular app.</p>
+    <h1>Preview builds</h1>
+    <p><a href="index.html">Coset 1.0 is available</a> for macOS 14 or later, Ubuntu 26.04 on Intel and AMD PCs, and Windows 11 x64. Use the stable release on all your computers. Keep an independent backup before switching builds.</p>
+    <h2>Install your copy</h2>
+    <p><strong>Mac</strong> · Quit Coset and move the unzipped app to Applications. This build lacks Apple notarization. Keep an earlier copy available. Install MacTeX for PDF preview.</p>
+    <p><strong>Ubuntu</strong> · Extract the Intel/AMD ZIP and open the .deb in App Center. Quit and reopen Coset after upgrading.</p>
+    <p><strong>Windows</strong> · Quit Coset and run the per-user installer or extract the entire portable ZIP into a new folder. This build is unsigned. Keep papers outside the program folder.</p>
     <h2>Start with a folder</h2>
     <p>Create a local project, open a folder in place or import an Overleaf ZIP into a new one. Open a chapter from Finder to return to its paper. Move the folder and use Locate to keep its history. Archive a paper to put it aside, or remove a local project from the list and keep the files.</p>
     <h2>Work with a coauthor</h2>
-    <p>On an updated service, <strong>People and Sync</strong> lets you share a local paper with its branches and history. Editors can change the paper. Reviewers can comment and suggest. Everyone on a paper with reviewers needs an updated app. Pause sync at any time. Closing the project stops syncing until you reopen it.</p>
-    <p>You can transfer ownership to another editor and leave after they accept. The last member can delete the shared copy. Each Mac keeps the files it already downloaded.</p>
+    <p>Open <strong>Account</strong> to sign in. To register, use your own one-time activation key and choose a username and password. Save the recovery code in your password manager. Give your coauthor only your username.</p>
+    <p>Choose <strong>Share Project</strong> to include the paper’s live branches, history and published discussions. Invite editors or reviewers in <strong>People</strong>. Each coauthor accepts into an empty folder. Closing the paper stops sync until you reopen it.</p>
+    <p>You can transfer ownership to another editor and leave after they accept. The last member can delete the shared copy. Each computer keeps the files it already downloaded.</p>
+    <h2>Share commits</h2>
+    <p>Sharing a project includes the Git history of the listed branches, including deleted files. For an existing shared paper, use <strong>Share Git History</strong>. A coauthor with an existing checkout can choose <strong>Get Shared History</strong>.</p>
+    <p><strong>Commit and Share</strong> sends the files you staged. Newer edits stay in the paper. If another writer commits first, Coset keeps independent edits staged. Use <strong>Review Incoming</strong> to compare overlaps. For conflicts, you can keep a local backup branch before accepting the shared commit.</p>
     <h2>Review a draft</h2>
     <p>Comments open in the text, directly under the passage. <strong>Since Last Review</strong> shows what changed while you were away. Outside saves wait for your review. Use the live paper, the outside text or selected changes. Coauthors can keep writing while you decide.</p>
     <h2>Write and typeset</h2>
-    <p>Rename a label with its references, check prose spelling or preview replacements across several files. The main document and automatic BibTeX setting follow the branch. For PDF preview, install MacTeX from Help and choose <strong>Check Again</strong>.</p>
+    <p>Complete references and citations as you type. Command-click on Mac or Ctrl-click on a PC to match a passage at the same height in the other pane. Link Scrolling keeps using that height. On Ubuntu and Windows, choose <strong>Help → TeX Live Setup</strong> to check for missing tools.</p>
     <h2>Keep a copy</h2>
     <p><strong>Export Paper</strong> saves the current branch as source and figures in a ZIP. It keeps unreferenced project files. Use the save dialog to include additional local files such as scripts. Use <strong>Export PDF</strong> for a typeset copy.</p>
-    <h2>Before switching Macs</h2>
-    <p>Save a recovery file and verify it in Account. Store its code separately. When device access is enabled, remove a missing Mac under Devices. Previously downloaded files remain on it. Keep independent copies of local work and Git history.</p>
+    <h2>Before switching computers</h2>
+    <p>Wait for sync to finish. Sign in on the next computer with your username and password. Use <strong>Account → Devices</strong> to sign out a missing computer. Previously downloaded files remain on it. Keep independent copies of local work and Git history.</p>
     <p>For a problem, <strong>Help → Report a Problem</strong> shows details you can review before sharing manually.</p>
   </main>
-  <footer><span>Coset for Mac</span><a href="index.html">Home</a><a href="https://github.com/petitnau/coset/releases/latest">Release notes</a></footer>
+  <footer><span>Coset</span><a href="index.html">Home</a><a href="https://github.com/petitnau/coset/releases/latest">Release notes</a></footer>
 </body>
 </html>

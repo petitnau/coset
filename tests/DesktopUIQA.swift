@@ -54,6 +54,9 @@ extension QA {
             let nav = menu.items.first(where: { $0.title == SidebarUI.title })?.submenu
         else { throw CosetError("Missing Navigator menu") }
         try require(nav.items.map(\.title) == NavigationPane.allCases.map(\.title), "Wrong Navigator order")
+        try require(
+            NavigationPane.tabs == [.files, .outline, .search, .issues, .discussions, .history, .git]
+                && NavigationPane.references.shortcut == "4", "References should be available on demand")
         for (pane, item) in zip(NavigationPane.allCases, nav.items) {
             try require(
                 item.keyEquivalent == pane.shortcut && item.tag == pane.rawValue && item.image != nil,

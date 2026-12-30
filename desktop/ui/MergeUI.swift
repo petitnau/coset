@@ -76,8 +76,9 @@ struct MergeUI {
         return includeGit ? "Merge Paper & Git" : "Merge into \(liveTarget)"
     }
 
-    static func gitTitle(fastForward: Bool) -> String {
-        fastForward ? "Fast-forward local Git" : "Merge local Git branches"
+    static func gitTitle(fastForward: Bool, shared: Bool) -> String {
+        if shared { return fastForward ? "Fast-forward shared Git" : "Merge shared Git branches" }
+        return fastForward ? "Fast-forward local Git" : "Merge local Git branches"
     }
 
     var command: JSON? {

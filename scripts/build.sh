@@ -49,7 +49,7 @@ case "${1:-}" in
             id=studio.coset.checks
         fi
         swiftflags=(-Onone -D COSET_QA -j 5)
-        more+=(tests/QA.swift tests/DesktopPairQA.swift tests/DesktopUIQA.swift tests/WorkspaceQA.swift tests/ProjectLifecycleQA.swift tests/GitQA.swift tests/ReadingQA.swift tests/RecoveryQA.swift tests/ReferenceQA.swift tests/CitationQA.swift tests/CompletionQA.swift tests/WritingQA.swift)
+        more+=(tests/QA.swift tests/DesktopPairQA.swift tests/DesktopUIQA.swift tests/WorkspaceQA.swift tests/ProjectLifecycleQA.swift tests/GitQA.swift tests/ReadingQA.swift tests/RecoveryQA.swift tests/PasswordQA.swift tests/ReferenceQA.swift tests/CitationQA.swift tests/CompletionQA.swift tests/WritingQA.swift)
         ;;
     "") ;;
     *) echo "Use scripts/build.sh [--release|--nightly|--tests|--qa]" >&2; exit 2 ;;
@@ -66,10 +66,6 @@ mkdir -p .build/modules "$build"
 stage=$(mktemp -d "$PWD/.build/bundle-XXXXXX")
 app="$stage/Coset.app/Contents"
 mkdir -p "$app/"{Resources,MacOS,Helpers,Frameworks}
-if [[ ! -f .build/Coset.icns || scripts/icon.swift -nt .build/Coset.icns || brand/Monogram.svg -nt .build/Coset.icns ]]; then
-    swiftc -module-cache-path .build/modules scripts/icon.swift -o .build/MakeIcon
-    .build/MakeIcon .build/Coset.iconset
-fi
 cp mac/Info.plist "$app/Info.plist"
 if [[ "$id" != studio.coset.editor ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $id" "$app/Info.plist"
@@ -100,7 +96,8 @@ if [[ "$id" != studio.coset.nightly ]]; then
     cp "$sparkle/LICENSE" "$app/Resources/Sparkle-LICENSE.txt"
 fi
 typeset=typeset/Sources/CosetTypeset
-cp .build/Coset.icns docs/ThirdParty.txt "$typeset/Typeset.sb" "$app/Resources/"
+python3 -B scripts/app_icon.py "$app"
+cp docs/ThirdParty.txt "$typeset/Typeset.sb" "$app/Resources/"
 # Opt in explicitly. A checkout without the separate native worker still
 # builds the normal MacTeX-backed app and never downloads TeX during a build.
 if [[ "${COSET_PAGE_ENGINE:-0}" == 1 ]]; then

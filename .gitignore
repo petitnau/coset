@@ -1,4 +1,6 @@
 /target/
+/windows/tools/swift/cab/target/
+/.swiftpm/
 /.build/
 /dist/
 /artifacts/
@@ -13,6 +15,9 @@ __pycache__/
 .env.*
 *.pem
 *.p12
+*.pfx
+*.corec
+*.cosetrecovery
 *.key
 *.sqlite*
 *.db-wal

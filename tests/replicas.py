@@ -15,6 +15,9 @@ EXE = Path(sys.argv[1] if len(sys.argv)>1 else ".build/check-service/release/cos
 ENV = dict(os.environ)
 processes = []
 clients = []
+# An emulated Windows guest may take several seconds per Git process.
+# Keep the normal deadline for physical machines and the host peer.
+RPC_TIMEOUT = 60 if os.name == "nt" and ENV.get("COSET_TEST_EMULATED") == "1" else 7
 
 def wait_for(fn, timeout=9, msg="condition"):
     limit = time.monotonic() + timeout
@@ -58,7 +61,7 @@ class Client:
         for line in self.proc.stdout:
             m=json.loads(line)
             self.messages.put(m)
-    def read(self, test, timeout=7):
+    def read(self, test, timeout=RPC_TIMEOUT):
         until=time.monotonic()+timeout
         while time.monotonic()<until:
             try: msg=self.messages.get(timeout=0.1)

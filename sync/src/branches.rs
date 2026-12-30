@@ -53,7 +53,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
         })
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == ID_BYTES
         && id
             .bytes()

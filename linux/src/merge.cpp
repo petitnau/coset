@@ -321,6 +321,7 @@ QJsonObject MergeDialog::input(bool docs) const {
             {"answers", paperChoices},
             {"gitAnswers", gitChoices},
             {"includeGit", includeGit->isChecked()},
+            {"sharedGit", w->project.serviceStatus().value("sharedGit").toObject()["enabled"]},
             {"documents", docs},
             {"master", id},
             {"liveTarget", w->branches->name(to)},

@@ -52,7 +52,7 @@ public:
     void reviewExternal();
     void showSource();
     void feedback(const QString &text);
-    QToolButton *addPanel(const QString &key, QWidget *view);
+    void addPanel(const QString &key, QWidget *view);
     void panelIndicator(const QString &key, int open, int unread, int errors);
     void showPanel(const QString &key);
     QString currentPanel() const;

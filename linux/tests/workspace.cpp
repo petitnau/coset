@@ -3317,6 +3317,15 @@ $\mispelleed+x$
         auto ui = Features::workspaceUI();
         auto panes = ui["sidebar"].toObject()["panes"].toArray();
         QCOMPARE(panes.count(), menu->actions().size());
+        QVERIFY(!w.findChild<QToolButton *>("referencesPanel"));
+        auto referenceAction = w.findChild<QAction *>("referencesNavigator");
+        QVERIFY(referenceAction);
+        QCOMPARE(referenceAction->shortcut(), QKeySequence("Ctrl+Alt+4"));
+        referenceAction->trigger();
+        QCOMPARE(w.currentPanel(), "references");
+        QVERIFY(!w.findChild<QToolButton *>("filesPanel")->isChecked());
+        w.showPanel("files");
+        QVERIFY(w.findChild<QToolButton *>("filesPanel")->isChecked());
         int index = 0;
         for (auto action : menu->actions()) {
             auto spec = panes.at(index++).toObject();
@@ -3377,15 +3386,21 @@ $\mispelleed+x$
         QCOMPARE(reviewer.count(), 2);
         QCOMPARE(reviewer.first().toObject()["id"].toString(), "open");
         QCOMPARE(reviewer.last().toObject()["id"].toString(), "reveal");
-        int right = 0;
+        int right = 0, visibleTabs = 0;
         for (auto action : menu->actions()) {
             QString key = action->objectName().chopped(9);
             auto b = w.findChild<QToolButton *>(key + "Panel");
+            if (action == referenceAction) {
+                QVERIFY(!b);
+                continue;
+            }
             QVERIFY2(b && b->isVisible(), qPrintable(key));
+            ++visibleTabs;
             QVERIFY(b->x() >= right);
             right = b->geometry().right();
             QVERIFY(right < b->parentWidget()->width());
         }
+        QCOMPARE(visibleTabs, 7);
         w.findChild<QAction *>("outlineNavigator")->trigger();
         QCOMPARE(w.currentPanel(), "outline");
         auto outline = w.findChild<QTreeWidget *>("outline");
@@ -3737,6 +3752,12 @@ $\mispelleed+x$
         QCOMPARE(topics->currentItem()->text(), "Vim mode");
         query->setText("Shift+F12");
         QTRY_VERIFY(text->toPlainText().contains("Shift+F12"));
+        query->setText("Review Incoming");
+        QTRY_VERIFY(text->toPlainText().contains("Save Branch and Continue"));
+        QCOMPARE(topics->currentItem()->text(), "Branches and Git");
+        query->setText("Forgot password");
+        QTRY_VERIFY(text->toPlainText().contains("recovery code"));
+        QCOMPARE(topics->currentItem()->text(), "Account and devices");
         query->setText("unrelatedterm");
         QCOMPARE(text->toPlainText(), "No matching topics");
         query->clear();

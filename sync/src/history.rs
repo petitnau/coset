@@ -43,6 +43,7 @@ enum Query {
     Project(timeline::Request),
     Compare(crate::comparison::Request),
     Merge(crate::merge::Request),
+    ProjectShare(crate::shared_git::ProjectShare),
 }
 
 impl Reader {
@@ -55,7 +56,10 @@ impl Reader {
     ) -> Result<()> {
         let id = request["id"].as_str().unwrap_or_default();
         let through = folder.store.latest()?;
-        let query = if matches!(
+        let query = if request["op"] == "previewProjectShare" {
+            ensure!(!shared, "This project is already shared.");
+            Query::ProjectShare(crate::shared_git::ProjectShare::snapshot(folder, request)?)
+        } else if matches!(
             request["op"].as_str(),
             Some("previewMerge" | "mergeBranches" | "revertMerge" | "mergeGitAsset")
         ) {
@@ -132,6 +136,7 @@ fn start(path: PathBuf) -> Result<SyncSender<Job>> {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job
                     .query
                 {
+                    Query::ProjectShare(plan) => plan.preview(),
                     Query::Merge(request) => {
                         request.read(&path, &job.branch, &Policy::parse(&job.rules)?)
                     }
@@ -478,7 +483,7 @@ impl Index {
         let policy = Policy::parse(&job.rules)?;
         let revs = &self.revisions;
         match job.query {
-            Query::Project(_) | Query::Compare(_) | Query::Merge(_) => {
+            Query::Project(_) | Query::Compare(_) | Query::Merge(_) | Query::ProjectShare(_) => {
                 unreachable!("routed to project index")
             }
             Query::Blame => self.blame(path, job, &policy),

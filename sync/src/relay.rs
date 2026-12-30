@@ -23,10 +23,14 @@ use tokio_tungstenite::{
     accept_async_with_config,
     tungstenite::{Bytes, Message},
 };
+mod git;
 
 #[derive(Clone)]
 enum Notice {
     Dirty,
+    Git {
+        room: String,
+    },
     Live {
         origin: String,
         room: String,
@@ -54,6 +58,7 @@ impl Relay {
             CREATE TABLE IF NOT EXISTS frames(seq INTEGER PRIMARY KEY,room TEXT NOT NULL,tag BLOB NOT NULL,data BLOB NOT NULL,UNIQUE(room,tag));
             CREATE INDEX IF NOT EXISTS byroom ON frames(room,seq);")?;
         directory::initialize(&c)?;
+        git::initialize(&c)?;
         // Rebuild on startup as an older relay can have written new
         // records while this version was offline. The backup format has
         // no triggers or executable schema objects.
@@ -63,6 +68,8 @@ impl Relay {
                 SELECT p.room,coalesce(sum(length(f.data)),0),count(f.seq) FROM projects p
                 LEFT JOIN frames f USING(room) GROUP BY p.room
                 ON CONFLICT(room) DO UPDATE SET bytes=excluded.bytes, entries=excluded.entries;
+            UPDATE project_usage SET bytes=bytes+coalesce(
+                (SELECT sum(length(data)) FROM git_history WHERE git_history.room=project_usage.room),0);
             COMMIT;",
         )?;
         Ok(Self {
@@ -211,6 +218,8 @@ impl Relay {
                     request["op"].as_str(),
                     Some(
                         "remove"
+                            | "passwordFinish"
+                            | "signOut"
                             | "enableDevices"
                             | "removeDevice"
                             | "enrollDevice"
@@ -313,8 +322,16 @@ impl Relay {
         // data_version changes only for commits by another connection.
         let mut external = interval(Duration::from_secs(1));
         let mut last_version = 0i64;
+        let mut expiry = interval(Duration::from_secs(60));
         loop {
             tokio::select! {
+                _=expiry.tick()=>{
+                    match directory::expire_sessions(&self.db.lock().unwrap()) {
+                        Ok(true) => { let _ = self.events.send(Notice::Dirty); }
+                        Ok(false) => {}
+                        Err(_) => self.refused(),
+                    }
+                }
                 _=external.tick()=>{
                     if let Ok(value)=self.db.lock().unwrap().query_row("PRAGMA data_version",[],|row|row.get::<_,i64>(0)) {
                         if value!=last_version {
@@ -380,6 +397,9 @@ impl Relay {
             let _ = timeout(Duration::from_secs(3), ws.close(None)).await;
             return Ok(());
         }
+        if request["type"] == "git-v1" {
+            return self.git_session(ws, serde_json::from_value(request)?).await;
+        }
         let Ok(h) = serde_json::from_value::<Hello>(request) else {
             ws.send(control(Control::Error {
                 message:
@@ -411,11 +431,13 @@ impl Relay {
             0
         };
         let reviewer = directory::reviewer(&self.db.lock().unwrap(), &h.room, &h.member.username)?;
+        let mut git = h.shared_git.then(|| self.git_tag(&h.room)).transpose()?;
         ws.send(control(Control::Welcome {
             reviewer,
             epoch,
             through,
             timeline: h.timeline,
+            git: git.clone(),
         })?)
         .await?;
         let origin = coset_core::uid();
@@ -441,7 +463,15 @@ impl Relay {
                         ws.send(control(self.rejection(&h,error.to_string()))?).await?;
                         return Ok(());
                     }
+                    if h.shared_git && (matches!(&event,Ok(Notice::Git{room}) if room==&h.room) || event.is_err()) {
+                        let tag=self.git_tag(&h.room)?;
+                        if git.as_ref()!=Some(&tag) {
+                            ws.send(control(Control::GitHead{tag:tag.clone()})?).await?;
+                            git=Some(tag);
+                        }
+                    }
                     match event{
+                        Ok(Notice::Git{..})=>{},
                         Ok(Notice::Live{origin:peer,room,bytes})=>{
                             if peer!=origin&&room==h.room{ws.send(Message::Binary(bytes)).await?}
                         }
@@ -570,7 +600,7 @@ mod tests {
         Ok(())
     }
 
-    fn fixture(relay: &Relay) -> Result<Hello> {
+    pub(super) fn fixture(relay: &Relay) -> Result<Hello> {
         use crate::wire::Member;
         let room = "a".repeat(64);
         let ticket = encode(&[3; 32]);
@@ -587,6 +617,7 @@ mod tests {
             version: 2,
             timeline: true,
             reviews: true,
+            shared_git: true,
             room,
             epoch: String::new(),
             after: 0,

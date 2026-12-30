@@ -1,17 +1,27 @@
-# Coset
+# Coset’s mark
 
-In a group G, the left coset of a subgroup H by an element a is aH = {ah | h ∈ H}. The two italic letters share a stroke. The lowercase a leads into the horizontal bar of H. The shared stroke also suggests writing together.
+The left coset of a subgroup *H* by an element *a* is *aH* = { *ah* | *h* ∈ *H* }. In the [monogram](Monogram.svg), the curve of the italic *a* forms the crossbar of *H*.
 
-[The master mark](Monogram.svg) is an original set of Bézier outlines. It needs no installed font. The build script draws it at each Mac icon size. The flat ink color is #07484B. The app icon uses a petrol ground and warm ivory lettering. The small-size versions have a heavier stroke for legibility.
+| Stable releases | Nightly, development builds and release candidates |
+| --- | --- |
+| ![Cobalt](Icon-128.png) | ![Graphite](IconPreview-128.png) |
 
-## Visual studies
+On Mac the [build](../scripts/app_icon.py) selects Cobalt only for the regular app without a prerelease suffix or a `CosetCandidate` key. A release candidate shares the stable app’s bundle identifier. Ubuntu and Windows [select the artwork](Icons.cmake) from the build suffix. The Windows installer uses the verified version of the executable. Changing channels requires no manual icon swap.
 
-I used the built-in image generator for the two concept studies. The [lettering study](Concept.png) informed the final icon. The installed app uses the separately drawn vector mark.
+## Editing the icons
 
-### Lettering study prompt
+Normal builds use the checked-in assets. Open the `.icon` documents in Icon Composer to edit them. Each design has a companion `Small.icon` document with heavier strokes and more space between the letters for 16- and 32-pixel images.
 
-A single refined desktop app icon for Coset, a collaborative LaTeX mathematics editor, straight on, large and centered, 1:1 square image. It is an exquisite custom typographic monogram reading exactly "aH" like TeX Computer Modern math italic aH: a lowercase single-storey italic a, then a clearly taller uppercase serif H. Design this custom ligature with a shared stroke, so the upturned exit swash of the lowercase a rises gracefully and becomes the horizontal crossbar of the large capital H. Preserve the legibility of BOTH characters. The lowercase a has an elegant broad elliptical counter, distinctly calligraphic and mathematical. The H has sturdy, confident, slightly slanted traditional serif uprights and tapered serifs. The monogram is bold, light ivory with the tiniest hint of warm amber within the shared crossbar where the two letters join. Make the two letters feel carefully drawn by one type designer, designed to read even at 32 pixels. The monogram fills the center of the dark, deep petrol teal rounded square with extremely subtle depth, a gentle specular highlight across top edge and quiet soft shadow, made like a polished icon for a native Mac application. White outer background with a small even margin around a single icon. No other letters, no Coset word, no C, no dots, no extra strokes or ornaments, no diagram, no sheets of paper, no hand, no tilted 3D perspective, no device mockup.
+To regenerate the files, run these commands from the editor repository on a Mac with Xcode 26 and Icon Composer. Set `ICTOOL` if the executable is outside the default Xcode location.
 
-### Earlier cyclic group study prompt
+```sh
+swift scripts/icon.swift brand/Coset.icon .build/Art
+swift scripts/icon.swift brand/CosetPreview.icon .build/Art
+cp .build/Art/Coset.icns .build/Art/Coset.ico .build/Art/Icon-128.png brand/
+cp .build/Art/CosetPreview.icns .build/Art/CosetPreview.ico .build/Art/IconPreview-128.png brand/
+cp brand/Icon-128.png site/icon.png
+cp brand/IconPreview-128.png site/preview.png
+python3 -B tests/icons.py
+```
 
-Creative direction study for a new native Mac app called Coset, a collaborative mathematical writing editor. Make one beautifully restrained, high-end art director's brand exploration board. Warm white paper, generous margins. On the left place a single large, beautifully finished Mac application icon in a deep peacock / blue-green rounded square with extremely subtle material and lighting; on the right, a smaller, corresponding flat ink logo plus "Coset" typeset cleanly in a sophisticated contemporary dark serif with optical kerning. Only text on the whole board is Coset, one occurrence. The idea is the cosets of a cyclic group. Design an iconic, highly distinctive geometric symbol: a strong letter C implied by an open circular arrangement of nine curved chunky, softly rounded wedge-shaped segments, one clear opening on the RIGHT. The nine segments represent three classes and their colors follow an exact repeated sequence ivory, pale seafoam, warm apricot gold, ivory, pale seafoam, warm apricot gold, ivory, pale seafoam, warm apricot gold. Rhythmically related shapes and negative space, precise geometry. The mark should feel like a visual proof an elegant mathematician would draw, bold, tactile and legible at thumbnail sizes. No writing implement, ordinary document or paper symbols, no generic orbit or atom metaphor, no shadows on flat logo, no grid, no extra labels or patterns, no mockup device. A minimal and calm horizontal presentation.
+Check the small sizes on both light and dark backgrounds before committing the source and exports together.
