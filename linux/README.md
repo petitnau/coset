@@ -76,6 +76,8 @@ sudo apt-get install dbus-daemon python3-dbus python3-gi xvfb xauth xdotool west
   poppler-utils dpkg-dev desktop-file-utils
 cargo test --locked --release --workspace
 ctest --test-dir .build/linux --output-on-failure
+swiftc linux/swift/ProcessOutput.swift linux/tests/ProcessOutputCheck.swift -o .build/linux/pipe-check
+.build/linux/pipe-check
 python3 -B linux/tests/keyring.py .build/linux/libCosetFeatures.so
 python3 -B linux/tests/checkpoint.py
 ```

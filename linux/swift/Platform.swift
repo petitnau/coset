@@ -93,8 +93,12 @@ final class DirectoryConnection {
             task.terminate()
             throw CosetError("Couldn’t contact the account service.")
         }
+        #if os(Linux)
+        let data = try output.readProcessOutput(then: task.waitUntilExit)
+        #else
         let data = output.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
+        #endif
         guard task.terminationStatus == 0, let reply = try? parseJSON(data) else {
             throw CosetError("Can’t reach Coset. You can still open local projects.")
         }

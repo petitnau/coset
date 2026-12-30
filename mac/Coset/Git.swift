@@ -183,13 +183,25 @@ struct GitRunner {
         err.enter()
         DispatchQueue.global()
             .async {
+                #if os(Linux)
+                // Diagnostics are optional. A failed command also has an exit status.
+                let d = (try? stderr.readProcessOutput()) ?? Data()
+                #else
                 let d = stderr.fileHandleForReading.readDataToEndOfFile()
+                #endif
                 errorData.store(d)
                 err.leave()
             }
+        #if os(Linux)
+        let output = try stdout.readProcessOutput {
+            finished.wait()
+            err.wait()
+        }
+        #else
         let output = stdout.fileHandleForReading.readDataToEndOfFile()
         finished.wait()
         err.wait()
+        #endif
         guard accept.contains(task.terminationStatus) else {
             var reason = String(decoding: errorData.data, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)

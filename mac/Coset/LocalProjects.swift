@@ -256,8 +256,12 @@ enum PaperTool {
         proc.standardError = errors
         proc.standardOutput = FileHandle.nullDevice
         try proc.run()
+        #if os(Linux)
+        let output = try errors.readProcessOutput(then: proc.waitUntilExit)
+        #else
         let output = errors.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
+        #endif
         guard proc.terminationStatus == 0 else {
             let why = String(decoding: output.prefix(1024), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             throw CosetError(why.isEmpty ? "The operation didn’t finish." : why)
